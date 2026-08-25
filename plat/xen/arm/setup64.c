@@ -47,6 +47,9 @@
 #include <uk/plat/xen/fixmap.h>
 #include <uk/pt.h>
 #include <uk/plat/common/bootinfo.h>
+#ifdef CONFIG_LIBUKHRTIMER
+#include <uk/hrtimer.h>
+#endif
 
 /*
  * This structure contains start-of-day info, such as pagetable base
@@ -457,6 +460,10 @@ void _libxenplat_armentry(void *dtb_pointer, paddr_t physical_offset)
 
 	/* Do early init */
 	uk_boot_early_init(bi);
+
+#ifdef CONFIG_LIBUKHRTIMER
+	uk_hrtimer_queue_init();
+#endif
 
 	uk_boot_entry();
 }

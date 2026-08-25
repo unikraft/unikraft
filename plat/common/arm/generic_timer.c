@@ -37,6 +37,9 @@
 #include <uk/lcpu.h>
 #include <uk/bitops.h>
 #include <arm/time.h>
+#ifdef CONFIG_LIBUKHRTIMER
+#include <uk/hrtimer.h>
+#endif
 
 static __u64 boot_ticks;
 static __u32 counter_freq;
@@ -292,7 +295,11 @@ int generic_timer_irq_handler(void *arg __unused)
 	 */
 	generic_timer_mask_irq();
 
+#ifdef CONFIG_LIBUKHRTIMER
+	uk_hrtimer_run_functions();
+#endif
 	/* Yes, we handled the irq. */
+
 	return 1;
 }
 
@@ -307,3 +314,36 @@ __nsec ukplat_wall_clock(void)
 {
 	return generic_timer_monotonic() + generic_timer_epochoffset();
 }
+
+#ifdef CONFIG_LIBUKHRTIMER
+void ukplat_program_generic_timer(__nsec expires)
+{
+	__u64 diff, now_ns, now_ticks, until_ticks;
+
+	if (expires == __NSEC_MAX) { /* program CVAL to max, 584942 years */
+		generic_timer_update_compare(expires);
+	} else {
+		now_ns = generic_timer_monotonic_ticks(&now_ticks);
+
+		if (now_ns >= expires)
+			diff = 0;
+		else
+			diff = expires - now_ns;
+
+		until_ticks = now_ticks
+			+ ns_to_ticks(diff);
+
+		generic_timer_update_compare(until_ticks);
+	}
+}
+
+void ukplat_generic_timer_mask_irq(void)
+{
+	generic_timer_mask_irq();
+}
+
+void ukplat_generic_timer_unmask_irq(void)
+{
+	generic_timer_unmask_irq();
+}
+#endif

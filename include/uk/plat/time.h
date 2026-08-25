@@ -47,6 +47,11 @@ __u32 ukplat_time_get_irq(void);
 __nsec ukplat_time_get_ticks(void);
 __nsec ukplat_monotonic_clock(void);
 __nsec ukplat_wall_clock(void);
+#ifdef CONFIG_LIBUKHRTIMER
+void ukplat_program_generic_timer(__nsec expires);
+void ukplat_generic_timer_mask_irq(void);
+void ukplat_generic_timer_unmask_irq(void);
+#endif
 
 /* Time tick length */
 #define UKPLAT_TIME_TICK_NSEC  (UKARCH_NSEC_PER_SEC / CONFIG_HZ)
