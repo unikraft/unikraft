@@ -5,6 +5,7 @@
  */
 
 #include <stdbool.h>
+#include <string.h>
 #include <uk/alloc.h>
 #include <uk/process.h>
 #include <uk/refcount.h>
@@ -324,6 +325,57 @@ int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
 	pprocess_lock_release(flags);
 	return signal_send_finish(proc, sig, signum, rc);
 }
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE
+/* execve(2): a handler is code of the image being replaced. Caught signals
+ * go back to their default, ignored ones stay ignored, and the alternate
+ * stack, the old image's memory too, goes. Without this a program inherited
+ * the handlers its parent set before vfork() and exec(): a signal it did not
+ * catch ran its parent's code instead.
+ */
+static int pprocess_signal_execve(void *data)
+{
+	struct posix_process_execve_event_data *event_data = data;
+	struct uk_sigaction *shared, *own = NULL;
+	struct posix_process *pproc;
+	unsigned long flags;
+	int signum;
+
+	pproc = pid2pprocess(event_data->pid);
+	UK_ASSERT(pproc);
+
+	/* A table shared with other processes (CLONE_SIGHAND) stays theirs */
+	shared = pproc->signal->sigaction;
+	if (uk_refcount_read(&shared->refcnt) > 1) {
+		own = uk_malloc(pproc->_a, sizeof(*own));
+		if (unlikely(!own))
+			return -ENOMEM;
+		own->alloc = pproc->_a;
+		uk_refcount_init(&own->refcnt, 1);
+	}
+
+	/* Other processes look at the table when they send a signal */
+	flags = pprocess_lock_acquire();
+	if (own) {
+		memcpy(own->ks, shared->ks, sizeof(own->ks));
+		pproc->signal->sigaction = own;
+	}
+	pprocess_signal_foreach(signum) {
+		if (KERN_SIGACTION(pproc, signum)->ks_handler != SIG_IGN)
+			pprocess_signal_sigaction_clear(
+				KERN_SIGACTION(pproc, signum));
+	}
+	pproc->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+	pprocess_lock_release(flags);
+
+	if (own)
+		pprocess_signal_sigaction_release(shared);
+
+	return UK_EVENT_HANDLED_CONT;
+}
+
+POSIX_PROCESS_EXECVE_HANDLER(pprocess_signal_execve);
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
 
 int pprocess_signal_pdesc_alloc(struct posix_process *process)
 {
