@@ -30,11 +30,15 @@ static inline int rdrand(__u64 *val)
 			"	setc	%1\n" /* get result */
 			: "=r" (*val), "=qm" (res)
 		);
-		if (unlikely(!res))
-			return -EIO;
+		if (unlikely(!res)) {
+			uk_arch_x86_64_spinwait();
+			continue;
+		}
+
+		return 0;
 	}
 
-	return 0;
+	return -EIO;
 }
 
 static inline int rdseed(__u64 *val)
