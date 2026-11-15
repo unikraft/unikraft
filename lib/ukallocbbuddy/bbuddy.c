@@ -79,6 +79,10 @@ struct uk_bbpalloc_memr {
 };
 
 struct uk_bbpalloc {
+#if CONFIG_HAVE_SMP
+	/* Protect every free-list, bitmap and region-list observation. */
+	__spinlock lock;
+#endif
 	unsigned long nr_free_pages;
 	struct uk_hlist_head free_head[FREELIST_SIZE];
 	struct uk_bbpalloc_memr *memr_head;
@@ -634,30 +638,72 @@ static int bbuddy_addmem_core(struct uk_alloc *a, void *base, size_t len)
 	return 0;
 }
 
-/* Allocator callback boundary, separate from bookkeeping helpers. */
+static inline unsigned long bbuddy_lock(struct uk_alloc *a)
+{
+	struct uk_bbpalloc *b __maybe_unused;
+	unsigned long irqf;
+
+	UK_ASSERT(a);
+	b = (struct uk_bbpalloc *)&a->priv;
+	uk_alloc_smp_lock(&b->lock, irqf);
+	return irqf;
+}
+
+static inline void bbuddy_unlock(struct uk_alloc *a, unsigned long irqf)
+{
+	struct uk_bbpalloc *b __maybe_unused =
+		(struct uk_bbpalloc *)&a->priv;
+
+	uk_alloc_smp_unlock(&b->lock, irqf);
+}
+
+/* Callback boundary: all shared bookkeeping is serialized per allocator. */
 static void *bbuddy_palloc(struct uk_alloc *a, unsigned long num_pages)
 {
-	return bbuddy_palloc_core(a, num_pages);
+	unsigned long irqf = bbuddy_lock(a);
+	void *result;
+
+	result = bbuddy_palloc_core(a, num_pages);
+	bbuddy_unlock(a, irqf);
+	return result;
 }
 
 static void bbuddy_pfree(struct uk_alloc *a, void *obj, unsigned long num_pages)
 {
+	unsigned long irqf = bbuddy_lock(a);
+
 	bbuddy_pfree_core(a, obj, num_pages);
+	bbuddy_unlock(a, irqf);
 }
 
 static long bbuddy_pmaxalloc(struct uk_alloc *a)
 {
-	return bbuddy_pmaxalloc_core(a);
+	unsigned long irqf = bbuddy_lock(a);
+	long result;
+
+	result = bbuddy_pmaxalloc_core(a);
+	bbuddy_unlock(a, irqf);
+	return result;
 }
 
 static long bbuddy_pavailmem(struct uk_alloc *a)
 {
-	return bbuddy_pavailmem_core(a);
+	unsigned long irqf = bbuddy_lock(a);
+	long result;
+
+	result = bbuddy_pavailmem_core(a);
+	bbuddy_unlock(a, irqf);
+	return result;
 }
 
 static int bbuddy_addmem(struct uk_alloc *a, void *base, size_t len)
 {
-	return bbuddy_addmem_core(a, base, len);
+	unsigned long irqf = bbuddy_lock(a);
+	int result;
+
+	result = bbuddy_addmem_core(a, base, len);
+	bbuddy_unlock(a, irqf);
+	return result;
 }
 
 struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
@@ -688,6 +734,7 @@ struct uk_alloc *uk_allocbbuddy_init(void *base, size_t len)
 	min += metalen;
 	memset(a, 0, metalen);
 	b = (struct uk_bbpalloc *)&a->priv;
+	uk_alloc_smp_lock_init(&b->lock);
 
 	for (i = 0; i < FREELIST_SIZE; i++)
 		UK_INIT_HLIST_HEAD(&b->free_head[i]);
