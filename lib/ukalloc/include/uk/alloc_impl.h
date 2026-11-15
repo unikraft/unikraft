@@ -47,6 +47,19 @@ extern "C" {
 
 int uk_alloc_register(struct uk_alloc *a);
 
+#if CONFIG_HAVE_SMP
+#include <uk/plat/spinlock.h>
+
+#define uk_alloc_smp_lock_init(lock)	ukarch_spin_init(lock)
+#define uk_alloc_smp_lock(lock, flags)	ukplat_spin_lock_irqsave(lock, flags)
+#define uk_alloc_smp_unlock(lock, flags) \
+	ukplat_spin_unlock_irqrestore(lock, flags)
+#else /* !CONFIG_HAVE_SMP */
+#define uk_alloc_smp_lock_init(lock)	do { } while (0)
+#define uk_alloc_smp_lock(lock, flags)	((flags) = 0)
+#define uk_alloc_smp_unlock(lock, flags)	((void)(flags))
+#endif /* !CONFIG_HAVE_SMP */
+
 /**
  * Compatibility functions that can be used by allocator implementations to
  * fill out callback functions in `struct uk_alloc` when just a subset of the
