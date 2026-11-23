@@ -42,6 +42,9 @@ void uk_plat_xen_shm_init(void);
  *   -EINVAL if id is NULL
  *   -ENOENT if no region with that id is found
  *   -EIO if setting page attributes fails
+ *   -EPERM if (CONFIG_XEN_SHM_SEAL=y) shared memory has already been sealed.
+ *          Sealing happens as a late initcall at UK_PRIO_LATEST, the caller
+ *          should call this function in an earlier initcall.
  */
 int uk_plat_xen_shm_configure(const char *id, __bool writeable);
 
