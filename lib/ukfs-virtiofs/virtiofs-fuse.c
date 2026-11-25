@@ -851,7 +851,7 @@ int virtiofs_fuse_statfs(struct virtiofs_fuse_dev *fdev,
 	const struct uk_virtiofs_iovec iov[] = {
 		{ &hdr, sizeof(hdr) },
 		{ &ohdr, sizeof(ohdr) },
-		{ out, sizeof(out) }
+		{ out, sizeof(*out) }
 	};
 	ssize_t rlen;
 
