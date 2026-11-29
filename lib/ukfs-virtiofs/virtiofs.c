@@ -1264,9 +1264,12 @@ ssize_t virtiofs_live_fs_listdir(struct viofs_node *n, size_t *curp,
 	size_t rem;
 	ssize_t r;
 
-	/* FUSE dirents are equal or larger in size to equivalent dirent64s,
-	 * thus the contents of a FUSE dirent buffer will always fit into a
-	 * dirent64 buffer of the same size; we can use `len` for temp buffer.
+	/* A converted dirent64 can be larger than its FUSE dirent: for a name
+	 * length that is a multiple of 8, FUSE needs ALIGN8(24 + namelen) bytes
+	 * but the dirent64 record needs ALIGN8(25 + namelen) because of the
+	 * terminating NUL. A full FUSE reply of `len` bytes may therefore not
+	 * fit into `buf`; the conversion loop stops before an entry that does
+	 * not fit and the next call resumes at that entry's offset cookie.
 	 */
 
 	if (!use_stack)
@@ -1314,8 +1317,15 @@ ssize_t virtiofs_live_fs_listdir(struct viofs_node *n, size_t *curp,
 
 		UK_ASSERT(rem >= fuselen);
 		UK_ASSERT(UKFS_DIRENT_RECLEN(namelen) <= USHRT_MAX);
-		UK_ASSERT(len - r >= reclen);
 		UK_ASSERT(fuse_dent->type <= UCHAR_MAX);
+		if (unlikely(len - r < reclen)) {
+			/* Output buffer full: hand back what fits and let the
+			 * caller continue at the cookie of the last entry.
+			 */
+			if (unlikely(r == 0))
+				r = -EINVAL;
+			break;
+		}
 
 		fs_dent->d_ino = fuse_dent->ino;
 		fs_dent->d_off = fuse_dent->off;
