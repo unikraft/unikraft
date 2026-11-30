@@ -69,6 +69,10 @@ struct virtqueue_vring {
 	struct vring vring;
 	/* Reference to the vring */
 	void   *vring_mem;
+#if CONFIG_LIBUKVMEM
+	struct uk_vas *vring_vas;
+	__paddr_t vring_paddr;
+#endif /* CONFIG_LIBUKVMEM */
 	__spinlock lock;
 	/* Keep track of available descriptors */
 	__u16 desc_avail;
@@ -353,7 +357,11 @@ __paddr_t virtqueue_physaddr(struct virtqueue *vq)
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
+#if CONFIG_LIBUKVMEM
+	return vrq->vring_paddr;
+#else
 	return uk_paging_virt_to_phys((__vaddr_t)vrq->vring_mem);
+#endif /* CONFIG_LIBUKVMEM */
 }
 
 __paddr_t virtqueue_get_avail_addr(struct virtqueue *vq)
@@ -507,20 +515,29 @@ static void virtqueue_vring_init(struct virtqueue_vring *vrq, __u16 nr_desc,
 
 #if CONFIG_LIBUKVMEM
 /* The heap is paged in on demand, so take contiguous frames and map them */
-static void *virtqueue_vring_alloc(struct uk_alloc *a __unused, __sz size)
+static void *virtqueue_vring_alloc(struct virtqueue_vring *vrq,
+				   struct uk_alloc *a __unused, __sz size)
 {
-	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	struct uk_vas *vas = NULL;
+	struct uk_pagetable *pt;
 	__paddr_t paddr = UK_PAGING_PADDR_ANY;
 	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
 	int rc;
 
+	/* Device interrupts can run in a different address space. */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	vas = uk_vas_get_kernel();
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+	if (!vas)
+		vas = uk_vas_get_active();
+	pt = vas->pt;
 	size = UK_PAGING_PAGE_ALIGN_UP(size);
 
 	rc = pt->fa->falloc(pt->fa, &paddr, size >> UK_PAGING_PAGE_SHIFT, 0);
 	if (unlikely(rc))
 		return NULL;
 
-	rc = uk_vma_map_dma(uk_vas_get_active(), &vaddr, size,
+	rc = uk_vma_map_dma(vas, &vaddr, size,
 			    UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
 			    "virtqueue", paddr);
 	if (unlikely(rc)) {
@@ -528,32 +545,37 @@ static void *virtqueue_vring_alloc(struct uk_alloc *a __unused, __sz size)
 		return NULL;
 	}
 
+	vrq->vring_vas = vas;
+	vrq->vring_paddr = paddr;
 	return (void *)vaddr;
 }
 
-static void virtqueue_vring_free(struct uk_alloc *a __unused, void *mem,
+static void virtqueue_vring_free(struct virtqueue_vring *vrq,
+				 struct uk_alloc *a __unused,
 				 __sz size)
 {
-	struct uk_pagetable *pt = uk_paging_pt_get_active();
-	__paddr_t paddr = uk_paging_virt_to_phys((__vaddr_t)mem);
+	struct uk_vas *vas = vrq->vring_vas;
+	struct uk_pagetable *pt = vas->pt;
 	int rc;
 
 	size = UK_PAGING_PAGE_ALIGN_UP(size);
 
-	rc = uk_vma_unmap(uk_vas_get_active(), (__vaddr_t)mem, size, 0);
+	rc = uk_vma_unmap(vas, (__vaddr_t)vrq->vring_mem, size, 0);
 	if (unlikely(rc < 0)) {
-		uk_pr_err("Failed to unmap virtio ring %p: %d\n", mem, rc);
+		uk_pr_err("Failed to unmap virtio ring %p: %d\n",
+			  vrq->vring_mem, rc);
 		return;
 	}
 
 	/* DMA mappings do not own their frames */
-	pt->fa->ffree(pt->fa, paddr, size >> UK_PAGING_PAGE_SHIFT);
+	pt->fa->ffree(pt->fa, vrq->vring_paddr, size >> UK_PAGING_PAGE_SHIFT);
 }
 #else /* !CONFIG_LIBUKVMEM */
 /* The device uses only the physical base, so find a contiguous ring.
  * Keep the blocks that fail until the end, or the allocator gives them again.
  */
-static void *virtqueue_vring_alloc(struct uk_alloc *a, __sz size)
+static void *virtqueue_vring_alloc(struct virtqueue_vring *vrq __unused,
+				   struct uk_alloc *a, __sz size)
 {
 	void *mem = NULL, *next, *rejected = NULL;
 
@@ -579,10 +601,10 @@ static void *virtqueue_vring_alloc(struct uk_alloc *a, __sz size)
 	return mem;
 }
 
-static void virtqueue_vring_free(struct uk_alloc *a, void *mem,
-				 __sz size __unused)
+static void virtqueue_vring_free(struct virtqueue_vring *vrq,
+				 struct uk_alloc *a, __sz size __unused)
 {
-	uk_free(a, mem);
+	uk_free(a, vrq->vring_mem);
 }
 #endif /* !CONFIG_LIBUKVMEM */
 
@@ -608,7 +630,7 @@ struct virtqueue *virtqueue_create(__u16 queue_id, __u16 nr_descs, __u16 align,
 	ukarch_spin_init(&vrq->lock);
 
 	ring_size = vring_size(nr_descs, align);
-	vrq->vring_mem = virtqueue_vring_alloc(a, ring_size);
+	vrq->vring_mem = virtqueue_vring_alloc(vrq, a, ring_size);
 	if (unlikely(!vrq->vring_mem)) {
 		rc = -ENOMEM;
 		goto err_freevq;
@@ -642,7 +664,7 @@ void virtqueue_destroy(__u16 align, struct virtqueue *vq, struct uk_alloc *a)
 
 	vrq = to_virtqueue_vring(vq);
 
-	virtqueue_vring_free(a, vrq->vring_mem,
+	virtqueue_vring_free(vrq, a,
 			     vring_size(vrq->vring.num, align));
 
 	/* Free the virtqueue metadata */
