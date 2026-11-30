@@ -25,8 +25,9 @@
  * Unlike a Rust guest, this one keeps no transport buffer past the call
  * that used it: an H2G message is copied out and its buffers reposted at
  * once, and a host call's reply is read before the next one starts.  So
- * the guest never retains a pool slot, and a snapshot checkpoint has only
- * the rings to reset.
+ * the guest never retains a pool slot. Snapshot capture leaves live queues
+ * untouched; restore installs host-built bootstrap queues, and the guest
+ * reconstructs private ownership when the snapshot generation changes.
  *
  * Not reentrant: callers serialise.  hcall.c holds its lock around
  * every host call and every result it queues; dispatch's receive and
@@ -158,12 +159,11 @@ __s64 hl_transport_recv(__u8 *buf, __u64 cap, __u8 *kind, __u32 *cid,
 int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len);
 
 /**
- * Put both rings into the canonical state a snapshot captures: G2H empty,
- * H2G holding one receive buffer per pool slot, both from cursor zero.
- * Then report the checkpoint complete through the mailbox.
+ * Retire completed G2H chains and report completion through the mailbox
+ * without resetting live queues.
  *
- * The host requires this for every SnapshotCheckpoint message and, as
- * well, at the halt that ends boot (hyperlight_halt_boot_done()).
+ * Used at the halt that ends boot (hyperlight_halt_boot_done()). Current
+ * hosts generate snapshot bootstrap images without entering the guest.
  *
  * @return 0 on success; -1 before hl_transport_init(), or on a corrupt
  *         G2H completion, after which the mailbox still reads pending,

@@ -15,8 +15,9 @@
  * H2G's.  G2H is split in two halves: a host call's request goes in the
  * first, its reply in the second, each as one descriptor; a guest
  * function result reuses the request half.  H2G is cut into receive
- * buffers of the size the host published, buffer i posted with
- * descriptor ID i, which is the canonical form a snapshot needs anyway.
+ * buffers of the size the host published. Slots are posted from the end
+ * of the pool, with descriptor IDs descending from (queue size - 1),
+ * matching the host's bootstrap image.
  */
 
 #include <string.h>
@@ -85,6 +86,7 @@ static __u64 g2h_half;		/* bytes in each half */
 
 static __u8 *h2g_pool;
 static __u64 h2g_buf_size;
+static __u64 h2g_slots;
 static __u16 h2g_bufs;		/* receive buffers posted at a time */
 
 static volatile __u64 *mbx;	/* snapshot checkpoint mailbox */
@@ -94,6 +96,7 @@ static volatile __u64 *mbx;	/* snapshot checkpoint mailbox */
 #define HL_MBX_CHECKPOINT_COMPLETE	1
 
 static __u32 next_cid = 1;
+static __u64 generation;
 static int transport_ready;	/* init succeeded */
 static int transport_broken;	/* rings unusable: hl_transport_abandon() */
 static int result_id = -1;	/* G2H ID of a queued result, -1 if none */
@@ -117,17 +120,6 @@ static void vq_attach(struct vq *q, __u8 *base, __u16 size)
 	q->used_wrap = 1;
 	q->num_free = size;
 	memset(q->id_num, 0, sizeof(q->id_num));
-}
-
-/*
- * Clear every descriptor and the driver event: the canonical empty ring.
- * The device event is the host's to reset.
- */
-static void vq_reset(struct vq *q)
-{
-	memset(q->desc, 0, (__u64)q->size * sizeof(struct vq_desc));
-	__atomic_store_n(q->drv_evt, 0, __ATOMIC_RELEASE);
-	vq_attach(q, (__u8 *)q->desc, q->size);
 }
 
 static void vq_advance(__u16 *head, __u8 *wrap, __u16 size, __u16 n)
@@ -248,7 +240,7 @@ static int g2h_reclaim(void)
 
 static __u8 *h2g_buf(__u16 i)
 {
-	return h2g_pool + (__u64)i * h2g_buf_size;
+	return h2g_pool + (h2g_slots - 1 - i) * h2g_buf_size;
 }
 
 static int h2g_post(__u16 i)
@@ -257,7 +249,7 @@ static int h2g_post(__u16 i)
 	__u32 len = h2g_buf_size;
 	__u16 flags = VQ_DESC_F_WRITE;
 
-	return vq_submit(&h2g, i, &addr, &len, &flags, 1);
+	return vq_submit(&h2g, h2g.size - 1 - i, &addr, &len, &flags, 1);
 }
 
 /* Post every receive buffer, from an empty ring. */
@@ -359,19 +351,45 @@ int hl_transport_init(void)
 	g2h_reply = g2h_req + g2h_half;
 
 	h2g_pool = arena + g2h_pool + g2h_pages * HL_PAGE;
-	h2g_bufs = MIN(h2g_size, h2g_pages * HL_PAGE / h2g_buf_size);
+	h2g_slots = h2g_pages * HL_PAGE / h2g_buf_size;
+	h2g_bufs = MIN(h2g_size, h2g_slots);
 	if (!h2g_bufs || h2g_prefill() < 0) {
 		uk_pr_err("transport: cannot post H2G buffers\n");
 		return -1;
 	}
 
 	transport_ready = 1;
+	generation = meta(HL_SCRATCH_GENERATION_OFF);
 	return 0;
+}
+
+/* Restore installs empty G2H and prefilled H2G rings before delivering
+ * the first request. Rebuild private ownership without touching those bytes.
+ */
+static void transport_refresh(void)
+{
+	__u64 current = meta(HL_SCRATCH_GENERATION_OFF);
+	__u16 i;
+
+	if (generation == current)
+		return;
+
+	vq_attach(&g2h, (__u8 *)g2h.desc, g2h.size);
+	vq_attach(&h2g, (__u8 *)h2g.desc, h2g.size);
+	for (i = 0; i < h2g_bufs; i++)
+		h2g.id_num[h2g.size - 1 - i] = 1;
+	h2g.num_free -= h2g_bufs;
+	vq_advance(&h2g.avail_head, &h2g.avail_wrap, h2g.size, h2g_bufs);
+	result_id = -1;
+	generation = current;
 }
 
 int hl_transport_ready(void)
 {
-	return transport_ready && !transport_broken;
+	if (!transport_ready || transport_broken)
+		return 0;
+	transport_refresh();
+	return 1;
 }
 
 void hl_transport_abandon(void)
@@ -582,8 +600,11 @@ static __u8 *h2g_take(__u16 *slot, __u32 *len)
 
 	if (rc == 0)
 		return NULL;
-	if (rc < 0 || *slot >= h2g_bufs || *len > h2g_buf_size)
+	if (rc < 0 || *slot >= h2g.size || *len > h2g_buf_size)
 		transport_lost("corrupt H2G completion");
+	*slot = h2g.size - 1 - *slot;
+	if (*slot >= h2g_bufs)
+		transport_lost("corrupt H2G buffer ID");
 	return h2g_buf(*slot);
 }
 
@@ -628,6 +649,8 @@ __s64 hl_transport_recv(__u8 *buf, __u64 cap, __u8 *kind, __u32 *cid,
 	*control_len = 0;
 	if (unlikely(!transport_ready))
 		return -1;
+
+	transport_refresh();
 
 	/* A result left on G2H by the previous entry is done by now. */
 	if (g2h_reclaim() < 0)
@@ -694,22 +717,12 @@ int hl_transport_checkpoint(void)
 	if (!transport_ready)
 		return -1;
 	*mbx = HL_MBX_CHECKPOINT_PENDING;
-	/* Past init, the failure that can happen is a corrupt G2H
-	 * completion, found before either ring is touched; prefill cannot
-	 * fail on rings just reset, and is checked all the same.  Either way
-	 * the transport is marked lost, so nothing (the console included)
-	 * posts to G2H again.
+	/* The host builds snapshot bootstrap images independently of live
+	 * queues. Keep their cursors intact so the source guest can continue
+	 * after capture with the same host consumers.
 	 */
 	if (g2h_reclaim() < 0)
 		goto lost;
-	vq_reset(&g2h);
-	vq_reset(&h2g);
-	result_id = -1;
-	if (h2g_prefill() < 0)
-		goto lost;
-	/* Published last: the host takes the rings as they are once it
-	 * reads complete.
-	 */
 	*mbx = HL_MBX_CHECKPOINT_COMPLETE;
 	return 0;
 lost:

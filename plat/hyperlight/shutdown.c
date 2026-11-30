@@ -107,9 +107,9 @@ int hyperlight_booted(void)
 
 /*
  * The halt that ends initialisation.  Hyperlight takes the guest as it
- * leaves this entry for the boot snapshot, and requires the transport in
- * checkpoint form, reported complete through the mailbox, as after a
- * SnapshotCheckpoint message.  Nothing may use G2H after this.
+ * leaves this entry for the boot snapshot. Report initialization complete
+ * through the mailbox without resetting live queues: the host generates
+ * bootstrap images separately, and may continue this source guest.
  */
 void __noreturn hyperlight_halt_boot_done(void)
 {
@@ -119,8 +119,8 @@ void __noreturn hyperlight_halt_boot_done(void)
 	 */
 	if (unlikely(!hyperlight_boot_stack_intact()))
 		hyperlight_boot_stack_crash();
-	/* Interrupts off from here to the halt: a handler that logged
-	 * would post to G2H between the reset and the snapshot.
+	/* Interrupts off from here to the halt so no handler posts to G2H
+	 * after initialization is reported complete.
 	 */
 	uk_lcpu_disable_irq();
 	/* The host refuses the boot on a mailbox left pending; this says

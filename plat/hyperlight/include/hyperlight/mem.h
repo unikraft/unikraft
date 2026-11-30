@@ -33,6 +33,7 @@
 /* Offsets downward from (HL_SCRATCH_TOP_GVA + 1) */
 #define HL_SCRATCH_SIZE_OFF	0x08 /* u64: total scratch size */
 #define HL_SCRATCH_ALLOC_OFF	0x10 /* u64: bump allocator pointer */
+#define HL_SCRATCH_GENERATION_OFF	0x20 /* u64: snapshot generation */
 /* u64: a guest log level the host asks for, bit 63 set while pending;
  * the guest clears it once taken
  */
