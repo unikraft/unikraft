@@ -18,12 +18,9 @@
  *      worth of the buffer. Uses the Postcard hcall protocol
  *      over the G2H virtqueue.  Requires hl_hcall_init() to have been
  *      called.  Standard error goes through HostWriteErr, the same
- *      call under another name, so the host keeps them apart.  A host
- *      that refuses HostWriteErr is taken to lack it: from then on
- *      standard error goes through HostWrite; one that refuses
- *      HostWrite, likewise, gets standard output, and with it standard
- *      error, through DebugPrint.  A snapshot restore asks the new host
- *      afresh (hyperlight_console_resume()).
+ *      call under another name, so the host keeps them apart. Both are
+ *      required. Normal stream errors propagate; emergency console
+ *      callbacks retain DebugPrint for diagnostics.
  *
  * Kernel messages are not the program's output: each goes to the host's
  * log as a Hyperlight guest log message (hl_hcall_log()), at the levels
@@ -38,6 +35,7 @@
  */
 
 #include <uk/console/driver.h>
+#include <errno.h>
 #include <string.h>
 #include <uk/print.h>
 #include <hyperlight/console.h>
@@ -45,34 +43,20 @@
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
 
-/* Set once the host refuses HostWrite or HostWriteErr: it lacks it.  A
- * host whose function fails looks the same.  Guest memory, so a snapshot
- * keeps them: hyperlight_console_resume() clears them for the next host.
- */
-static __bool no_host_write;
-static __bool no_host_write_err;
-
-void hyperlight_console_resume(void)
-{
-	no_host_write = __false;
-	no_host_write_err = __false;
-}
-
 /*
  * HostWrite once the hcall subsystem is up; what it did not send, and all
  * of it before, goes out through DebugPrint, which needs nothing.
  */
-static __ssz hl_console_out(const char *buf, __sz len, int async)
+static __ssz hl_console_write(const char *buf, __sz len, int err, int async)
 {
 	__ssz sent = 0;
 
-	if (hl_hcall_ready() && !no_host_write) {
-		sent = async ? hl_call_host_write_async(buf, len, 0) :
-			       hl_call_host_write(buf, len);
-		if (sent < HL_HCALL_BAD_RESULT)
-			return sent;
-		if (sent == HL_HCALL_REFUSED)
-			no_host_write = __true;
+	if (hl_hcall_ready()) {
+		sent = async ? hl_call_host_write_async(buf, len, err) :
+			err ? hl_call_host_write_err(buf, len) :
+			      hl_call_host_write(buf, len);
+		if (async)
+			return sent < 0 && sent >= HL_HCALL_BAD_RESULT ? -EIO : sent;
 		if (sent < 0)
 			sent = 0;
 	}
@@ -96,43 +80,16 @@ static __ssz hl_console_out(const char *buf, __sz len, int async)
 	return len;
 }
 
-/*
- * Standard error, kept apart from standard output by HostWriteErr; what
- * that does not send goes the way of standard output.
- */
-static __ssz hl_console_err(const char *buf, __sz len, int async)
-{
-	__ssz sent = 0;
-
-	if (hl_hcall_ready() && !no_host_write_err) {
-		sent = async ? hl_call_host_write_async(buf, len, 1) :
-			       hl_call_host_write_err(buf, len);
-		if (sent < HL_HCALL_BAD_RESULT)
-			return sent;
-		if (sent == HL_HCALL_REFUSED)
-			no_host_write_err = __true;
-		if (sent < 0)
-			sent = 0;
-	}
-	if ((__sz)sent < len) {
-		__ssz rest = hl_console_out(buf + sent, len - sent, async);
-
-		if (rest < 0)
-			return sent ? sent : rest;
-	}
-	return len;
-}
-
 static __ssz hyperlight_console_out(struct uk_console *dev __unused,
 				    const char *buf, __sz len)
 {
-	return hl_console_out(buf, len, 0);
+	return hl_console_write(buf, len, 0, 0);
 }
 
 static __ssz hyperlight_console_err(struct uk_console *dev __unused,
 				    const char *buf, __sz len)
 {
-	return hl_console_err(buf, len, 0);
+	return hl_console_write(buf, len, 1, 0);
 }
 
 __ssz hyperlight_stdio_write(const char *buf, __sz len, int err)
@@ -143,23 +100,21 @@ __ssz hyperlight_stdio_write(const char *buf, __sz len, int err)
 	while (sent < len) {
 		const char *nl = memchr(buf + sent, '\n', len - sent);
 		__sz n = nl ? (__sz)(nl - buf - sent) : len - sent;
-		__ssz rc = err ? hl_console_err(buf + sent, n, 1) :
-				hl_console_out(buf + sent, n, 1);
+		__ssz rc = hl_console_write(buf + sent, n, err, 1);
 
 		if (rc < 0)
 			return sent ? (__ssz)sent : rc;
 		sent += rc;
 		if ((__sz)rc < n || !nl)
 			break;
-		rc = err ? hl_console_err("\r\n", 2, 1) :
-			   hl_console_out("\r\n", 2, 1);
+		rc = hl_console_write("\r\n", 2, err, 1);
 		if (rc < 0)
 			return sent ? (__ssz)sent : rc;
 		sent++;
 	}
 	return sent;
 #else
-	return err ? hl_console_err(buf, len, 1) : hl_console_out(buf, len, 1);
+	return hl_console_write(buf, len, err, 1);
 #endif
 }
 

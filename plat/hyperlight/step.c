@@ -143,10 +143,6 @@ static int hl_async_flush(void);
 static int hl_async_can_yield(void);
 static void hl_async_return_yield(__u64 ns);
 static void hl_async_batch_init(void);
-static int hl_fs_batch_supported;
-static int hl_socket_batch_supported;
-static int hl_socket_control_supported;
-static int hl_console_batch_supported;
 #endif
 
 static void hl_emit_yield(__u64 ns)
@@ -189,37 +185,16 @@ static void hl_emit_yield(__u64 ns)
  */
 static const char hl_step_fn_name[] = "step";
 static const char hl_async_step_fn_name[] = "step_async";
-static int hl_async_supported;
-
-static void hl_async_negotiate(void)
+static void hl_async_init(void)
 {
 #if CONFIG_LIBDEVFS
+	struct hl_param p = { .type = HL_PV_HLULONG, .u64_val = 1 };
 	__u64 version = 0;
 
-	hl_async_supported =
-		hl_hcall_ulong("AsyncHostCallVersion", NULL, 0, &version) == 0 &&
-		version == 1;
-	/* Advertise that this kernel interrupts unfinished calls on resume. */
-	if (hl_async_supported)
-		(void)hl_hcall_ulong("AsyncHostCallInterruptVersion",
-				    NULL, 0, &version);
+	if (hl_hcall_ulong("AsyncHostCallInit", &p, 1, &version) < 0 ||
+	    version != 1)
+		UK_CRASH("incompatible async host-call ABI\n");
 	hl_async_batch_init();
-	version = 0;
-	hl_fs_batch_supported = hl_async_supported &&
-		hl_hcall_ulong("AsyncHostFsVersion", NULL, 0, &version) == 0 &&
-		version == 1;
-	version = 0;
-	hl_socket_batch_supported = hl_async_supported &&
-		hl_hcall_ulong("AsyncHostSocketVersion", NULL, 0, &version) == 0 &&
-		version == 1;
-	version = 0;
-	hl_socket_control_supported = hl_socket_batch_supported &&
-		hl_hcall_ulong("AsyncHostSocketControlVersion", NULL, 0, &version) == 0 &&
-		version == 1;
-	version = 0;
-	hl_console_batch_supported = hl_async_supported &&
-		hl_hcall_ulong("AsyncHostConsoleVersion", NULL, 0, &version) == 0 &&
-		version == 1;
 #endif
 }
 static const char hl_resume_fn_name[] = "resume";
@@ -634,8 +609,6 @@ static void hl_async_put_u32(__u8 *p, __u32 value)
 
 static void hl_async_batch_init(void)
 {
-	if (!hl_async_supported)
-		return;
 	if (!hl_batch_buf) {
 		hl_batch_cap = hl_hcall_max_payload();
 		hl_batch_buf = uk_malloc(uk_alloc_get_default(), hl_batch_cap);
@@ -793,8 +766,8 @@ static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
 	return error;
 }
 
-/* EAGAIN means use the immediate path (not negotiated, or an oversized
- * record). No guest pointers survive here except this thread's reply buffer.
+/* EAGAIN means an oversized record needs the immediate path.
+ * No guest pointers survive here except this thread's reply buffer.
  */
 static int hl_async_enqueue(const char *name, const struct hl_param *params,
 			    int nparams, __u8 *out, __u64 cap, __u64 *len,
@@ -804,8 +777,6 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	__u64 bytes, control;
 	__u8 *record;
 
-	if (!hl_async_supported)
-		return EAGAIN;
 	hl_hcall_prepare(params, nparams, out, cap);
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
@@ -856,7 +827,7 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 {
 	struct hl_async_wait *wait;
 
-	if (!hl_async_supported || !id)
+	if (!id)
 		return EPROTO;
 	wait = uk_malloc(uk_alloc_get_default(), sizeof(*wait));
 	if (!wait) {
@@ -883,8 +854,7 @@ int hl_hcall_async_int(const char *name, const struct hl_param *params,
 	__u64 completed;
 	int error;
 
-	error = !strcmp(name, "net_wait_async") && !hl_socket_control_supported ? EAGAIN :
-		hl_async_enqueue(name, params, nparams, reply, sizeof(reply), &completed, 0);
+	error = hl_async_enqueue(name, params, nparams, reply, sizeof(reply), &completed, 0);
 	if (error != EAGAIN) {
 		if (error)
 			return -error;
@@ -1150,15 +1120,6 @@ static int hlcall_register(struct uk_init_ctx *ictx __unused)
 devfs_initcall(hlcall_register);
 #endif /* CONFIG_LIBDEVFS */
 
-int hl_hcall_socket_control_supported(void)
-{
-#if CONFIG_LIBDEVFS
-	return hl_socket_control_supported;
-#else
-	return 0;
-#endif
-}
-
 void hl_hcall_interrupt_thread(struct uk_thread *thread)
 {
 #if CONFIG_LIBDEVFS
@@ -1189,14 +1150,7 @@ static int hl_io_try_batch(const char *name, const struct hl_param *params,
 			   int socket)
 {
 #if CONFIG_LIBDEVFS
-	int supported = socket == 3 ? hl_async_supported :
-			socket == 2 ? hl_console_batch_supported :
-			socket ? hl_socket_batch_supported : hl_fs_batch_supported;
-
-	if (socket == 1 && (!strcmp(name, "net_close") || !strcmp(name, "net_poll")))
-		supported = hl_socket_control_supported;
-	if (supported &&
-	    hl_pump_active &&
+	if (hl_pump_active &&
 	    uk_thread_current() != hl_yield_thread &&
 	    uk_thread_current() != hl_pump_idle &&
 	    !uk_lcpu_irqs_disabled())
@@ -1353,7 +1307,7 @@ static int hl_yield_thread_create(struct uk_init_ctx *ictx __unused)
 		return 0;
 	}
 	/* A driverless entry can wait on networking before the first idle. */
-	hl_async_negotiate();
+	hl_async_init();
 	return 0;
 }
 
@@ -1427,10 +1381,6 @@ out:
 /* The host has just restored this guest from a snapshot.  These are put
  * right here, before anything else runs:
  *
- *   the console asks the new host afresh for HostWrite and HostWriteErr,
- *   which the snapshot's may have lacked (hyperlight_console_resume()),
- *   first, so the reports of what follows take the right way out;
- *
  *   the restore count goes up, which drivers read (HLCALL_IOC_RESTORES)
  *   to reseed what their runtimes seeded before the snapshot;
  *
@@ -1460,8 +1410,7 @@ static void hl_resume(void)
 	int rc;
 #endif /* CONFIG_LIBUKRANDOM */
 
-	hl_async_negotiate();
-	hyperlight_console_resume();
+	hl_async_init();
 	hl_restores++;
 #if CONFIG_LIBUKRANDOM
 	rc = uk_random_reseed();
@@ -1560,7 +1509,7 @@ void hyperlight_step_pump(const __u8 *fc, __u64 fc_len,
 
 	if (hl_pc_name_is(call, hl_async_step_fn_name)) {
 #if CONFIG_LIBDEVFS
-		if (!hl_async_supported || hl_async_step(call) < 0) {
+		if (hl_async_step(call) < 0) {
 			uk_pr_err("hyperlight: malformed async completion batch\n");
 			return;
 		}

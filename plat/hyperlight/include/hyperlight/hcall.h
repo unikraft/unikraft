@@ -286,7 +286,6 @@ void hl_hcall_prepare(const struct hl_param *params, int nparams,
 		      void *out, __sz cap);
 
 struct uk_thread;
-int hl_hcall_socket_control_supported(void);
 void hl_hcall_interrupt_thread(struct uk_thread *thread);
 int hl_hcall_console_try(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len);

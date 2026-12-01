@@ -10,12 +10,6 @@
 #include <uk/arch/types.h>
 
 /**
- * Forget which console host functions the host lacked: after a snapshot
- * restore, the host is another, and is asked afresh.
- */
-void hyperlight_console_resume(void);
-
-/**
  * Take the guest log level the host gave at entry (a GuestLogFilter: 0
  * off to 5 trace; 1, errors, for one out of range): kernel messages less
  * severe than it are not sent to the host's log.

@@ -112,7 +112,7 @@ static void hostsock_wake_waiter(void)
 #if CONFIG_LIBDEVFS
 	hostsock_generation++;
 	if (hostsock_waiter && uk_thread_current() != hostsock_waiter) {
-		if (hl_hcall_socket_control_supported() && hostsock_waiting == 2)
+		if (hostsock_waiting == 2)
 			hl_hcall_interrupt_thread(hostsock_waiter);
 		if (!hostsock_waiting)
 			uk_thread_wake(hostsock_waiter);
@@ -327,6 +327,7 @@ static inline __s32 rd_i32(const __u8 *b, size_t off)
  * -EAGAIN when not ready, we let Unikraft's scheduler yield to other
  * threads that can make progress (e.g. a client connecting).
  */
+#if !CONFIG_LIBDEVFS
 static int hostsock_check_ready(int host_fd, int events)
 {
 	/* Pack one pollfd: i32 fd + i16 events + i16 pad = 8 bytes */
@@ -366,6 +367,7 @@ static int hostsock_check_ready(int host_fd, int events)
 
 	return (int)(__s16)(resp[4] | (resp[5] << 8));
 }
+#endif
 
 static unsigned hostsock_publish_events(posix_sock *sock, int revents,
 				       int mask);
@@ -383,7 +385,7 @@ static unsigned hostsock_publish_events(posix_sock *sock, int revents,
 #define HOSTSOCK_READY_OUT	(POLLOUT | HOSTSOCK_ERR)
 
 /*
- * Read the worker's cached readiness, or probe inline on older hosts.
+ * Read the worker's cached readiness, or probe inline without devfs.
  *
  * Every readiness check must go through here, not just the idle-loop
  * rescan: the poll layer waits on the published bits, and they are
@@ -395,10 +397,11 @@ static unsigned hostsock_publish_events(posix_sock *sock, int revents,
  */
 static int hostsock_ready(posix_sock *sock, int events)
 {
+#if CONFIG_LIBDEVFS
+	return hs_of(sock)->revents & (events | HOSTSOCK_ERR);
+#else
 	int revents;
 
-	if (hl_hcall_socket_control_supported())
-		return hs_of(sock)->revents & (events | HOSTSOCK_ERR);
 	/* A dead connection is ready for everything: the read returns EOF
 	 * and the write EPIPE, exactly what a parked thread must see.
 	 */
@@ -409,14 +412,12 @@ static int hostsock_ready(posix_sock *sock, int events)
 	hostsock_publish_events(sock, revents, events);
 	hostsock_wake_waiter();
 	return revents;
+#endif
 }
 
 static void hostsock_refresh(posix_sock *sock, int events)
 {
-	if (!hl_hcall_socket_control_supported()) {
-		hostsock_ready(sock, events);
-		return;
-	}
+#if CONFIG_LIBDEVFS
 	if (sock_dead(sock))
 		hostsock_publish_events(sock, POLLIN | POLLOUT | POLLHUP, events);
 	else {
@@ -424,6 +425,9 @@ static void hostsock_refresh(posix_sock *sock, int events)
 		hostsock_publish_events(sock, hs_of(sock)->revents, events);
 	}
 	hostsock_wake_waiter();
+#else
+	hostsock_ready(sock, events);
+#endif
 }
 
 /* ── Host calls shared by the socket ops and hostsock_resume() ───── */
@@ -1245,11 +1249,12 @@ hostsock_poll_setup(posix_sock *sock)
  */
 int hostsock_rescan_events(void)
 {
+#if CONFIG_LIBDEVFS
+	return 0;
+#else
 	struct hostsock *hs;
 	int woke = 0;
 
-	if (hl_hcall_socket_control_supported())
-		return 0;
 	uk_list_for_each_entry(hs, &hostsock_all, list) {
 		int revents;
 
@@ -1266,6 +1271,7 @@ int hostsock_rescan_events(void)
 
 	hostsock_wake_waiter();
 	return woke;
+#endif
 }
 
 #if CONFIG_LIBDEVFS
@@ -1349,13 +1355,11 @@ static void hostsock_wait_loop(void *arg __unused)
 		__u64 generation;
 
 		hostsock_waiting = 1;
-		if (hl_hcall_socket_control_supported()) {
-			rc = hostsock_scan();
-			if (rc == -EINTR)
-				continue;
-			if (rc < 0)
-				UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
-		}
+		rc = hostsock_scan();
+		if (rc == -EINTR)
+			continue;
+		if (rc < 0)
+			UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
 		generation = hostsock_generation;
 		hostsock_waiting = 2;
 		rc = hl_hcall_async_int("net_wait_async", NULL, 0, &result);
