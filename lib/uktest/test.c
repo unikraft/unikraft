@@ -116,7 +116,6 @@ uk_test_print_stats(struct uk_init_ctx *ictx __unused)
 }
 
 uk_late_initcall(uk_test_print_stats, 0x0);
-#endif /* CONFIG_LIBUKTEST_LOG_STATS */
 
 static void
 _uk_test_compute_assert_stats(struct uk_testcase *esac,
@@ -144,6 +143,8 @@ _uk_test_compute_assert_stats(struct uk_testcase *esac,
 		}
 	}
 }
+
+#endif /* CONFIG_LIBUKTEST_LOG_STATS */
 
 int
 uk_testsuite_run(struct uk_testsuite *suite)
