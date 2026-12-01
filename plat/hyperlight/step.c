@@ -34,6 +34,7 @@
 #include <hyperlight/console.h>
 #include <hyperlight/dispatch.h>
 #include <hyperlight/hcall.h>
+#include <hyperlight/postcard.h>
 #include <hyperlight/resolv.h>
 #include <hyperlight/step.h>
 #include <hyperlight/time.h>
@@ -137,11 +138,19 @@ static void hl_step_forget_pending(void)
  * (0: none), with what this entry saw of the call in flight.  The call's
  * start is reported only if it is still running: a return implies it.
  */
+#if CONFIG_LIBDEVFS
+static int hl_async_flush(void);
+static void hl_async_batch_init(void);
+#endif
+
 static void hl_emit_yield(__u64 ns)
 {
 	struct hl_param p[4];
 	__s32 out, flags = 0;
 
+#if CONFIG_LIBDEVFS
+	hl_async_flush();
+#endif
 	if (hl_done_pending)
 		flags = HL_YIELD_DONE;
 	else if (hl_start_pending)
@@ -181,6 +190,7 @@ static void hl_async_negotiate(void)
 	if (hl_async_supported)
 		(void)hl_hcall_ulong("AsyncHostCallInterruptVersion",
 				    NULL, 0, &version);
+	hl_async_batch_init();
 #endif
 }
 static const char hl_resume_fn_name[] = "resume";
@@ -485,18 +495,48 @@ struct hl_async_wait {
 	__u64 cap, len;
 	int done;
 	int error;
+	__u32 queued_len;
 };
 
 static struct hl_async_wait *hl_async_waiters;
+static unsigned int hl_async_waiter_count;
+#define HL_ASYNC_BATCH_COUNT 64
+static struct hl_async_wait *hl_batch_waiters[HL_ASYNC_BATCH_COUNT];
+static __u8 *hl_batch_buf, *hl_batch_names;
+static __u64 hl_batch_cap, hl_batch_len = 8, hl_batch_names_len;
+static unsigned int hl_batch_count;
+
+static void hl_async_unqueue(struct hl_async_wait *wait)
+{
+	__u64 pos = 8;
+	unsigned int i;
+
+	for (i = 0; i < hl_batch_count; i++) {
+		if (hl_batch_waiters[i] == wait) {
+			memmove(hl_batch_buf + pos,
+				hl_batch_buf + pos + wait->queued_len,
+				hl_batch_len - pos - wait->queued_len);
+			hl_batch_len -= wait->queued_len;
+			memmove(&hl_batch_waiters[i], &hl_batch_waiters[i + 1],
+				(--hl_batch_count - i) * sizeof(wait));
+			wait->queued_len = 0;
+			return;
+		}
+		pos += hl_batch_waiters[i]->queued_len;
+	}
+}
 
 static void hl_async_remove(struct hl_async_wait *wait)
 {
 	struct hl_async_wait **link = &hl_async_waiters;
 
+	if (wait->queued_len)
+		hl_async_unqueue(wait);
 	while (*link && *link != wait)
 		link = &(*link)->next;
 	if (*link)
 		*link = wait->next;
+	hl_async_waiter_count--;
 	uk_free(uk_alloc_get_default(), wait);
 }
 
@@ -505,6 +545,8 @@ static void hl_async_cancel(__u64 id)
 	struct hl_param p = { .type = HL_PV_HLULONG, .u64_val = id };
 	__s32 out;
 
+	if (!id)
+		return;
 	if (hl_hcall_int("CancelAsyncHostCall", &p, 1, &out) < 0)
 		uk_pr_err("hyperlight: failed to cancel async host call\n");
 }
@@ -538,10 +580,168 @@ static __u64 hl_async_u64(const __u8 *p)
 	return (__u64)hl_async_u32(p) | ((__u64)hl_async_u32(p + 4) << 32);
 }
 
+static void hl_async_put_u32(__u8 *p, __u32 value)
+{
+	p[0] = value;
+	p[1] = value >> 8;
+	p[2] = value >> 16;
+	p[3] = value >> 24;
+}
+
+static void hl_async_batch_init(void)
+{
+	__sz len;
+
+	hl_batch_names_len = 0;
+	if (!hl_async_supported)
+		return;
+	if (!hl_batch_buf) {
+		hl_batch_cap = hl_hcall_max_payload();
+		hl_batch_buf = uk_malloc(uk_alloc_get_default(), hl_batch_cap);
+		hl_batch_names = uk_malloc(uk_alloc_get_default(), hl_batch_cap);
+		if (!hl_batch_buf || !hl_batch_names)
+			UK_CRASH("cannot allocate async submission buffers\n");
+	}
+	/* Optional capability: old hosts retain the immediate submission path. */
+	if (hl_hcall_vecbytes("AsyncHostCallBatchNames", NULL, 0,
+			     hl_batch_names, hl_batch_cap, &len) < 0)
+		return;
+	if (len < 4 || hl_async_u32(hl_batch_names) != 1)
+		UK_CRASH("invalid async batch capability\n");
+	hl_batch_names_len = len;
+}
+
+static int hl_async_batch_name(const __u8 *name, __u64 len)
+{
+	__u64 pos = 4;
+	__u32 n;
+
+	while (pos < hl_batch_names_len) {
+		if (hl_batch_names_len - pos < 4)
+			UK_CRASH("truncated async batch name\n");
+		n = hl_async_u32(hl_batch_names + pos);
+		pos += 4;
+		if (n > hl_batch_names_len - pos)
+			UK_CRASH("invalid async batch name length\n");
+		if (n == len && !memcmp(name, hl_batch_names + pos, n))
+			return 1;
+		pos += n;
+	}
+	return 0;
+}
+
+static int hl_async_flush(void)
+{
+	__u8 ids[HL_ASYNC_BATCH_COUNT * 12];
+	struct hl_param p = { .type = HL_PV_HLVECBYTES };
+	__sz len;
+	unsigned int i, j;
+	__u64 id;
+	int woke = 0;
+	struct hl_async_wait *wait;
+
+	if (!hl_batch_count)
+		return 0;
+	hl_async_put_u32(hl_batch_buf, 1);
+	hl_async_put_u32(hl_batch_buf + 4, hl_batch_count);
+	p.vec.ptr = hl_batch_buf;
+	p.vec.len = hl_batch_len;
+	if (hl_hcall_vecbytes("AsyncHostCallBatch", &p, 1,
+			     ids, sizeof(ids), &len) < 0 ||
+	    len != hl_batch_count * 12)
+		UK_CRASH("async submission batch failed\n");
+	for (i = 0; i < hl_batch_count; i++) {
+		id = hl_async_u64(ids + i * 12);
+		wait = hl_batch_waiters[i];
+		wait->id = id;
+		wait->queued_len = 0;
+		if (id) {
+			for (j = 0; j < i; j++)
+				if (hl_batch_waiters[j]->id == id)
+					UK_CRASH("duplicate async submission ID\n");
+		} else {
+			if (wait->cap < 5)
+				UK_CRASH("invalid immediate batch result\n");
+			wait->out[0] = 0;
+			memcpy(wait->out + 1, ids + i * 12 + 8, 4);
+			wait->len = 5;
+			wait->done = 1;
+			uk_thread_wake(wait->thread);
+			woke = 1;
+		}
+	}
+	hl_batch_count = 0;
+	hl_batch_len = 8;
+	return woke;
+}
+
+static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
+{
+	int error;
+
+	while (!wait->done) {
+		if (uk_thread_is_interrupted(wait->thread)) {
+			hl_async_cancel(wait->id);
+			hl_async_remove(wait);
+			return EINTR;
+		}
+		uk_thread_block(wait->thread);
+		uk_sched_yield();
+	}
+	*len = wait->len;
+	error = wait->error ? wait->error : (wait->len > wait->cap ? ENOBUFS : 0);
+	hl_async_remove(wait);
+	return error;
+}
+
+/* EAGAIN means use the immediate path (not negotiated, or an oversized
+ * record). No guest pointers survive here except this thread's reply buffer.
+ */
+static int hl_async_enqueue(const char *name, const struct hl_param *params,
+			    int nparams, __u8 *out, __u64 cap, __u64 *len)
+{
+	struct hl_async_wait *wait;
+	__u64 bytes, control;
+	__u8 *record;
+
+	if (!hl_batch_names_len)
+		return EAGAIN;
+	hl_hcall_prepare(params, nparams, out, cap);
+	if (hl_async_waiter_count >= 1024)
+		return ENOBUFS;
+	if (hl_batch_count == HL_ASYNC_BATCH_COUNT ||
+	    hl_batch_cap - hl_batch_len < 8)
+		hl_async_flush();
+	record = hl_batch_buf + hl_batch_len;
+	bytes = hl_pc_encode_call(record + 8, hl_batch_cap - hl_batch_len - 8,
+				 name, HL_RT_VECBYTES, params, nparams, &control);
+	if (!bytes && hl_batch_count) {
+		hl_async_flush();
+		record = hl_batch_buf + hl_batch_len;
+		bytes = hl_pc_encode_call(record + 8, hl_batch_cap - hl_batch_len - 8,
+					 name, HL_RT_VECBYTES, params, nparams, &control);
+	}
+	if (!bytes)
+		return EAGAIN;
+	wait = uk_malloc(uk_alloc_get_default(), sizeof(*wait));
+	if (!wait)
+		return ENOMEM;
+	*wait = (struct hl_async_wait) {
+		.next = hl_async_waiters, .thread = uk_thread_current(),
+		.out = out, .cap = cap, .queued_len = bytes + 8,
+	};
+	hl_async_put_u32(record, bytes);
+	hl_async_put_u32(record + 4, control);
+	hl_async_waiters = wait;
+	hl_async_waiter_count++;
+	hl_batch_waiters[hl_batch_count++] = wait;
+	hl_batch_len += bytes + 8;
+	return hl_async_await(wait, len);
+}
+
 static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 {
 	struct hl_async_wait *wait;
-	int error;
 
 	if (!hl_async_supported || !id)
 		return EPROTO;
@@ -558,19 +758,8 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 		.cap = cap,
 	};
 	hl_async_waiters = wait;
-	while (!wait->done) {
-		if (uk_thread_is_interrupted(wait->thread)) {
-			hl_async_cancel(wait->id);
-			hl_async_remove(wait);
-			return EINTR;
-		}
-		uk_thread_block(wait->thread);
-		uk_sched_yield();
-	}
-	*len = wait->len;
-	error = wait->error ? wait->error : (wait->len > cap ? ENOBUFS : 0);
-	hl_async_remove(wait);
-	return error;
+	hl_async_waiter_count++;
+	return hl_async_await(wait, len);
 }
 
 int hl_hcall_async_int(const char *name, const struct hl_param *params,
@@ -581,6 +770,17 @@ int hl_hcall_async_int(const char *name, const struct hl_param *params,
 	__u64 completed;
 	int error;
 
+	/* A zero readiness reply must reach the worker before another thread
+	 * can add interests: it parks without rechecking after that reply.
+	 */
+	error = !strcmp(name, "net_wait_async") ? EAGAIN :
+		hl_async_enqueue(name, params, nparams, reply, sizeof(reply), &completed);
+	if (error != EAGAIN) {
+		if (error)
+			return -error;
+		len = completed;
+		goto decode;
+	}
 	if (hl_hcall_vecbytes(name, params, nparams, reply, sizeof(reply),
 			      &len) < 0)
 		return -EIO;
@@ -593,6 +793,7 @@ int hl_hcall_async_int(const char *name, const struct hl_param *params,
 			return -error;
 		len = completed;
 	}
+decode:
 	if (len != 5 || reply[0] != 0)
 		return -EPROTO;
 	*result = (__s32)hl_async_u32(reply + 1);
@@ -617,6 +818,8 @@ static void hl_async_restore(void)
 	struct hl_async_wait *wait;
 
 	for (wait = hl_async_waiters; wait; wait = wait->next) {
+		if (wait->queued_len)
+			hl_async_unqueue(wait);
 		/* Even a delivered waiter must leave the old ID namespace. */
 		wait->id = 0;
 		if (wait->done)
@@ -729,6 +932,13 @@ static int hl_host_call(struct hlcall_hostcall *arg)
 	p[1].type = HL_PV_HLVECBYTES;
 	p[1].vec.ptr = hl_args_buf + hc.name_len;
 	p[1].vec.len = (__u32)hc.args_len;
+	if (hl_async_batch_name(hl_args_buf, hc.name_len)) {
+		int error = hl_async_enqueue("HostCall", p, 2, hc.out,
+					    hc.out_cap, &arg->out_len);
+
+		if (error != EAGAIN)
+			return error;
+	}
 	/* Into a kernel buffer as large as any reply (a G2H reply half), so
 	 * the reply arrives whole, and only then into the driver's, which
 	 * may be too small for it (ENOBUFS, with its length, below).
@@ -1027,6 +1237,13 @@ int hyperlight_step_halt(__nsec wakeup_time)
 {
 	struct uk_thread *cur = uk_thread_current();
 
+#if CONFIG_LIBDEVFS
+	/* Immediate network replies make threads runnable again. Let the
+	 * existing idle loop schedule them before declaring the VM blocked.
+	 */
+	if (hl_async_flush())
+		return 1;
+#endif
 	/* A pump is driving the scheduler and its idle thread reached a
 	 * halt: the run queue has drained.  Record the deadline and hand
 	 * the vCPU back; the next pump switches into us again right here.

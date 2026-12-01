@@ -36,8 +36,8 @@
  * when the first socket is created: the host decides how much one call
  * carries, the guest never guesses.  Heap, not stack -- a payload does not
  * fit a thread stack -- and shared: the single vCPU and the hcall spinlock
- * keep every use exclusive. A deferred policy check may yield only after
- * the host call has copied its input; no shared buffer survives that wait.
+ * keep every use exclusive. An async submission copies its input into the
+ * guest batch or host before yielding; no shared buffer survives that wait.
  */
 static __u8 *g_recv_buf;	/* a net_recvfrom result */
 static __u8 *g_send_buf;	/* gathered iovecs for net_send */

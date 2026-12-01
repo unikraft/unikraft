@@ -84,7 +84,8 @@ static void hl_touch(const void *buf, __sz len)
 		(void)*(volatile const __u8 *)MAX(p, (__uptr)buf);
 }
 
-static void hl_touch_params(const struct hl_param *params, int nparams)
+void hl_hcall_prepare(const struct hl_param *params, int nparams,
+		      void *out, __sz cap)
 {
 	int i;
 
@@ -94,6 +95,7 @@ static void hl_touch_params(const struct hl_param *params, int nparams)
 		else if (params[i].type == HL_PV_HLVECBYTES)
 			hl_touch(params[i].vec.ptr, params[i].vec.len);
 	}
+	hl_touch(out, cap);
 }
 
 __u64 hl_utf8_decode(const __u8 *s, __u64 len, __u32 *cp)
@@ -230,8 +232,7 @@ static int hl_call(const char *func_name, __u8 ret_type,
 	if (!hl_hcall_ready() || nparams < 0 || nparams > HL_MAX_PARAMS ||
 	    (nparams && !params))
 		return -1;
-	hl_touch_params(params, nparams);
-	hl_touch(out->buf, out->cap);
+	hl_hcall_prepare(params, nparams, out->buf, out->cap);
 	if (hcall_enter(&irqf) < 0)
 		return -1;
 	req = hl_transport_request_buf();

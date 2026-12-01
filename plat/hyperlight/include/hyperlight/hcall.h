@@ -275,6 +275,10 @@ struct hl_param {
 	};
 };
 
+/* Fault in caller buffers before modifying shared transport/batch storage. */
+void hl_hcall_prepare(const struct hl_param *params, int nparams,
+		      void *out, __sz cap);
+
 /* hl_hcall_* failures besides -1, the call did not reach the host. */
 #define HL_HCALL_REFUSED	(-2)	/* it answered with an error */
 #define HL_HCALL_BAD_RESULT	(-3)	/* it ran it; the result is unusable */
@@ -298,7 +302,8 @@ int hl_hcall_int(const char *func_name,
 
 /*
  * A typed integer call using the async completion envelope: tag 0 + LE i32,
- * or tag 2 + request ID. Parks only the calling thread for a pending reply.
+ * or tag 2 + request ID. Batchable calls park before submission; immediate
+ * batch results resume in the same VM entry. Only the calling thread parks.
  * Requires CONFIG_LIBDEVFS; returns 0 or a negative errno.
  */
 int hl_hcall_async_int(const char *name, const struct hl_param *params,
