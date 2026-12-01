@@ -78,8 +78,9 @@ __u64 hl_utf8_decode(const __u8 *s, __u64 len, __u32 *cp);
  * Queue the result of guest function call @a cid (see
  * hl_transport_respond()), under the lock host calls take, so it cannot
  * meet one half made.
+ * @a bytes selects a VecBytes result rather than pre-encoded control bytes.
  */
-int hl_hcall_respond(__u32 cid, const __u8 *payload, __u64 len);
+int hl_hcall_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes);
 
 /**
  * Call GetExnStackTop() to query the scratch exception stack top GVA.
@@ -171,6 +172,7 @@ __u64 hl_call_get_wall_clock_ns(void);
  *          provide @a len bytes.
  */
 int hl_call_get_random_bytes(__u8 *out_buf, __sz len);
+int hl_call_get_random_bytes_async(__u8 *out_buf, __sz len);
 
 /**
  * Call HostWrite -- send standard output to the host, as bytes.
@@ -197,6 +199,10 @@ __ssz hl_call_host_write(const char *buf, __sz len);
  * function, so the host can keep standard error apart.
  */
 __ssz hl_call_host_write_err(const char *buf, __sz len);
+
+/* Normal stream I/O; the console callbacks above remain immediate. */
+int hl_call_read_stdin_async(char *out_buf, __sz buf_sz);
+__ssz hl_call_host_write_async(const char *buf, __sz len, int err);
 
 /* GuestLogData levels (hyperlight-common guest_log_level.rs). */
 #define HL_LOG_TRACE		0
@@ -279,6 +285,12 @@ struct hl_param {
 void hl_hcall_prepare(const struct hl_param *params, int nparams,
 		      void *out, __sz cap);
 
+struct uk_thread;
+int hl_hcall_socket_control_supported(void);
+void hl_hcall_interrupt_thread(struct uk_thread *thread);
+int hl_hcall_console_try(const char *name, const struct hl_param *params,
+			 int nparams, void *out, __sz cap, __sz *len);
+
 /* hl_hcall_* failures besides -1, the call did not reach the host. */
 #define HL_HCALL_REFUSED	(-2)	/* it answered with an error */
 #define HL_HCALL_BAD_RESULT	(-3)	/* it ran it; the result is unusable */
@@ -308,6 +320,28 @@ int hl_hcall_int(const char *func_name,
  */
 int hl_hcall_async_int(const char *name, const struct hl_param *params,
 		      int nparams, __s32 *result);
+
+/* Hostfs operations may park in an active pump. Boot/restore and
+ * interrupt-disabled calls stay immediate. Return 0 or a negative errno.
+ */
+int hl_hcall_fs_int(const char *name, const struct hl_param *params,
+		    int nparams, __s32 *out);
+int hl_hcall_fs_vecbytes(const char *name, const struct hl_param *params,
+			 int nparams, void *out, __sz cap, __sz *len);
+
+/* Socket operations use owned completion buffers before resuming the caller.
+ * Non-parkable contexts and old hosts retain the immediate typed calls.
+ */
+int hl_hcall_net_int(const char *name, const struct hl_param *params,
+		     int nparams, __s32 *out);
+int hl_hcall_net_vecbytes(const char *name, const struct hl_param *params,
+			  int nparams, void *out, __sz cap, __sz *len);
+
+/* Runtime platform queries may park; boot/restore remain immediate. */
+int hl_hcall_platform_int(const char *name, const struct hl_param *params,
+			 int nparams, __s32 *out);
+int hl_hcall_platform_vecbytes(const char *name, const struct hl_param *params,
+			      int nparams, void *out, __sz cap, __sz *len);
 
 /**
  * Call a host function returning u64.

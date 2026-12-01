@@ -15,6 +15,7 @@
 
 #include <uk/alloc.h>
 #include <uk/essentials.h>
+#include <uk/thread.h>
 #include <vfscore/vnode.h>
 #include <vfscore/mount.h>
 
@@ -26,13 +27,57 @@ extern struct vnops hostfs_vnops;
 
 struct hostfs_io hostfs_io;
 
+struct hostfs_buffer {
+	struct uk_list_head link;
+	struct uk_thread *owner;
+	__u8 data[];
+};
+
+static UK_LIST_HEAD(hostfs_buffers);
+
+__u8 *hostfs_io_acquire(void)
+{
+	struct hostfs_buffer *buf = malloc(sizeof(*buf) + hostfs_io.result_max);
+
+	if (!buf)
+		return NULL;
+	buf->owner = uk_thread_current();
+	uk_list_add_tail(&buf->link, &hostfs_buffers);
+	return buf->data;
+}
+
+void hostfs_io_release(__u8 **data)
+{
+	struct hostfs_buffer *buf;
+
+	if (!*data)
+		return;
+	buf = __containerof(*data, struct hostfs_buffer, data);
+	uk_list_del(&buf->link);
+	free(buf);
+	*data = NULL;
+}
+
+static void hostfs_thread_term(struct uk_thread *thread)
+{
+	struct hostfs_buffer *buf, *next;
+
+	uk_list_for_each_entry_safe(buf, next, &hostfs_buffers, link) {
+		if (buf->owner == thread) {
+			uk_list_del(&buf->link);
+			free(buf);
+		}
+	}
+}
+
+UK_THREAD_INIT_PRIO_FLAGS(0, hostfs_thread_term, 0, 0);
+
 int hostfs_io_init(void)
 {
 	__u64 max = hl_hcall_max_payload();
 	__u64 chunk, preferred;
-	__u8 *blk;
 
-	if (hostfs_io.rbuf)
+	if (hostfs_io.result_max)
 		return 0;
 	if (unlikely(max <= HOSTFS_STATUS_LEN))
 		return EIO;
@@ -43,11 +88,6 @@ int hostfs_io_init(void)
 	    preferred > 0 && preferred < chunk)
 		chunk = preferred;
 
-	blk = uk_malloc(uk_alloc_get_default(), max + chunk);
-	if (unlikely(!blk))
-		return ENOMEM;
-	hostfs_io.rbuf = blk;
-	hostfs_io.wbuf = blk + max;
 	hostfs_io.result_max = max;
 	hostfs_io.chunk = chunk;
 	return 0;

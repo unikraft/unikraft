@@ -153,10 +153,12 @@ __s64 hl_transport_recv(__u8 *buf, __u64 cap, __u8 *kind, __u32 *cid,
  * Queue the result of guest function call @a cid on G2H.  The host reads
  * it once the guest halts, so no notification is sent, and no host call
  * can be made until then.  One result per entry.
+ * With @a bytes set, encode @a payload as a VecBytes result; otherwise it is
+ * an already encoded result with no external values.
  *
  * @return 0 on success, -1 on a transport error.
  */
-int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len);
+int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes);
 
 /**
  * Retire completed G2H chains and report completion through the mailbox

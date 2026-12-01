@@ -62,6 +62,8 @@
 
 #include <sys/ioctl.h>
 #include <uk/arch/types.h>
+
+__sz hyperlight_step_result(const __u8 **report);
 #include <uk/config.h>
 #include <uk/essentials.h>
 #include <hyperlight/postcard.h>
@@ -163,7 +165,7 @@ struct hlcall_hostcall {
  * Run one cooperative step: dispose of the in-flight FunctionCall, drive
  * the scheduler until it would go idle, then report the next-wakeup
  * deadline to the host via the `Yield` host function and return so the
- * dispatch handler can push the void result and halt.
+ * dispatch handler can push the yield/submission report and halt.
  *
  * @param fc      The Postcard FunctionCall that entered the guest
  *                (a stable copy; the H2G buffers it came in are reposted

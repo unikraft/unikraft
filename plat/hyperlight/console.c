@@ -38,6 +38,7 @@
  */
 
 #include <uk/console/driver.h>
+#include <string.h>
 #include <uk/print.h>
 #include <hyperlight/console.h>
 #include <hyperlight/hcall.h>
@@ -61,13 +62,15 @@ void hyperlight_console_resume(void)
  * HostWrite once the hcall subsystem is up; what it did not send, and all
  * of it before, goes out through DebugPrint, which needs nothing.
  */
-static __ssz hyperlight_console_out(struct uk_console *dev __unused,
-				    const char *buf, __sz len)
+static __ssz hl_console_out(const char *buf, __sz len, int async)
 {
 	__ssz sent = 0;
 
 	if (hl_hcall_ready() && !no_host_write) {
-		sent = hl_call_host_write(buf, len);
+		sent = async ? hl_call_host_write_async(buf, len, 0) :
+			       hl_call_host_write(buf, len);
+		if (sent < HL_HCALL_BAD_RESULT)
+			return sent;
 		if (sent == HL_HCALL_REFUSED)
 			no_host_write = __true;
 		if (sent < 0)
@@ -97,21 +100,67 @@ static __ssz hyperlight_console_out(struct uk_console *dev __unused,
  * Standard error, kept apart from standard output by HostWriteErr; what
  * that does not send goes the way of standard output.
  */
-static __ssz hyperlight_console_err(struct uk_console *dev,
-				    const char *buf, __sz len)
+static __ssz hl_console_err(const char *buf, __sz len, int async)
 {
 	__ssz sent = 0;
 
 	if (hl_hcall_ready() && !no_host_write_err) {
-		sent = hl_call_host_write_err(buf, len);
+		sent = async ? hl_call_host_write_async(buf, len, 1) :
+			       hl_call_host_write_err(buf, len);
+		if (sent < HL_HCALL_BAD_RESULT)
+			return sent;
 		if (sent == HL_HCALL_REFUSED)
 			no_host_write_err = __true;
 		if (sent < 0)
 			sent = 0;
 	}
-	if ((__sz)sent < len)
-		hyperlight_console_out(dev, buf + sent, len - sent);
+	if ((__sz)sent < len) {
+		__ssz rest = hl_console_out(buf + sent, len - sent, async);
+
+		if (rest < 0)
+			return sent ? sent : rest;
+	}
 	return len;
+}
+
+static __ssz hyperlight_console_out(struct uk_console *dev __unused,
+				    const char *buf, __sz len)
+{
+	return hl_console_out(buf, len, 0);
+}
+
+static __ssz hyperlight_console_err(struct uk_console *dev __unused,
+				    const char *buf, __sz len)
+{
+	return hl_console_err(buf, len, 0);
+}
+
+__ssz hyperlight_stdio_write(const char *buf, __sz len, int err)
+{
+#if CONFIG_LIBUKCONSOLE_ONLCR
+	__sz sent = 0;
+
+	while (sent < len) {
+		const char *nl = memchr(buf + sent, '\n', len - sent);
+		__sz n = nl ? (__sz)(nl - buf - sent) : len - sent;
+		__ssz rc = err ? hl_console_err(buf + sent, n, 1) :
+				hl_console_out(buf + sent, n, 1);
+
+		if (rc < 0)
+			return sent ? (__ssz)sent : rc;
+		sent += rc;
+		if ((__sz)rc < n || !nl)
+			break;
+		rc = err ? hl_console_err("\r\n", 2, 1) :
+			   hl_console_out("\r\n", 2, 1);
+		if (rc < 0)
+			return sent ? (__ssz)sent : rc;
+		sent++;
+	}
+	return sent;
+#else
+	return err ? hl_console_err(buf, len, 1) : hl_console_out(buf, len, 1);
+#endif
 }
 
 /*
@@ -233,9 +282,8 @@ static __ssz hyperlight_console_in(struct uk_console *dev __unused,
 /*
  * Whether a stream reaches a terminal: the host's ConsoleIsTerminal says
  * for its own stdin, stdout and stderr, which the console's streams are.
- * Asked each time, as a restored guest runs for another host process.  A
- * host without it, or before the hcall subsystem is up, is taken to be a
- * terminal, as the console was before hosts said.
+ * Asked each time, as a restored guest runs for another host process.
+ * Normal thread queries park; early boot and non-parkable contexts do not.
  */
 static __bool hyperlight_console_terminal(struct uk_console *dev __unused,
 					  int stream)
@@ -247,8 +295,10 @@ static __bool hyperlight_console_terminal(struct uk_console *dev __unused,
 		return __true;
 	p[0].type = HL_PV_HLINT;
 	p[0].i32_val = stream;
-	if (hl_hcall_int("ConsoleIsTerminal", p, 1, &terminal) < 0)
-		return __true;
+	if (hl_hcall_platform_int("ConsoleIsTerminal", p, 1, &terminal) < 0) {
+		uk_pr_err("hyperlight: terminal query failed\n");
+		return __false;
+	}
 	return terminal != 0;
 }
 

@@ -20,7 +20,7 @@
 
 #include <hyperlight/hcall.h>
 
-static int hyperlight_random_bytes(__u8 *buf, __sz size)
+static int hyperlight_entropy(__u8 *buf, __sz size, int runtime)
 {
 	/* hluk serves at most 4 KiB per call; 256-byte calls stay well inside
 	 * one transport buffer, and a seed is only 32 bytes.
@@ -28,18 +28,32 @@ static int hyperlight_random_bytes(__u8 *buf, __sz size)
 	while (size) {
 		__sz n = size < 256 ? size : 256;
 
-		if (hl_call_get_random_bytes(buf, n) < 0)
-			return -EIO;
+		int rc = runtime ? hl_call_get_random_bytes_async(buf, n) :
+				   hl_call_get_random_bytes(buf, n);
+
+		if (rc < 0)
+			return runtime ? rc : -EIO;
 		buf += n;
 		size -= n;
 	}
 	return 0;
 }
 
+static int hyperlight_random_bytes(__u8 *buf, __sz size)
+{
+	return hyperlight_entropy(buf, size, 1);
+}
+
+/* Reseeding may run under the software generator's spinlock. */
+static int hyperlight_seed_bytes(__u8 *buf, __sz size)
+{
+	return hyperlight_entropy(buf, size, 0);
+}
+
 static struct uk_random_driver_ops hyperlight_random_ops = {
 	.random_bytes = hyperlight_random_bytes,
-	.seed_bytes = hyperlight_random_bytes,
-	.seed_bytes_fb = hyperlight_random_bytes,
+	.seed_bytes = hyperlight_seed_bytes,
+	.seed_bytes_fb = hyperlight_seed_bytes,
 };
 
 static struct uk_random_driver hyperlight_random_driver = {
@@ -58,3 +72,70 @@ static int hyperlight_random_init(struct ukplat_bootinfo *bi __unused)
 }
 
 UK_BOOT_EARLYTAB_ENTRY(hyperlight_random_init, UK_RANDOM_EARLY_DRIVER_PRIO);
+
+#if CONFIG_LIBUKRANDOM_DEVFS && CONFIG_LIBVFSCORE
+#include <devfs/device.h>
+#include <vfscore/uio.h>
+
+/* The legacy hwrng adapter returns a byte count as an errno. Keep the
+ * host-entropy device's parkable I/O and errno translation platform-local.
+ */
+static int hyperlight_hwrng_read(struct device *dev __unused,
+				struct uio *uio, int flags __unused)
+{
+	ssize_t before = uio->uio_resid;
+
+	for (int i = 0; i < uio->uio_iovcnt && uio->uio_resid; i++) {
+		__sz n = MIN(uio->uio_iov[i].iov_len, (__sz)uio->uio_resid);
+		int rc = hyperlight_random_bytes(uio->uio_iov[i].iov_base, n);
+
+		if (rc)
+			return before == uio->uio_resid ? -rc : 0;
+		uio->uio_resid -= n;
+		uio->uio_offset += n;
+	}
+	return 0;
+}
+
+static int hyperlight_hwrng_write(struct device *dev __unused,
+				 struct uio *uio __unused, int flags __unused)
+{
+	return EPERM;
+}
+
+static struct devops hyperlight_hwrng_ops = {
+	.open = dev_noop_open,
+	.close = dev_noop_close,
+	.read = hyperlight_hwrng_read,
+	.write = hyperlight_hwrng_write,
+	.ioctl = dev_noop_ioctl,
+};
+
+static struct driver hyperlight_hwrng_driver = {
+	.devops = &hyperlight_hwrng_ops,
+	.name = "hwrng",
+};
+
+static int hyperlight_hwrng_init(struct uk_init_ctx *ictx __unused)
+{
+	struct device *old;
+	int rc = device_open("hwrng", 0, &old);
+
+	if (rc)
+		goto fail;
+	rc = device_close(old);
+	if (rc)
+		goto fail;
+	rc = device_destroy(old);
+	if (rc)
+		goto fail;
+	rc = device_create(&hyperlight_hwrng_driver, "hwrng", D_CHR, NULL);
+	if (!rc)
+		return 0;
+fail:
+	uk_pr_err("hyperlight: cannot install host entropy device: %d\n", rc);
+	return -rc;
+}
+
+uk_late_initcall(hyperlight_hwrng_init, 0x0);
+#endif

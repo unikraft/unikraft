@@ -179,7 +179,7 @@ static int hyperlight_shutdown(void)
 	/*
 	 * A halt in the middle of a guest function call (the workload's
 	 * main thread exited and ukboot is shutting the system down, under
-	 * the step pump or not) completes that call with a void result too,
+	 * the step pump or not) completes that call with an empty byte vector too,
 	 * so the host reads a clean exit rather than a truncated call; a
 	 * halt before boot has ended (a program that exits during it) is
 	 * the end of boot.  The report goes first: it is a host call, and
@@ -201,7 +201,7 @@ static int hyperlight_shutdown(void)
 	hyperlight_report_exit();
 	if (!hyperlight_booted())
 		hyperlight_halt_boot_done();
-	hyperlight_dispatch_push_void_result();
+	hyperlight_dispatch_push_empty_result();
 	hyperlight_halt_to_host();
 }
 

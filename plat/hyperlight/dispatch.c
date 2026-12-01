@@ -14,7 +14,7 @@
  * running the vCPU.
  *
  * The dispatch handler takes the FunctionCall off H2G, hands it to the
- * cooperative step pump (step.c), queues a void result on G2H, and
+ * cooperative step pump (step.c), queues its byte-vector report on G2H, and
  * halts via port 108.  The host also enters here to have the transport
  * put in its canonical state before a snapshot; that message gets no
  * result.
@@ -208,32 +208,35 @@ void hyperlight_dispatch_init(void)
 /* ── Dispatch inner ─────────────────────────────────────────────── */
 
 /* Answer the call in flight, if any, with @res, once. */
-static void hyperlight_dispatch_push_result(const __u8 *res, __sz len)
+static void hyperlight_dispatch_push_result(const __u8 *res, __sz len, int bytes)
 {
 	if (!g_call_cid)
 		return;
-	if (hl_hcall_respond(g_call_cid, res, len) < 0)
-		uk_pr_err("dispatch: cannot send the result of call %u\n",
-			  g_call_cid);
+	if (hl_hcall_respond(g_call_cid, res, len, bytes) < 0)
+		UK_CRASH("dispatch: cannot send the result of call %u\n", g_call_cid);
 	g_call_cid = 0;
 }
 
-/* Answer the call in flight with the pre-encoded void
- * FunctionCallResult.  Also used by the shutdown path, so the host's
+int hyperlight_dispatch_active(void)
+{
+	return g_call_cid != 0;
+}
+
+/* Answer the call in flight with an empty byte vector.
+ * Also used by the shutdown path, so the host's
  * call in flight (`step` under the pump) completes normally when the
  * guest process exits.
  */
-void hyperlight_dispatch_push_void_result(void)
+void hyperlight_dispatch_push_empty_result(void)
 {
-	hyperlight_dispatch_push_result(HL_VOID_RESULT,
-					sizeof(HL_VOID_RESULT));
+	hyperlight_dispatch_push_result(NULL, 0, 1);
 }
 
 /* Answer the call in flight with an error: it never ran. */
 static void hyperlight_dispatch_push_refused_result(void)
 {
 	hyperlight_dispatch_push_result(HL_REFUSED_RESULT,
-					sizeof(HL_REFUSED_RESULT));
+					sizeof(HL_REFUSED_RESULT), 0);
 }
 
 /*
@@ -368,7 +371,16 @@ hyperlight_dispatch_inner(void)
 	 */
 	if (unlikely(!hyperlight_boot_stack_intact()))
 		hyperlight_boot_stack_crash();
-	hyperlight_dispatch_push_void_result();
+#if CONFIG_HYPERLIGHT_STEP
+	{
+		const __u8 *report;
+		__sz len = hyperlight_step_result(&report);
+
+		hyperlight_dispatch_push_result(report, len, 1);
+	}
+#else
+	hyperlight_dispatch_push_empty_result();
+#endif
 }
 
 /* ── Snapshot pre-fault ─────────────────────────────────────────── */

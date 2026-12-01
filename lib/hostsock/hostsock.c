@@ -4,7 +4,7 @@
 /*
  * hostsock — Unikraft socket driver backed by Hyperlight host functions.
  *
- * Each socket operation makes a synchronous host call via hl_hcall_*.
+ * Ordinary operations park on batched host futures via hl_hcall_*.
  * The host manages the real sockets; the guest holds the host-side id
  * plus what it takes to re-create the socket after a snapshot restore
  * (struct hostsock, hostsock_resume).
@@ -35,9 +35,9 @@
  * Transfer buffers, sized from the host's G2H pool (hl_hcall_max_payload)
  * when the first socket is created: the host decides how much one call
  * carries, the guest never guesses.  Heap, not stack -- a payload does not
- * fit a thread stack -- and shared: the single vCPU and the hcall spinlock
- * keep every use exclusive. An async submission copies its input into the
- * guest batch or host before yielding; no shared buffer survives that wait.
+ * fit a thread stack -- and shared between non-yielding sections. Submissions
+ * copy their input before parking. Socket waiters own completion storage and
+ * copy it here only when the caller resumes, before any further scheduling.
  */
 static __u8 *g_recv_buf;	/* a net_recvfrom result */
 static __u8 *g_send_buf;	/* gathered iovecs for net_send */
@@ -93,6 +93,7 @@ struct hostsock {
 	int backlog;			/* listen() argument */
 	int reuseaddr, reuseport;	/* SOL_SOCKET options to replay */
 	posix_sock *psock;		/* its file, once poll_setup() saw it */
+	int revents;
 	struct uk_list_head list;	/* on hostsock_all */
 };
 
@@ -102,15 +103,20 @@ static UK_LIST_HEAD(hostsock_all);
 #if CONFIG_LIBDEVFS
 static struct uk_thread *hostsock_waiter;
 static int hostsock_waiting;
+static __u64 hostsock_generation;
 static void hostsock_wait_loop(void *arg);
 #endif
 
 static void hostsock_wake_waiter(void)
 {
 #if CONFIG_LIBDEVFS
-	if (hostsock_waiter && !hostsock_waiting &&
-	    uk_thread_current() != hostsock_waiter)
-		uk_thread_wake(hostsock_waiter);
+	hostsock_generation++;
+	if (hostsock_waiter && uk_thread_current() != hostsock_waiter) {
+		if (hl_hcall_socket_control_supported() && hostsock_waiting == 2)
+			hl_hcall_interrupt_thread(hostsock_waiter);
+		if (!hostsock_waiting)
+			uk_thread_wake(hostsock_waiter);
+	}
 #endif
 }
 
@@ -164,6 +170,7 @@ static struct hostsock *hs_new(int host_fd, int family, int type,
 static void hs_free(struct hostsock *hs)
 {
 	uk_list_del(&hs->list);
+	hostsock_wake_waiter();
 	uk_free(uk_alloc_get_default(), hs);
 }
 
@@ -376,8 +383,7 @@ static unsigned hostsock_publish_events(posix_sock *sock, int revents,
 #define HOSTSOCK_READY_OUT	(POLLOUT | HOSTSOCK_ERR)
 
 /*
- * Ask the host whether @sock is ready for @events (POLLIN and/or POLLOUT)
- * and publish the answer as the socket's guest-side readiness state.
+ * Read the worker's cached readiness, or probe inline on older hosts.
  *
  * Every readiness check must go through here, not just the idle-loop
  * rescan: the poll layer waits on the published bits, and they are
@@ -391,6 +397,8 @@ static int hostsock_ready(posix_sock *sock, int events)
 {
 	int revents;
 
+	if (hl_hcall_socket_control_supported())
+		return hs_of(sock)->revents & (events | HOSTSOCK_ERR);
 	/* A dead connection is ready for everything: the read returns EOF
 	 * and the write EPIPE, exactly what a parked thread must see.
 	 */
@@ -401,6 +409,21 @@ static int hostsock_ready(posix_sock *sock, int events)
 	hostsock_publish_events(sock, revents, events);
 	hostsock_wake_waiter();
 	return revents;
+}
+
+static void hostsock_refresh(posix_sock *sock, int events)
+{
+	if (!hl_hcall_socket_control_supported()) {
+		hostsock_ready(sock, events);
+		return;
+	}
+	if (sock_dead(sock))
+		hostsock_publish_events(sock, POLLIN | POLLOUT | POLLHUP, events);
+	else {
+		hs_of(sock)->revents &= ~(events | HOSTSOCK_ERR);
+		hostsock_publish_events(sock, hs_of(sock)->revents, events);
+	}
+	hostsock_wake_waiter();
 }
 
 /* ── Host calls shared by the socket ops and hostsock_resume() ───── */
@@ -414,8 +437,9 @@ static int hc_socket(int family, int type, int protocol)
 	p[0].type = HL_PV_HLINT; p[0].i32_val = family;
 	p[1].type = HL_PV_HLINT; p[1].i32_val = type;
 	p[2].type = HL_PV_HLINT; p[2].i32_val = protocol;
-	if (hl_hcall_int("net_socket", p, 3, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_socket", p, 3, &ret);
+	if (rc < 0)
+		return rc;
 	return ret;
 }
 
@@ -425,9 +449,12 @@ static int hc_close(int host_fd)
 	__s32 ret;
 
 	p[0].type = HL_PV_HLINT; p[0].i32_val = host_fd;
-	if (hl_hcall_int("net_close", p, 1, &ret) < 0)
-		return -EIO;
-	return 0;
+	int rc = hl_hcall_net_int("net_close", p, 1, &ret);
+
+	/* Cancellation transfers release to the host's close cleanup. */
+	if (rc == -EINTR)
+		return 0;
+	return rc < 0 ? rc : ret;
 }
 
 static int hc_setsockopt(int host_fd, int level, int optname, int value)
@@ -439,8 +466,9 @@ static int hc_setsockopt(int host_fd, int level, int optname, int value)
 	p[1].type = HL_PV_HLINT; p[1].i32_val = level;
 	p[2].type = HL_PV_HLINT; p[2].i32_val = optname;
 	p[3].type = HL_PV_HLINT; p[3].i32_val = value;
-	if (hl_hcall_int("net_setsockopt", p, 4, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_setsockopt", p, 4, &ret);
+	if (rc < 0)
+		return rc;
 	return ret < 0 ? ret : 0;
 }
 
@@ -472,8 +500,9 @@ static int hc_addr_op(const char *op, int host_fd,
 		return ret < 0 ? ret : 0;
 	}
 #endif
-	if (hl_hcall_int(op, p, 4, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int(op, p, 4, &ret);
+	if (rc < 0)
+		return rc;
 	return ret < 0 ? ret : 0;
 }
 
@@ -484,8 +513,9 @@ static int hc_disconnect(int host_fd)
 	__s32 ret;
 
 	p[0].type = HL_PV_HLINT; p[0].i32_val = host_fd;
-	if (hl_hcall_int("net_disconnect", p, 1, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_disconnect", p, 1, &ret);
+	if (rc < 0)
+		return rc;
 	return ret < 0 ? ret : 0;
 }
 
@@ -496,8 +526,9 @@ static int hc_listen(int host_fd, int backlog)
 
 	p[0].type = HL_PV_HLINT; p[0].i32_val = host_fd;
 	p[1].type = HL_PV_HLINT; p[1].i32_val = backlog;
-	if (hl_hcall_int("net_listen", p, 2, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_listen", p, 2, &ret);
+	if (rc < 0)
+		return rc;
 	return ret < 0 ? ret : 0;
 }
 
@@ -560,7 +591,7 @@ hostsock_listen(posix_sock *sock, int backlog)
 	 * ways. A listener is ready only with a connection pending: left
 	 * stale, select() calls it readable and accept() blocks.
 	 */
-	hostsock_ready(sock, POLLIN | POLLOUT);
+	hostsock_refresh(sock, POLLIN | POLLOUT);
 	return 0;
 }
 
@@ -598,8 +629,9 @@ hostsock_accept4(posix_sock *sock,
 	p[0].type = HL_PV_HLINT;
 	p[0].i32_val = parent->host_fd;
 
-	if (hl_hcall_vecbytes("net_accept", p, 1, buf, sizeof(buf), &len) < 0)
-		return ERR2PTR(-EIO);
+	int rc = hl_hcall_net_vecbytes("net_accept", p, 1, buf, sizeof(buf), &len);
+	if (rc < 0)
+		return ERR2PTR(rc);
 
 	if (len < 4)
 		return ERR2PTR(-EIO);
@@ -609,7 +641,7 @@ hostsock_accept4(posix_sock *sock,
 	/* Taking a connection can leave none pending: ask again, or the
 	 * listener stays readable and the next accept() blocks for good.
 	 */
-	hostsock_ready(sock, POLLIN);
+	hostsock_refresh(sock, POLLIN);
 	if (new_fd < 0)
 		return ERR2PTR(new_fd);
 
@@ -688,7 +720,7 @@ hostsock_connect(posix_sock *sock,
 	 * Refresh from the host now: nothing is ready until it says so.
 	 */
 	if (err == -EINPROGRESS)
-		hostsock_ready(sock, POLLIN | POLLOUT);
+		hostsock_refresh(sock, POLLIN | POLLOUT);
 	return err;
 }
 
@@ -704,8 +736,9 @@ hostsock_shutdown(posix_sock *sock, int how)
 	p[0].type = HL_PV_HLINT; p[0].i32_val = sock_fd(sock);
 	p[1].type = HL_PV_HLINT; p[1].i32_val = how;
 
-	if (hl_hcall_int("net_shutdown", p, 2, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_shutdown", p, 2, &ret);
+	if (rc < 0)
+		return rc;
 
 	return ret < 0 ? ret : 0;
 }
@@ -769,6 +802,7 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 			return -EIO;
 #endif
 
+		hostsock_refresh(sock, POLLOUT);
 		return ret;
 	} else {
 		/* send (no destination) */
@@ -791,6 +825,7 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 			return -EIO;
 #endif
 
+		hostsock_refresh(sock, POLLOUT);
 		return ret;
 	}
 }
@@ -823,26 +858,23 @@ hostsock_recvfrom(posix_sock *sock, void *restrict buf, size_t len,
 	/* Ask for what a result carries beside its header. */
 	p[0].type = HL_PV_HLINT; p[0].i32_val = sock_fd(sock);
 	p[1].type = HL_PV_HLINT;
-	p[1].i32_val = MIN(len, g_payload_max - HOSTSOCK_RECV_HDR);
+	p[1].i32_val = MIN(len, g_payload_max - HOSTSOCK_RECV_HDR - 1);
 
-	if (hl_hcall_vecbytes("net_recvfrom", p, 2,
-			      g_recv_buf, g_payload_max, &rlen) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_vecbytes("net_recvfrom", p, 2,
+				      g_recv_buf, g_payload_max, &rlen);
+	if (rc < 0)
+		return rc;
 
 	if (rlen < 4)
 		return -EIO;
 
 	__s32 nbytes = rd_i32(g_recv_buf, 0);
 
-	/* What was read may have been all there was: ask the host, or the
-	 * socket stays readable and a recv() select() vouched for blocks.
-	 * Ask even after a short read, which could clear the bit without a
-	 * host call: the host watches a socket for its idle wake-up only
-	 * once a poll of it was refused, so data arriving later would wait
-	 * for the guest's next timer.  g_recv_buf is not touched by the
-	 * check.
+	/* Clear stale readiness and request a worker probe to rearm host
+	 * interests. Refresh never parks or touches g_recv_buf; copy the
+	 * received bytes below before another guest thread can use it.
 	 */
-	hostsock_ready(sock, POLLIN);
+	hostsock_refresh(sock, POLLIN);
 	if (nbytes < 0)
 		return nbytes;
 
@@ -922,6 +954,7 @@ hostsock_write(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 		return -EIO;
 #endif
 
+	hostsock_refresh(sock, POLLOUT);
 	return ret;
 }
 
@@ -941,12 +974,11 @@ static int
 hostsock_close(posix_sock *sock)
 {
 	struct hostsock *hs = hs_of(sock);
-	int err = 0;
+	int fd = hs->state == HS_DEAD ? -1 : hs->host_fd;
 
-	if (hs->state != HS_DEAD)
-		err = hc_close(hs->host_fd);
+	/* No guest resource or list entry may outlive a cancelled close. */
 	hs_free(hs);
-	return err;
+	return fd < 0 ? 0 : hc_close(fd);
 }
 
 static int
@@ -967,9 +999,10 @@ hostsock_getpeername(posix_sock *sock,
 	p[0].type = HL_PV_HLINT;
 	p[0].i32_val = sock_fd(sock);
 
-	if (hl_hcall_vecbytes("net_getpeername", p, 1,
-			      buf, sizeof(buf), &len) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_vecbytes("net_getpeername", p, 1,
+				      buf, sizeof(buf), &len);
+	if (rc < 0)
+		return rc;
 
 	if (len < 4)
 		return -EIO;
@@ -1003,9 +1036,10 @@ hostsock_getsockname(posix_sock *sock,
 	p[0].type = HL_PV_HLINT;
 	p[0].i32_val = sock_fd(sock);
 
-	if (hl_hcall_vecbytes("net_getsockname", p, 1,
-			      buf, sizeof(buf), &len) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_vecbytes("net_getsockname", p, 1,
+				      buf, sizeof(buf), &len);
+	if (rc < 0)
+		return rc;
 
 	if (len < 4)
 		return -EIO;
@@ -1041,8 +1075,9 @@ hostsock_getsockopt(posix_sock *sock, int level, int optname,
 	p[1].type = HL_PV_HLINT; p[1].i32_val = level;
 	p[2].type = HL_PV_HLINT; p[2].i32_val = optname;
 
-	if (hl_hcall_int("net_getsockopt", p, 3, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_getsockopt", p, 3, &ret);
+	if (rc < 0)
+		return rc;
 
 	if (ret < 0)
 		return ret;
@@ -1067,12 +1102,6 @@ hostsock_setsockopt(posix_sock *sock, int level, int optname,
 		value = *(const int *)optval;
 	if (hs->state == HS_DEAD)
 		return 0;
-	/* Remembered so a re-created listener gets them again. */
-	if (level == SOL_SOCKET && optname == SO_REUSEADDR)
-		hs->reuseaddr = value;
-	else if (level == SOL_SOCKET && optname == SO_REUSEPORT)
-		hs->reuseport = value;
-
 	struct hl_param p[4];
 	__s32 ret;
 
@@ -1081,10 +1110,18 @@ hostsock_setsockopt(posix_sock *sock, int level, int optname,
 	p[2].type = HL_PV_HLINT; p[2].i32_val = optname;
 	p[3].type = HL_PV_HLINT; p[3].i32_val = value;
 
-	if (hl_hcall_int("net_setsockopt", p, 4, &ret) < 0)
-		return -EIO;
+	int rc = hl_hcall_net_int("net_setsockopt", p, 4, &ret);
+	if (rc < 0)
+		return rc;
 
-	return ret < 0 ? ret : 0;
+	if (ret < 0)
+		return ret;
+	/* Only completed options belong in a restored listener's state. */
+	if (level == SOL_SOCKET && optname == SO_REUSEADDR)
+		hs->reuseaddr = value;
+	else if (level == SOL_SOCKET && optname == SO_REUSEPORT)
+		hs->reuseport = value;
+	return 0;
 }
 
 static ssize_t
@@ -1167,12 +1204,14 @@ hostsock_ioctl(posix_sock *sock __unused, int request __unused,
 static unsigned hostsock_publish_events(posix_sock *sock, int revents,
 				       int mask)
 {
+	struct hostsock *hs = hs_of(sock);
 	unsigned want = ((mask & POLLIN) ? UKFD_POLLIN : 0)
 		      | ((mask & POLLOUT) ? UKFD_POLLOUT : 0);
 	unsigned set = (((revents & POLLIN) ? UKFD_POLLIN : 0)
 		      | ((revents & POLLOUT) ? UKFD_POLLOUT : 0)) & want;
 	unsigned clr;
 
+	hs->revents = (hs->revents & ~mask & ~HOSTSOCK_ERR) | revents;
 	/* Error, hang-up or a vanished socket: wake every waiter so the
 	 * operation it retries reports the condition (see HOSTSOCK_ERR).
 	 */
@@ -1191,10 +1230,9 @@ static unsigned hostsock_publish_events(posix_sock *sock, int revents,
 static void
 hostsock_poll_setup(posix_sock *sock)
 {
-	/* Check real readiness via host poll(timeout=0). */
-	hostsock_ready(sock, POLLIN | POLLOUT);
 	/* From here on the rescans below keep its events current. */
 	hs_of(sock)->psock = sock;
+	hostsock_refresh(sock, POLLIN | POLLOUT);
 }
 
 /*
@@ -1210,6 +1248,8 @@ int hostsock_rescan_events(void)
 	struct hostsock *hs;
 	int woke = 0;
 
+	if (hl_hcall_socket_control_supported())
+		return 0;
 	uk_list_for_each_entry(hs, &hostsock_all, list) {
 		int revents;
 
@@ -1229,6 +1269,74 @@ int hostsock_rescan_events(void)
 }
 
 #if CONFIG_LIBDEVFS
+/* Snapshot IDs, not socket pointers: close and restore may run while parked.
+ * Only the worker publishes probe results, and a mutation invalidates its scan.
+ */
+static int hostsock_scan(void)
+{
+	struct hostsock *hs;
+	__u64 generation = hostsock_generation;
+	/* Leave room for the batch and typed poll control headers. */
+	__sz count = 0, pos = 0, max = (hl_hcall_max_payload() - 64) / 8;
+	__u8 *requests, *reply;
+	int rc = 0;
+
+	uk_list_for_each_entry(hs, &hostsock_all, list)
+		if (hs->psock && hs->state != HS_DEAD)
+			count++;
+	if (!count)
+		return 0;
+	requests = uk_malloc(uk_alloc_get_default(), count * 8);
+	reply = uk_malloc(uk_alloc_get_default(), 4 + MIN(count, max) * 2);
+	if (!requests || !reply)
+		UK_CRASH("hostsock: cannot allocate readiness scan\n");
+	uk_list_for_each_entry(hs, &hostsock_all, list) {
+		if (!hs->psock || hs->state == HS_DEAD)
+			continue;
+		__u32 fd = hs->host_fd;
+		__u8 entry[8] = { fd, fd >> 8, fd >> 16, fd >> 24,
+				  POLLIN | POLLOUT, 0, 0, 0 };
+
+		memcpy(requests + pos++ * 8, entry, sizeof(entry));
+	}
+	for (pos = 0; pos < count; ) {
+		__sz n = MIN(count - pos, max), len;
+		struct hl_param p[2] = {
+			{ .type = HL_PV_HLVECBYTES,
+			  .vec = { requests + pos * 8, n * 8 } },
+			{ .type = HL_PV_HLINT, .i32_val = 0 },
+		};
+
+		rc = hl_hcall_net_vecbytes("net_poll", p, 2, reply,
+					   4 + n * 2, &len);
+		if (rc < 0)
+			break;
+		if (generation != hostsock_generation) {
+			rc = -EINTR;
+			break;
+		}
+		if (len != 4 + n * 2 || rd_i32(reply, 0) < 0) {
+			rc = -EIO;
+			break;
+		}
+		for (__sz i = 0; i < n; i++) {
+			int fd = rd_i32(requests, (pos + i) * 8);
+			int events = reply[4 + i * 2] | reply[5 + i * 2] << 8;
+
+			uk_list_for_each_entry(hs, &hostsock_all, list)
+				if (hs->host_fd == fd && hs->psock) {
+					hostsock_publish_events(hs->psock, events,
+								POLLIN | POLLOUT);
+					break;
+				}
+		}
+		pos += n;
+	}
+	uk_free(uk_alloc_get_default(), requests);
+	uk_free(uk_alloc_get_default(), reply);
+	return rc;
+}
+
 /* A readiness wait is idempotent: EINTR simply rechecks the restored sockets.
  * The socket operations remain nonblocking, including poll/select callers.
  * The completion pump rescans sockets before scheduling this thread again.
@@ -1238,8 +1346,18 @@ static void hostsock_wait_loop(void *arg __unused)
 	for (;;) {
 		__s32 result;
 		int rc;
+		__u64 generation;
 
 		hostsock_waiting = 1;
+		if (hl_hcall_socket_control_supported()) {
+			rc = hostsock_scan();
+			if (rc == -EINTR)
+				continue;
+			if (rc < 0)
+				UK_CRASH("hostsock: readiness scan failed (%d)\n", rc);
+		}
+		generation = hostsock_generation;
+		hostsock_waiting = 2;
 		rc = hl_hcall_async_int("net_wait_async", NULL, 0, &result);
 		hostsock_waiting = 0;
 		if (rc < 0)
@@ -1247,6 +1365,8 @@ static void hostsock_wait_loop(void *arg __unused)
 		if (result == -EINTR)
 			continue;
 		if (!result || result == -EOPNOTSUPP) {
+			if (generation != hostsock_generation)
+				continue;
 			uk_thread_block(uk_thread_current());
 			uk_sched_yield();
 			continue;
@@ -1311,6 +1431,7 @@ void hostsock_resume(void)
 {
 	struct hostsock *hs;
 
+	hostsock_wake_waiter();
 	uk_list_for_each_entry(hs, &hostsock_all, list) {
 		switch (hs->state) {
 		case HS_CONNECTED:

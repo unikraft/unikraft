@@ -22,4 +22,7 @@ void hyperlight_console_resume(void);
  */
 void hyperlight_console_log_init(__u64 max_log_level);
 
+/* Normal POSIX stream output, distinct from emergency console callbacks. */
+__ssz hyperlight_stdio_write(const char *buf, __sz len, int err);
+
 #endif /* __HYPERLIGHT_CONSOLE_H__ */

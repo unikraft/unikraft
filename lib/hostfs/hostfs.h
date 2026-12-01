@@ -10,31 +10,37 @@
 #include <vfscore/vnode.h>
 
 /*
- * Transfer sizing and buffers, set up by the first mount (hostfs_io_init):
+ * Transfer sizing, set up by the first mount (hostfs_io_init):
  *
  *   chunk       data bytes per fs_read_bytes / fs_write_bytes -- the
  *               host's preference (GetHostFsChunkSize), never more than
  *               one host call carries (hl_hcall_max_payload);
- *   result_max  what any result can be, i.e. the size of rbuf.
+ *   result_max  what any result can be.
  *
- * Every result carries an i32 status ahead of its payload.  The buffers
- * are heap -- a payload does not fit a thread stack -- and shared: the
- * single vCPU runs one host call at a time, and no hostfs operation
- * yields while it holds them.
+ * Every result carries an i32 status ahead of its payload. Operations own
+ * their heap buffers so another thread cannot overwrite them during a wait.
  */
 #define HOSTFS_STATUS_LEN 4
 
 struct hostfs_io {
 	size_t chunk;
 	size_t result_max;
-	__u8 *rbuf;	/* results: fs_read_bytes, fs_list, fs_readlink */
-	__u8 *wbuf;	/* the fs_write_bytes payload, chunk bytes */
 };
 
 extern struct hostfs_io hostfs_io;
 
-/* Size the transfers and allocate the buffers; 0 or an errno. */
+/* Size the transfers; 0 or an errno. */
 int hostfs_io_init(void);
+
+__u8 *hostfs_io_acquire(void);
+void hostfs_io_release(__u8 **buf);
+
+/* Cleanup also runs on early error returns. The thread termination hook
+ * handles killed callers, which never unwind their C stack.
+ */
+#define HOSTFS_IO_BUFFER(name) \
+	__u8 *name __attribute__((cleanup(hostfs_io_release))) = hostfs_io_acquire(); \
+	if (!name) return ENOMEM
 
 /*
  * The hostfs mounts, in mount order, as hostfs_vfsops registers them.

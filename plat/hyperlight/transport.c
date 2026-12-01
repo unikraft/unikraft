@@ -28,6 +28,7 @@
 #include <hyperlight/mem.h>
 #include <hyperlight/outb.h>
 #include <hyperlight/transport.h>
+#include <hyperlight/postcard.h>
 
 /* Descriptor flags (VIRTIO 1.1 packed ring). */
 #define VQ_DESC_F_NEXT		(1 << 0)
@@ -552,22 +553,36 @@ int hl_transport_log(__u64 payload_len)
 	return 0;
 }
 
-int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len)
+int hl_transport_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes)
 {
 	__u64 addr = (__u64)g2h_req;
-	__u32 dlen = HL_MSG_HEADER_SIZE + len;
+	__u8 control[16];
+	struct hl_pc_writer w = { .buf = control, .cap = sizeof(control) };
+	__u64 control_len = len;
+	__u32 dlen;
 	__u16 flags = 0;
 	int id;
 
-	if (unlikely(!hl_transport_ready() ||
-		     len > g2h_half - HL_MSG_HEADER_SIZE))
+	if (bytes) {
+		hl_pc_uint(&w, 0); /* WireResult::Ok */
+		hl_pc_uint(&w, 9); /* ExternalBytes */
+		hl_pc_uint(&w, len);
+		hl_pc_uint(&w, 0); /* contiguous */
+		control_len = w.len;
+	}
+	if (unlikely(!hl_transport_ready() || w.failed ||
+		     len + w.len > g2h_half - HL_MSG_HEADER_SIZE))
 		return -1;
+	dlen = HL_MSG_HEADER_SIZE + w.len + len;
 	id = g2h_begin();
 	if (id < 0)
 		return -1;
 
-	put_header(g2h_req, HL_MSG_RESPONSE, cid, len, len);
-	memcpy(g2h_req + HL_MSG_HEADER_SIZE, payload, len);
+	put_header(g2h_req, HL_MSG_RESPONSE, cid, w.len + len, control_len);
+	if (w.len)
+		memcpy(g2h_req + HL_MSG_HEADER_SIZE, control, w.len);
+	if (len)
+		memcpy(g2h_req + HL_MSG_HEADER_SIZE + w.len, payload, len);
 	if (vq_submit(&g2h, id, &addr, &dlen, &flags, 1) < 0)
 		return -1;
 	result_id = id;

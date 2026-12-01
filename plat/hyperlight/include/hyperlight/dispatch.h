@@ -10,7 +10,7 @@
  * After evolve, the host can invoke guest functions by writing a
  * Postcard FunctionCall into the H2G virtqueue and setting RIP to
  * hyperlight_dispatch_function.  The dispatch handler takes the call,
- * hands it to the cooperative step pump (step.h), queues a void result
+ * hands it to the cooperative step pump (step.h), queues its byte-vector report
  * on G2H, and halts via port 108.
  */
 
@@ -51,10 +51,11 @@ extern __u64 g_xcr0;
 void hyperlight_dispatch_function(void) __attribute__((noreturn));
 
 /**
- * Answer the guest function call in flight, if any, with a void result,
+ * Answer the guest function call in flight, if any, with an empty byte vector,
  * once.
  */
-void hyperlight_dispatch_push_void_result(void);
+void hyperlight_dispatch_push_empty_result(void);
+int hyperlight_dispatch_active(void);
 
 /**
  * End boot: ready the transport for the boot snapshot (see

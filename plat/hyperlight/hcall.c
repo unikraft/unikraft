@@ -11,6 +11,7 @@
  */
 
 #include <string.h>
+#include <errno.h>
 #include <uk/alloc.h>
 #include <uk/arch/limits.h>
 #include <uk/assert.h>
@@ -168,9 +169,15 @@ static int hl_stdin_fetch(void)
 	return len;
 }
 
-int hl_call_read_stdin(char *out_buf, __sz buf_sz)
+static int read_stdin(char *out_buf, __sz buf_sz, int async)
 {
-	__sz n;
+	__sz n, len;
+	int error;
+	struct hl_param p = { .type = HL_PV_HLINT,
+			     .i32_val = MIN(buf_sz, (__sz)4096) };
+
+	if (!buf_sz)
+		return 0;
 
 	if (g_stdin_pos < g_stdin_len) {
 		n = MIN(g_stdin_len - g_stdin_pos, buf_sz);
@@ -178,12 +185,53 @@ int hl_call_read_stdin(char *out_buf, __sz buf_sz)
 		g_stdin_pos += n;
 		return (int)n;
 	}
+	if (g_stdin_eof)
+		return 0;
+	if (!g_stdin_buf) {
+		g_stdin_cap = hl_transport_payload_cap();
+		g_stdin_buf = uk_malloc(uk_alloc_get_default(), g_stdin_cap);
+		if (!g_stdin_buf)
+			return -ENOMEM;
+	}
+	/* Each waiter owns its reply; the shared buffer is touched only after
+	 * this caller resumes, and drained without another scheduling point.
+	 */
+	error = async ? hl_hcall_console_try("ReadStdin", &p, 1, g_stdin_buf,
+					     4100, &len) : EAGAIN;
+	if (error != EAGAIN) {
+		__s32 count;
+
+		if (error)
+			return -error;
+		if (len < 4)
+			return -EPROTO;
+		count = (__s32)((__u32)g_stdin_buf[0] | (__u32)g_stdin_buf[1] << 8 |
+			       (__u32)g_stdin_buf[2] << 16 | (__u32)g_stdin_buf[3] << 24);
+		if (count < 0)
+			return count;
+		if ((__sz)count > buf_sz || len != 4 + (__sz)count)
+			return -EPROTO;
+		memcpy(out_buf, g_stdin_buf + 4, count);
+		if (!count)
+			g_stdin_eof = 1;
+		return count;
+	}
 	if (hl_stdin_fetch() <= 0)
 		return 0;
 	n = MIN(g_stdin_len, buf_sz);
 	memcpy(out_buf, g_stdin_buf, n);
 	g_stdin_pos = n;
 	return (int)n;
+}
+
+int hl_call_read_stdin(char *out_buf, __sz buf_sz)
+{
+	return read_stdin(out_buf, buf_sz, 0);
+}
+
+int hl_call_read_stdin_async(char *out_buf, __sz buf_sz)
+{
+	return read_stdin(out_buf, buf_sz, 1);
 }
 
 __u64 hl_call_get_paging_budget(void)
@@ -254,14 +302,14 @@ static int hl_call(const char *func_name, __u8 ret_type,
 	return rc;
 }
 
-int hl_hcall_respond(__u32 cid, const __u8 *payload, __u64 len)
+int hl_hcall_respond(__u32 cid, const __u8 *payload, __u64 len, int bytes)
 {
 	unsigned long irqf;
 	int rc;
 
 	if (hcall_enter(&irqf) < 0)
 		return -1;
-	rc = hl_transport_respond(cid, payload, len);
+	rc = hl_transport_respond(cid, payload, len, bytes);
 	hcall_exit(irqf);
 	return rc;
 }
@@ -375,7 +423,17 @@ int hl_call_get_random_bytes(__u8 *out_buf, __sz len)
 	return got == len ? 0 : -1;
 }
 
-static __ssz host_write(const char *fn, const char *buf, __sz len)
+int hl_call_get_random_bytes_async(__u8 *out_buf, __sz len)
+{
+	struct hl_param p = { .type = HL_PV_HLULONG, .u64_val = len };
+	__sz got;
+	int rc = hl_hcall_platform_vecbytes("GetRandomBytes", &p, 1,
+					   out_buf, len, &got);
+
+	return rc ? rc : (got == len ? 0 : -EPROTO);
+}
+
+static __ssz host_write(const char *fn, const char *buf, __sz len, int async)
 {
 	__u64 max = hl_hcall_max_payload();
 	struct hl_param p = { .type = HL_PV_HLVECBYTES };
@@ -385,8 +443,13 @@ static __ssz host_write(const char *fn, const char *buf, __sz len)
 
 	if (!max)
 		return -1;
+	/* Batch header, record header and this typed call's control. */
+	if (max > 64)
+		max -= 64;
 	while (sent < len) {
 		__sz n = MIN(len - sent, max), back = 0;
+		__u8 reply[4];
+		__sz rlen;
 
 		/* Avoid splitting valid UTF-8 between calls from different threads. */
 		if (n < len - sent) {
@@ -398,7 +461,19 @@ static __ssz host_write(const char *fn, const char *buf, __sz len)
 		}
 		p.vec.ptr = (const __u8 *)buf + sent;
 		p.vec.len = n;
-		rc = hl_hcall_int(fn, &p, 1, &written);
+		rc = async ? hl_hcall_console_try(fn, &p, 1, reply,
+						  sizeof(reply), &rlen) : EAGAIN;
+		if (rc != EAGAIN) {
+			if (rc)
+				return -rc;
+			if (rlen != sizeof(reply))
+				return -EPROTO;
+			written = (__s32)((__u32)reply[0] | (__u32)reply[1] << 8 |
+					 (__u32)reply[2] << 16 | (__u32)reply[3] << 24);
+			rc = 0;
+		} else {
+			rc = hl_hcall_int(fn, &p, 1, &written);
+		}
 		/* The host ran the call: do not duplicate output on a bad reply. */
 		if (rc == HL_HCALL_BAD_RESULT) {
 			sent += n;
@@ -417,10 +492,15 @@ static __ssz host_write(const char *fn, const char *buf, __sz len)
 
 __ssz hl_call_host_write(const char *buf, __sz len)
 {
-	return host_write("HostWrite", buf, len);
+	return host_write("HostWrite", buf, len, 0);
 }
 
 __ssz hl_call_host_write_err(const char *buf, __sz len)
 {
-	return host_write("HostWriteErr", buf, len);
+	return host_write("HostWriteErr", buf, len, 0);
+}
+
+__ssz hl_call_host_write_async(const char *buf, __sz len, int err)
+{
+	return host_write(err ? "HostWriteErr" : "HostWrite", buf, len, 1);
 }
