@@ -755,10 +755,13 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 	if (sock_dead(sock))
 		return -EPIPE;
 
-	/* Host sends are nonblocking. A worker scan may not have published
-	 * writability yet, especially for a new UDP socket; only the send
-	 * itself can tell a nonblocking caller that it would block.
+	/* A resolver must be able to send its first UDP query before the
+	 * worker publishes writability. Keep stream backpressure on the
+	 * existing poll/retry path.
 	 */
+	if ((hs_of(sock)->type & 0xff) != SOCK_DGRAM &&
+	    !(hostsock_ready(sock, POLLOUT) & HOSTSOCK_READY_OUT))
+		return -EAGAIN;
 
 	/* Cap to what one call carries: a short send is legitimate, and
 	 * sendall() loops retry.
@@ -899,6 +902,10 @@ hostsock_write(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 {
 	if (sock_dead(sock))
 		return -EPIPE;
+
+	if ((hs_of(sock)->type & 0xff) != SOCK_DGRAM &&
+	    !(hostsock_ready(sock, POLLOUT) & HOSTSOCK_READY_OUT))
+		return -EAGAIN;
 
 	/* Gather all iovecs into a single buffer and call net_send. */
 	size_t total = 0;
