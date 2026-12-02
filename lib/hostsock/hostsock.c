@@ -755,18 +755,10 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 	if (sock_dead(sock))
 		return -EPIPE;
 
-	/*
-	 * Check writability before calling the host's send/sendto.
-	 * A blocking send on a full socket buffer freezes the VM's
-	 * single vCPU, preventing the receiver thread from draining
-	 * the buffer.  Return EAGAIN and let the scheduler yield.
+	/* Host sends are nonblocking. A worker scan may not have published
+	 * writability yet, especially for a new UDP socket; only the send
+	 * itself can tell a nonblocking caller that it would block.
 	 */
-	{
-		int ready = hostsock_ready(sock, POLLOUT);
-
-		if (!(ready & HOSTSOCK_READY_OUT))
-			return -EAGAIN;
-	}
 
 	/* Cap to what one call carries: a short send is legitimate, and
 	 * sendall() loops retry.
@@ -907,14 +899,6 @@ hostsock_write(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 {
 	if (sock_dead(sock))
 		return -EPIPE;
-
-	/* Check writability — same guard as sendto. */
-	{
-		int ready = hostsock_ready(sock, POLLOUT);
-
-		if (!(ready & HOSTSOCK_READY_OUT))
-			return -EAGAIN;
-	}
 
 	/* Gather all iovecs into a single buffer and call net_send. */
 	size_t total = 0;
