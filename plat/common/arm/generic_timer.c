@@ -230,7 +230,10 @@ static inline __nsec generic_timer_monotonic_ticks(__u64 *ticks)
  */
 void generic_timer_cpu_block_until(__u64 until_ns)
 {
-	__u64 now_ns, now_ticks, until_ticks;
+	__u64 now_ns, now_ticks, until_ticks, deadline_ns;
+#ifdef CONFIG_LIBUKHRTIMER
+	__nsec hrtimer_ns;
+#endif
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 
@@ -238,9 +241,23 @@ void generic_timer_cpu_block_until(__u64 until_ns)
 	now_ns = generic_timer_monotonic_ticks(&now_ticks);
 
 	if (now_ns < until_ns) {
-		/* Calculate until_ticks for timer */
-		until_ticks = now_ticks
-			+ ns_to_ticks(until_ns - now_ns);
+		deadline_ns = until_ns;
+#ifdef CONFIG_LIBUKHRTIMER
+		/* The comparator is shared with ukhrtimer: do not overwrite
+		 * an earlier hrtimer deadline, otherwise it would only fire
+		 * once we wake up at until_ns.
+		 */
+		hrtimer_ns = uk_hrtimer_next_expiry();
+		if ((__u64)hrtimer_ns < deadline_ns)
+			deadline_ns = hrtimer_ns;
+#endif
+
+		/* Calculate until_ticks for timer. A deadline that already
+		 * passed (expired hrtimer not serviced yet) fires immediately.
+		 */
+		until_ticks = now_ticks;
+		if (deadline_ns > now_ns)
+			until_ticks += ns_to_ticks(deadline_ns - now_ns);
 		generic_timer_update_compare(until_ticks);
 		generic_timer_enable();
 		generic_timer_unmask_irq();

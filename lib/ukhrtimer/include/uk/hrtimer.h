@@ -77,6 +77,12 @@ void uk_hrtimer_run_functions(void);
  */
 __bool uk_hrtimer_is_pending(void);
 
+/*
+ * Returns the expiration time of the earliest queued high resolution timer,
+ * or __NSEC_MAX if no timer is queued.
+ */
+__nsec uk_hrtimer_next_expiry(void);
+
 #ifdef __cplusplus
 }
 #endif

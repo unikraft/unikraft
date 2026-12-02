@@ -301,6 +301,18 @@ void uk_hrtimer_run_functions(void)
 		ukplat_generic_timer_unmask_irq();
 }
 
+__nsec uk_hrtimer_next_expiry(void)
+{
+	unsigned long flags;
+	__nsec expires;
+
+	uk_spin_lock_irqsave(&g_uk_hrtimer_queue.lock, flags);
+	expires = g_uk_hrtimer_queue.earliest_expires;
+	uk_spin_unlock_irqrestore(&g_uk_hrtimer_queue.lock, flags);
+
+	return expires;
+}
+
 __bool uk_hrtimer_is_pending(void)
 {
 	unsigned long flags;
