@@ -983,32 +983,42 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 					 lvl);
 		}
 
+		/* Compute how many bytes of the requested range this PTE
+		 * covers. When skipping a non-present higher-level PTE from an
+		 * unaligned vaddr, advancing by full page_size would jump past
+		 * the start of the next PTE (or terminate early via
+		 * len <= page_size) and leave subsequent pages mapped.
+		 */
+		__sz step = (vaddr == UK_PAL_VADDR_INV)
+			    ? 0
+			    : (page_size - (vaddr & (page_size - 1)));
+
 		/* If this is not the last PTE and there are still pages to
 		 * unmap, we continue to the next PTE in this level
 		 */
-		if ((pte_idx < UK_PAL_PT_Lx_PTES(lvl) - 1) && len > page_size) {
-			UK_ASSERT(vaddr <= __VADDR_MAX - page_size);
-			vaddr += page_size;
-			len -= page_size;
+		if ((pte_idx < UK_PAL_PT_Lx_PTES(lvl) - 1) && len > step) {
+			UK_ASSERT(vaddr <= __VADDR_MAX - step);
+			vaddr += step;
+			len -= step;
 			pte_idx++;
 
 			continue;
 		}
 
 		UK_ASSERT((pte_idx == UK_PAL_PT_Lx_PTES(lvl) - 1) ||
-			  (len <= page_size));
+			  (len <= step));
 
 		/* At this point, we either invalidated the last PTE in this
 		 * page table and we have to walk up again, or we tried to
 		 * invalidate the last page in the mapping (i.e.,
-		 * len <= page size). Note that if len < page size there was no
-		 * mapping for the remaining page and the mapping should have
+		 * len <= step). Note that if len < step there was no
+		 * mapping for the remaining range and the mapping would have
 		 * been on a lower level. In all cases, we can free page
 		 * tables on the way up if the caller did not request to keep
 		 * the PTEs and all other PTEs are INVALID.
 		 */
 		while ((pte_idx == UK_PAL_PT_Lx_PTES(lvl) - 1) ||
-		       ((len <= page_size) && !skip_pt_free)) {
+		       ((len <= step) && !skip_pt_free)) {
 
 			/* If we reached the top level, stop. */
 			if (lvl == level)
@@ -1085,14 +1095,14 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			pg_pt_free(pt, pt_vaddr_cache[plvl], plvl);
 		}
 
-		if (len <= page_size)
+		if (len <= step)
 			break;
 
 		pt_vaddr = pt_vaddr_cache[lvl];
 
-		UK_ASSERT(vaddr <= __VADDR_MAX - page_size);
-		vaddr += page_size;
-		len -= page_size;
+		UK_ASSERT(vaddr <= __VADDR_MAX - step);
+		vaddr += step;
+		len -= step;
 
 		if (vaddr != UK_PAL_VADDR_INV)
 			page_size = UK_PAL_PAGE_Lx_SIZE(lvl);
@@ -1242,14 +1252,18 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 				return rc;
 		}
 
+		__sz step = (vaddr == UK_PAL_VADDR_INV)
+			    ? 0
+			    : (page_size - (vaddr & (page_size - 1)));
+
 		/* Bail out if there is nothing more to do */
-		if (page_size >= len)
+		if (step >= len)
 			break;
 
-		len -= page_size;
+		len -= step;
 
-		UK_ASSERT(vaddr <= __VADDR_MAX - page_size);
-		vaddr += page_size;
+		UK_ASSERT(vaddr <= __VADDR_MAX - step);
+		vaddr += step;
 
 		/* We need to change more pages. If we have reached the last PTE
 		 * in this page table, we have to walk up again until we reach
