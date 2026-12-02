@@ -88,20 +88,29 @@ struct socket_alloc {
 #endif /* CONFIG_LIBPOSIX_SOCKET_EVENTS */
 };
 
-static bool socket_io_has_timeout(const struct uk_file *file, bool output)
+static __nsec socket_io_timeout(const struct uk_file *file, bool output)
 {
 	struct timeval timeout = { 0 };
 	socklen_t length = sizeof(timeout);
 	int option = output ? SO_SNDTIMEO : SO_RCVTIMEO;
+	__nsec sec, nsec;
 	int ret;
 
 	if (!posix_sock_get_driver(file)->ops->getsockopt)
-		return false;
+		return 0;
 	uk_file_rlock(file);
 	ret = posix_socket_getsockopt(file, SOL_SOCKET, option, &timeout,
 				      &length);
 	uk_file_runlock(file);
-	return !ret && (timeout.tv_sec || timeout.tv_usec);
+	if (ret || timeout.tv_sec < 0 || timeout.tv_usec < 0 ||
+	    timeout.tv_usec >= 1000000)
+		return 0;
+
+	sec = timeout.tv_sec;
+	nsec = ukarch_time_usec_to_nsec(timeout.tv_usec);
+	if (sec > (__NSEC_MAX - nsec) / UKARCH_NSEC_PER_SEC)
+		return __NSEC_MAX;
+	return ukarch_time_sec_to_nsec(sec) + nsec;
 }
 
 #if CONFIG_LIBPOSIX_FDTAB
@@ -185,8 +194,10 @@ socket_write(const struct uk_file *sock,
 
 static int
 socket_ctl(const struct uk_file *sock, int fam, int req,
-	   uintptr_t arg1, uintptr_t arg2 __unused, uintptr_t arg3 __unused)
+	   uintptr_t arg1, uintptr_t arg2, uintptr_t arg3 __unused)
 {
+	__nsec timeout;
+
 	switch (fam) {
 	case UKFILE_CTL_IOCTL:
 	{
@@ -198,8 +209,12 @@ socket_ctl(const struct uk_file *sock, int fam, int req,
 		return ret;
 	}
 	case UKFILE_CTL_FILE:
-		if (req == UKFILE_CTL_FILE_IO_TIMEOUT)
-			return socket_io_has_timeout(sock, arg1);
+		if (req == UKFILE_CTL_FILE_IO_TIMEOUT) {
+			timeout = socket_io_timeout(sock, arg1);
+			if (arg2)
+				*(__nsec *)arg2 = timeout;
+			return timeout != 0;
+		}
 		__fallthrough;
 	default:
 		return -ENOSYS;
@@ -797,6 +812,7 @@ UK_TRACEPOINT(trace_posix_socket_recvfrom_err, "%d", int);
 UK_SYSCALL_R_DEFINE(ssize_t, recvfrom, int, sock, void *, buf, size_t, len,
 		    int, flags, struct sockaddr *, from, socklen_t *, fromlen)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -822,7 +838,7 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvfrom, int, sock, void *, buf, size_t, len,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		ret = uk_sys_wait_io(of->file, UKFD_POLLIN);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLIN, &wait);
 		if (ret)
 			break;
 	}
@@ -851,6 +867,7 @@ UK_TRACEPOINT(trace_posix_socket_recvmsg_err, "%d", int);
 UK_SYSCALL_R_DEFINE(ssize_t, recvmsg, int, sock, struct msghdr *, msg,
 		    int, flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -875,7 +892,7 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvmsg, int, sock, struct msghdr *, msg,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		ret = uk_sys_wait_io(of->file, UKFD_POLLIN);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLIN, &wait);
 		if (ret)
 			break;
 	}
@@ -897,6 +914,7 @@ UK_TRACEPOINT(trace_posix_socket_sendmsg_err, "%d", int);
 UK_SYSCALL_R_DEFINE(ssize_t, sendmsg, int, sock, const struct msghdr *, msg,
 		    int, flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -921,7 +939,7 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendmsg, int, sock, const struct msghdr *, msg,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		ret = uk_sys_wait_io(of->file, UKFD_POLLOUT);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLOUT, &wait);
 		if (ret)
 			break;
 	}
@@ -945,6 +963,7 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendto, int, sock, const void *, buf, size_t, len,
 		    int, flags, const struct sockaddr *, dest_addr,
 		    socklen_t, addrlen)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -970,7 +989,7 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendto, int, sock, const void *, buf, size_t, len,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		ret = uk_sys_wait_io(of->file, UKFD_POLLOUT);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLOUT, &wait);
 		if (ret)
 			break;
 	}

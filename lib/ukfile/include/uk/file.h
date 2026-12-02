@@ -192,8 +192,9 @@ typedef int (*uk_file_setstat_func)(const struct uk_file *f,
 #define UKFILE_CTL_FILE_FADVISE 3
 
 /*
- * IO_TIMEOUT((bool)output, void, void)
+ * IO_TIMEOUT((bool)output, (__nsec *)duration, void)
  * Return a positive value if a timeout applies to blocking input or output.
+ * If duration is provided, store the timeout in nanoseconds (0 if unlimited).
  * A file that does not implement this control has no timeout to report.
  */
 #define UKFILE_CTL_FILE_IO_TIMEOUT 4
