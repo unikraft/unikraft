@@ -139,47 +139,169 @@ static struct uk_vas kernel_vas;
 #if defined(CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE) && \
 	CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE > 0
 #define HEAP_BACKED_LEN	((__sz)CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE << 20)
-
-/* Backs the heap from `start` up to HEAP_BACKED_LEN (rounded up to the large
- * page size, limited by the heap VMA) with physical memory and hands only
- * this range to the allocator. The rest of the heap VMA stays reserved but
- * unused. This way the allocator never hands out memory that cannot be backed,
- * and its own metadata writes into managed memory cannot fault either.
+#define HEAP_GROW_STEP	((__sz)CONFIG_LIBUKBOOT_HEAP_GROW_STEP << 20)
+#define HEAP_ALIGN	UK_PAGING_PAGE_LARGE_SIZE
+/* Free physical memory that heap growth leaves untouched, e.g., for the page
+ * tables needed to map the new range
  */
-static int heap_add_backed(struct uk_alloc *a, __vaddr_t heap_base,
-			   __vaddr_t start, __vaddr_t vma_end)
-{
+#define HEAP_GROW_MARGIN	UK_PAGING_PAGE_LARGE_SIZE
+
+/*
+ * The heap VMA reserves address space for all free memory, but only the
+ * range [base, backed_end) is backed with physical memory and owned by the
+ * allocator. The allocator thus never hands out memory that cannot be backed,
+ * and its own metadata writes into managed memory cannot fault either. When
+ * the allocator runs out of memory, ukalloc calls heap_grow(), which backs the
+ * next part of the VMA and hands it to the allocator.
+ */
+struct heap_area {
+	struct uk_alloc *a;
+	__vaddr_t base;
+	__vaddr_t backed_end;
 	__vaddr_t end;
-	__sz len;
+};
+
+static struct heap_area heap;
+
+/* Backs [backed_end, backed_end + len) and hands it to the allocator */
+static int heap_add_backed(struct heap_area *h, __sz len)
+{
+	__vaddr_t start = h->backed_end;
 	int rc;
 
-	end = ALIGN_UP(heap_base + HEAP_BACKED_LEN, UK_PAGING_PAGE_LARGE_SIZE);
-	end = MIN(end, vma_end);
-	if (unlikely(end <= start)) {
-		uk_pr_err("Not enough memory for a backed heap\n");
-		return -ENOMEM;
-	}
-	len = end - start;
+	UK_ASSERT(len > 0);
+	UK_ASSERT(len <= h->end - start);
 
 	/* Pages that are already present (i.e., the bootstrap heap) are
-	 * skipped. On failure, pages backed so far stay in the heap VMA.
+	 * skipped.
 	 */
 	rc = uk_vma_advise(&kernel_vas, start, len, UK_VMA_ADV_WILLNEED,
 			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	if (unlikely(rc))
+		goto err_release;
+
+	rc = uk_alloc_addmem(h->a, (void *)start, len);
+	if (unlikely(rc))
+		goto err_release;
+
+	h->backed_end = start + len;
+	return 0;
+
+err_release:
+	/* Backing may have failed midway. Release what has been backed so
+	 * far, so that other users of physical memory can have it.
+	 */
+	uk_vma_advise(&kernel_vas, start, len, UK_VMA_ADV_DONTNEED,
+		      UK_VMA_FLAG_STRICT_VMA_CHECK);
+	return rc;
+}
+
+static inline __sz heap_roundup_pow2(__sz x)
+{
+	if (x <= 1)
+		return 1;
+	return (__sz)1 << (sizeof(unsigned long) * 8 -
+			   __builtin_clzl((unsigned long)(x - 1)));
+}
+
+/*
+ * Grow callback for ukalloc. The allocator must be able to satisfy a request
+ * of min_len bytes from the new range. Allocators may round requests up to a
+ * power of two that must be aligned to its size (e.g., ukallocbbuddy), and may
+ * keep metadata at the start of each added range. A range of twice the
+ * rounded-up request plus some room for metadata always contains such an
+ * aligned block. One page is added to the request for per-allocation headers.
+ */
+static int heap_grow(struct uk_alloc *a __maybe_unused, __sz min_len,
+		     void *ctx)
+{
+	struct heap_area *h = (struct heap_area *)ctx;
+	__sz room, block, need, step, avail;
+	int rc;
+
+	UK_ASSERT(h);
+	UK_ASSERT(a == h->a);
+
+	/* Nothing to do for empty requests. They fail for other reasons. */
+	if (unlikely(!min_len))
+		return -EINVAL;
+
+	room = h->end - h->backed_end;
+
+	/* Also catches requests that would overflow in the computation below */
+	if (unlikely(min_len >= room / 2))
+		return -ENOMEM;
+
+	block = heap_roundup_pow2(min_len + UK_PAGING_PAGE_SIZE);
+	need  = 2 * block + UK_PAGING_PAGE_SIZE +
+		ALIGN_UP(2 * block / UK_PAGING_PAGE_SIZE, UK_PAGING_PAGE_SIZE);
+	need  = ALIGN_UP(need, HEAP_ALIGN);
+	if (unlikely(need > room))
+		return -ENOMEM;
+
+	step = MIN(MAX(need, HEAP_GROW_STEP), room);
+
+	/* Do not try to back more than there is free physical memory. Backing
+	 * would take all remaining frames, fail, and release them again.
+	 * Instead, fail right away if not even `need` fits, and otherwise grow
+	 * by just `need` if a full step does not fit. Taking only what is
+	 * needed leaves the rest for other users (e.g., stacks, mmap()).
+	 */
+	avail = kernel_vas.pt->fa->free_memory;
+	avail = (avail > HEAP_GROW_MARGIN) ? avail - HEAP_GROW_MARGIN : 0;
+	if (unlikely(need > avail))
+		return -ENOMEM;
+	if (step > avail)
+		step = need;
+
+	rc = heap_add_backed(h, step);
+	if (unlikely(rc) && step > need) {
+		/* The free memory was only a snapshot, try just what we need */
+		rc = heap_add_backed(h, need);
+	}
+
 	if (unlikely(rc)) {
-		uk_pr_err("Cannot back initial heap of %" __PRIsz " KiB: %d\n",
-			  len >> 10, rc);
+		uk_pr_debug("Cannot grow heap by %" __PRIsz " KiB: %d\n",
+			    need >> 10, rc);
 		return rc;
 	}
 
-	rc = uk_alloc_addmem(a, (void *)start, len);
-	if (unlikely(rc))
+	uk_pr_debug("Heap grown to %" __PRIsz " KiB\n",
+		    (__sz)(h->backed_end - h->base) >> 10);
+	return 0;
+}
+
+/* Sets up the heap area, backs its initial part, and installs heap_grow() */
+static int heap_init_backed(struct uk_alloc *a, __vaddr_t base,
+			    __vaddr_t start, __vaddr_t end)
+{
+	__vaddr_t initial_end;
+	int rc;
+
+	heap.a          = a;
+	heap.base       = base;
+	heap.backed_end = start;
+	heap.end        = end;
+
+	initial_end = MIN(ALIGN_UP(base + HEAP_BACKED_LEN, HEAP_ALIGN), end);
+	if (unlikely(initial_end <= start)) {
+		uk_pr_err("Not enough memory for a backed heap\n");
+		return -ENOMEM;
+	}
+
+	rc = heap_add_backed(&heap, initial_end - start);
+	if (unlikely(rc)) {
+		uk_pr_err("Cannot back initial heap of %" __PRIsz " KiB: %d\n",
+			  (__sz)(initial_end - start) >> 10, rc);
 		return rc;
+	}
 
-	uk_pr_info("Heap: %" __PRIsz " KiB backed, %" __PRIsz " KiB reserved\n",
-		   (__sz)(end - heap_base) >> 10,
-		   (__sz)(vma_end - heap_base) >> 10);
+	uk_alloc_set_grow(a, heap_grow, &heap);
 
+	uk_pr_info("Heap: %" __PRIsz " KiB backed, up to %" __PRIsz
+		   " KiB on demand\n",
+		   (__sz)(heap.backed_end - base) >> 10,
+		   (__sz)(end - base) >> 10);
 	return 0;
 }
 #endif /* CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE > 0 */
@@ -224,7 +346,7 @@ static struct uk_alloc *heap_init()
 	 * mappings and then create the VMA on top. Afterwards, we add the
 	 * remainder of the VMA to the allocator. With
 	 * CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE, we only add a part of the VMA
-	 * that we back with physical memory first.
+	 * that we back with physical memory first, and add more on demand.
 	 */
 	rc = uk_paging_page_map(pt, heap_base, UK_PAGING_PADDR_ANY,
 				HEAP_INITIAL_PAGES, UK_PAGING_PAGE_ATTR_PROT_RW,
@@ -259,8 +381,8 @@ static struct uk_alloc *heap_init()
 		return NULL;
 
 #ifdef HEAP_BACKED_LEN
-	rc = heap_add_backed(a, heap_base, heap_base + HEAP_INITIAL_LEN,
-			     heap_base + heap_len);
+	rc = heap_init_backed(a, heap_base, heap_base + HEAP_INITIAL_LEN,
+			      heap_base + heap_len);
 #else /* !HEAP_BACKED_LEN */
 	rc = uk_alloc_addmem(a, (void *)(heap_base + HEAP_INITIAL_LEN),
 			     (alloc_pages - HEAP_INITIAL_PAGES) << UK_PAGING_PAGE_SHIFT);

@@ -158,14 +158,28 @@ config LIBUKBOOT_HEAP_BACKED_SIZE
 	  backed memory, so malloc() returns NULL when it is used up instead
 	  of returning memory that cannot be backed later.
 
-	  The heap does not grow beyond this size yet. The size is rounded
-	  up to the large page size and limited by the available memory.
-	  Boot fails if this much memory cannot be backed.
+	  When the allocator runs out of memory, the heap grows on demand
+	  (see LIBUKBOOT_HEAP_GROW_STEP) as long as there is free physical
+	  memory. If there is none, the allocation fails instead.
+
+	  The size is rounded up to the large page size and limited by the
+	  available memory. Boot fails if this much memory cannot be backed.
 
 	  0 keeps the previous behavior: all free memory is handed to the
 	  allocator and backed on first access. Other users of physical
 	  memory (e.g., mmap()) may then take memory that the allocator
 	  has already handed out, and the first access to it crashes.
+
+config LIBUKBOOT_HEAP_GROW_STEP
+	int "Heap growth step (MiB)"
+	default 64
+	range 2 1048576
+	depends on LIBUKBOOT_HEAP_BACKED_SIZE != 0
+	help
+	  Minimum amount of memory by which the heap grows when the
+	  allocator runs out of memory. Larger requests grow the heap by
+	  more. If there is not enough free memory for a full step, the
+	  heap grows by just what the failed request needs.
 
 # Hidden configuration option that specifies that scheduling should be
 # initialized. The check for !LIBUKBOOT_INITNOSCHED is not sufficient, as
