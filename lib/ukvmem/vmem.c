@@ -758,10 +758,18 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 						.ctx = vma,
 					 });
 		if (unlikely(rc)) {
-			/* If the address range replaces existing mappings, we
+			/* Populating may have failed midway (e.g., out of
+			 * physical memory). Unmap whatever has already been
+			 * populated. Otherwise, the frames and page tables
+			 * would leak and the range would stay accessible
+			 * without a VMA. The VMA is not linked yet, but the
+			 * unmap operation only needs the VMA itself.
+			 *
+			 * If the address range replaces existing mappings, we
 			 * have an unrecoverable error and the address range
 			 * will be empty!
 			 */
+			vmem_vma_unmap(vma, vma->start, len);
 			vmem_vma_destroy(vma);
 
 			return rc;
