@@ -220,10 +220,30 @@ static int pl011_setup(struct pl011_device *dev, __bool early)
 	return 0;
 }
 
+static inline int pl011_from_fdt(struct pl011_device *dev, const void *dtb,
+				 int offset)
+{
+	const char *status;
+	__u64 base, size;
+	int rc;
+
+	status = fdt_getprop(dtb, offset, "status", NULL);
+	if (unlikely(status && strcmp(status, "ok") && strcmp(status, "okay")))
+		return -ENODEV;
+
+	rc = fdt_get_address(dtb, offset, 0, &base, &size);
+	if (unlikely(rc)) /* could not parse node */
+		return -EINVAL;
+
+	dev->pbase = base;
+	dev->size = size;
+	dev->is_sbsa = !fdt_node_check_compatible(dtb, offset, "arm,sbsa-uart");
+	return 0;
+}
+
 #if CONFIG_LIBPL011_EARLY_CONSOLE
 static inline int config_fdt_chosen_stdout(const void *dtb)
 {
-	__u64 base, size;
 	char *opt;
 	int offs;
 	int rc;
@@ -239,14 +259,9 @@ static inline int config_fdt_chosen_stdout(const void *dtb)
 	if (unlikely(rc))
 		return rc; /* no compat match or bad dtb */
 
-	rc = fdt_get_address(dtb, offs, 0, &base, &size);
+	rc = pl011_from_fdt(&earlycon, dtb, offs);
 	if (unlikely(rc)) /* could not parse node */
 		return rc;
-
-	earlycon.pbase = base;
-	earlycon.size = size;
-	earlycon.is_sbsa = !fdt_node_check_compatible(dtb, offs,
-						      "arm,sbsa-uart");
 
 	return 0;
 }
@@ -316,7 +331,6 @@ static int early_init(struct ukplat_bootinfo *bi)
 static int fdt_get_device(struct pl011_device *dev, const void *dtb,
 			  int *offset)
 {
-	__u64 reg_base, reg_size;
 	int rc;
 
 	UK_ASSERT(dev);
@@ -328,21 +342,14 @@ static int fdt_get_device(struct pl011_device *dev, const void *dtb,
 	if (unlikely(*offset < 0))
 		return -ENOENT;
 
-	rc = fdt_get_address(dtb, *offset, 0, &reg_base, &reg_size);
-	if (unlikely(rc)) {
-		uk_pr_err("Could not parse fdt node\n");
-		return -EINVAL;
-	}
+	rc = pl011_from_fdt(dev, dtb, *offset);
+	if (unlikely(rc))
+		return rc;
 
-	uk_pr_debug("pl011 @ 0x%lx - 0x%lx\n", reg_base, reg_base + reg_size);
+	uk_pr_debug("pl011 @ 0x%lx+%lx\n", dev->pbase, dev->size);
 
 	uk_console_init(&dev->dev, "PL011", &pl011_ops, 0,
 			UK_CONSOLE_CLASS_UART);
-	dev->pbase = reg_base;
-	dev->size = reg_size;
-	dev->is_sbsa = !fdt_node_check_compatible(dtb, *offset,
-						  "arm,sbsa-uart");
-
 	return 0;
 }
 
@@ -393,6 +400,11 @@ static int init(struct uk_init_ctx *ictx __unused)
 		rc = fdt_get_device(&dev, dtb, &offset);
 		if (unlikely(offset == -FDT_ERR_NOTFOUND))
 			break; /* No more devices */
+
+		if (unlikely(rc == -ENODEV)) {
+			uk_pr_warn("pl011 is disabled in device tree");
+			continue;
+		}
 
 		if (unlikely(rc < 0)) {
 			uk_pr_err("Could not get pl011 device\n");
