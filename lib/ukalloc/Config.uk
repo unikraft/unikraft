@@ -40,4 +40,9 @@ if LIBUKALLOC
 			Please note that memory usage numbers can be negative:
 			This can be a result of a library A allocating memory
 			and another library B freeing it.
+
+	config LIBUKALLOC_TEST
+		bool "Enable unit tests"
+		default n
+		select LIBUKTEST
 endif

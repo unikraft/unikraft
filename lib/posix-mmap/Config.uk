@@ -13,4 +13,24 @@ config LIBPOSIX_MMAP_TEST
 	default n
 	select LIBUKTEST
 
+config LIBPOSIX_MMAP_TEST_OOM
+	bool "Enable out-of-memory test (issue #1989)"
+	default n
+	depends on LIBPOSIX_MMAP_TEST
+	select LIBUKNOFAULT
+	help
+		Touches an anonymous mapping of half of the free physical
+		memory, then fills the heap with malloc() until it returns
+		NULL. Every block returned by malloc() must be backed by
+		physical memory. Blocks are accessed with uknofault probes
+		so that an unbacked block fails the test instead of
+		crashing the kernel.
+
+		This test is known to fail until the heap and mmap() stop
+		promising the same physical memory (issue #1989). Even then
+		it can crash rather than fail if the heap allocator's own
+		bookkeeping runs into an unbacked page. It leaves most free
+		memory owned by the heap, so enable it only in a dedicated
+		test image.
+
 endif

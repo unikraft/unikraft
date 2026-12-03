@@ -13,10 +13,12 @@
 #include <uk/arch/limits.h>
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
+#include <uk/falloc.h>
 #endif /* CONFIG_LIBUKPAGING */
 #include <uk/alloc.h>
 #include <uk/assert.h>
 #include <uk/list.h>
+#include <uk/print.h>
 #include <uk/config.h>
 
 /*
@@ -756,10 +758,18 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 						.ctx = vma,
 					 });
 		if (unlikely(rc)) {
-			/* If the address range replaces existing mappings, we
+			/* Populating may have failed midway (e.g., out of
+			 * physical memory). Unmap whatever has already been
+			 * populated. Otherwise, the frames and page tables
+			 * would leak and the range would stay accessible
+			 * without a VMA. The VMA is not linked yet, but the
+			 * unmap operation only needs the VMA itself.
+			 *
+			 * If the address range replaces existing mappings, we
 			 * have an unrecoverable error and the address range
 			 * will be empty!
 			 */
+			vmem_vma_unmap(vma, vma->start, len);
 			vmem_vma_destroy(vma);
 
 			return rc;
@@ -1050,6 +1060,30 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 	return 0;
 }
 
+/* Demand paging can only fail with -ENOMEM if the frame allocator could not
+ * provide a frame for the page or for a page table on the way to it. The
+ * fault is then left unhandled and usually ends in a crash, so this must be
+ * visible at the default log level.
+ */
+static void vmem_pagefault_pr_nomem(const struct mapx_pagefault_ctx *ctx,
+				    const struct uk_pagetable *pt,
+				    unsigned int lvl)
+{
+	static const char * const faultstr[] = {
+		"read", "write", "exec", "unknown"
+	};
+
+	uk_pr_err("Out of physical memory: cannot page in %s fault at 0x%"
+		  __PRIvaddr " (VMA 0x%" __PRIvaddr "-0x%" __PRIvaddr
+		  " \"%s\", page size %" __PRIsz " KiB): %" __PRIsz
+		  " of %" __PRIsz " KiB free\n",
+		  faultstr[ctx->type & UK_VMA_FAULT_ACCESSTYPE], ctx->vaddr,
+		  ctx->vma->start, ctx->vma->end,
+		  ctx->vma->name ? ctx->vma->name : "",
+		  (__sz)UK_PAGING_PAGE_Lx_SIZE(lvl) >> 10,
+		  pt->fa->free_memory >> 10, pt->fa->total_memory >> 10);
+}
+
 int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 		   struct uk_lcpu_regs *regs)
 {
@@ -1128,7 +1162,11 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 	UK_ASSERT(vbase + UK_PAGING_PAGE_Lx_SIZE(lvl) >= ctx.vma->start &&
 		  vbase + UK_PAGING_PAGE_Lx_SIZE(lvl) <= ctx.vma->end);
 
-	return uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
-				UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
+	rc = uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
+				 UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
+	if (unlikely(rc == -ENOMEM))
+		vmem_pagefault_pr_nomem(&ctx, pt, lvl);
+
+	return rc;
 }
 #endif /* CONFIG_LIBUKPAGING */

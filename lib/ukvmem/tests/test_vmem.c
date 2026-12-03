@@ -17,6 +17,8 @@
 #include <uk/nofault.h>
 #include <uk/paging.h>
 #include <uk/arch/limits.h>
+#include <uk/bitops/bitscan.h>
+#include <uk/compiler.h>
 
 #define MAPPING_BASE CONFIG_LIBUKVMEM_DEFAULT_BASE
 
@@ -103,6 +105,114 @@ void uk_vmem_test_vas_clean(struct uk_vas *vas)
 			break;
 		}
 	} while (restart);
+}
+
+/*
+ * Helpers to simulate physical memory exhaustion: steal free frames from the
+ * frame allocator of the page table and give them back afterwards. The list of
+ * stolen blocks is kept in the stolen frames themselves (accessed through the
+ * direct map), so stealing and releasing does not need any memory.
+ *
+ * While frames are stolen, nothing may touch memory that is not backed yet.
+ * This includes the heap (no allocations!) and the stack (see
+ * vmem_test_prefault_stack()). Do not use test assertions in that window
+ * either. Record results in local variables and check them afterwards.
+ */
+struct vmem_test_stolen {
+	__paddr_t next;
+	unsigned long frames;
+};
+
+static __vaddr_t vmem_test_stolen_map(struct uk_pagetable *pt, __paddr_t paddr)
+{
+	__vaddr_t vaddr;
+
+	vaddr = uk_paging_page_kmap(pt, paddr, 1, 0);
+	uk_vmem_test_bug_on(vaddr == UK_PAGING_VADDR_INV);
+
+	return vaddr;
+}
+
+/* Steals frames until at most `keep` bytes are left free. Returns the list
+ * of stolen blocks, to be given back with vmem_test_release_frames().
+ */
+static __paddr_t vmem_test_steal_frames(struct uk_pagetable *pt, __sz keep)
+{
+	struct uk_falloc *fa = pt->fa;
+	struct vmem_test_stolen *s;
+	__paddr_t head = UK_PAGING_PADDR_INV;
+	__paddr_t paddr;
+	__vaddr_t vaddr;
+	unsigned long frames;
+	int rc;
+
+	while (fa->free_memory > keep) {
+		frames = (fa->free_memory - keep) >> UK_PAGING_PAGE_SHIFT;
+		if (frames == 0)
+			break;
+
+		/* Largest power of two that does not exceed what we may
+		 * take. Fall back to smaller blocks on fragmentation.
+		 */
+		frames = 1UL << uk_mssbl(frames);
+		do {
+			paddr = UK_PAGING_PADDR_ANY;
+			rc = fa->falloc(fa, &paddr, frames, 0);
+		} while (rc && (frames >>= 1));
+		if (rc)
+			break;
+
+		vaddr = vmem_test_stolen_map(pt, paddr);
+		s = (struct vmem_test_stolen *)vaddr;
+		s->next = head;
+		s->frames = frames;
+		uk_paging_page_kunmap(pt, vaddr, 1, 0);
+
+		head = paddr;
+	}
+
+	return head;
+}
+
+static void vmem_test_release_frames(struct uk_pagetable *pt, __paddr_t head)
+{
+	struct uk_falloc *fa = pt->fa;
+	struct vmem_test_stolen *s;
+	unsigned long frames;
+	__paddr_t next;
+	__vaddr_t vaddr;
+	int rc;
+
+	while (head != UK_PAGING_PADDR_INV) {
+		vaddr = vmem_test_stolen_map(pt, head);
+		s = (struct vmem_test_stolen *)vaddr;
+		next = s->next;
+		frames = s->frames;
+		uk_paging_page_kunmap(pt, vaddr, 1, 0);
+
+		rc = fa->ffree(fa, head, frames);
+		uk_vmem_test_bug_on(rc != 0);
+
+		head = next;
+	}
+}
+
+/* The stack is paged-in on demand as well. Make sure that the part of the
+ * stack used while frames are stolen is already backed.
+ */
+#define VMEM_TEST_STACK_PREFAULT	(16 * 1024)
+
+static __noinline void vmem_test_prefault_stack(void)
+{
+	char buf[VMEM_TEST_STACK_PREFAULT];
+	__sz i;
+
+	for (i = 0; i < sizeof(buf); i += UK_PAGING_PAGE_SIZE)
+		buf[i] = 0;
+	buf[sizeof(buf) - 1] = 0;
+
+	/* Keep the compiler from optimizing the writes away */
+	__asm__ __volatile__("" : : "r"(buf) : "memory");
 }
 
 /**
@@ -736,6 +846,78 @@ UK_TESTCASE(ukvmem, test_vma_replace)
 
 	len = uk_vmem_test_probe_r(va2, 0x100000);
 	UK_TEST_EXPECT_SNUM_EQ(len, 0);
+
+	uk_vmem_test_vas_clean(vas);
+}
+
+/**
+ * Tests that a populating mapping that runs out of physical memory midway
+ * fails without leaking: the frames and page tables that were already
+ * populated must be returned to the frame allocator, and no page may remain
+ * mapped in the range.
+ */
+#define VMEM_TEST_POPULATE_KEEP		(256 * UK_PAGING_PAGE_SIZE)
+#define VMEM_TEST_POPULATE_LEN		(4 * VMEM_TEST_POPULATE_KEEP)
+#define VMEM_TEST_POPULATE_VA		(MAPPING_BASE + 0x40000000)
+
+UK_TESTCASE(ukvmem, test_vma_populate_nomem)
+{
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	struct uk_pagetable *pt = vas->pt;
+	__sz free_before, free_after, len;
+	__paddr_t stolen;
+	__vaddr_t va;
+	int i, rc;
+
+	/* Mapping a VMA allocates the VMA object from the heap, which is
+	 * paged-in on demand as well. Map and unmap a few times, so that the
+	 * heap pages used for this are backed before we start measuring.
+	 */
+	for (i = 0; i < 2; i++) {
+		va = VMEM_TEST_POPULATE_VA;
+		rc = uk_vma_map_anon(vas, &va, UK_PAGING_PAGE_SIZE, PROT_RW,
+				     0, NULL);
+		uk_vmem_test_bug_on(rc != 0);
+
+		rc = uk_vma_unmap(vas, va, UK_PAGING_PAGE_SIZE, 0);
+		uk_vmem_test_bug_on(rc != 0);
+	}
+
+	vmem_test_prefault_stack();
+
+	/* --- Only VMEM_TEST_POPULATE_KEEP bytes of frames from here on --- */
+	stolen = vmem_test_steal_frames(pt, VMEM_TEST_POPULATE_KEEP);
+	free_before = pt->fa->free_memory;
+
+	/* Larger than the remaining free memory: must fail midway */
+	va = VMEM_TEST_POPULATE_VA;
+	rc = uk_vma_map_anon(vas, &va, VMEM_TEST_POPULATE_LEN, PROT_RW,
+			     UK_VMA_MAP_POPULATE, NULL);
+
+	free_after = pt->fa->free_memory;
+
+	vmem_test_release_frames(pt, stolen);
+	/* --- Frames available again --- */
+
+	UK_TEST_EXPECT_SNUM_EQ(rc, -ENOMEM);
+	UK_TEST_EXPECT_SNUM_EQ(free_after, free_before);
+
+	/* No VMA and nothing mapped may be left in the range */
+	UK_TEST_EXPECT_NULL(uk_vma_find(vas, VMEM_TEST_POPULATE_VA));
+
+	len = uk_vmem_test_probe_r_nopage(VMEM_TEST_POPULATE_VA,
+					  VMEM_TEST_POPULATE_LEN);
+	UK_TEST_EXPECT_ZERO(len);
+
+	/* With enough frames available, the same mapping must succeed */
+	va = VMEM_TEST_POPULATE_VA;
+	rc = uk_vma_map_anon(vas, &va, VMEM_TEST_POPULATE_LEN, PROT_RW,
+			     UK_VMA_MAP_POPULATE, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	len = uk_vmem_test_probe_rw_nopage(VMEM_TEST_POPULATE_VA,
+					   VMEM_TEST_POPULATE_LEN);
+	UK_TEST_EXPECT_SNUM_EQ(len, VMEM_TEST_POPULATE_LEN);
 
 	uk_vmem_test_vas_clean(vas);
 }
