@@ -222,6 +222,9 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 		(a)->pmaxalloc      = (maxalloc_f != NULL)		\
 				      ? uk_alloc_pmaxalloc_compat : NULL; \
 		(a)->addmem         = (addmem_f);			\
+		(a)->grow           = NULL;				\
+		(a)->grow_ctx       = NULL;				\
+		(a)->_nest          = 0;				\
 									\
 		uk_alloc_stats_reset((a));				\
 		uk_alloc_register((a));					\
@@ -248,6 +251,9 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 		(a)->pmaxalloc      = (maxalloc_f != NULL)		\
 				      ? uk_alloc_pmaxalloc_compat : NULL; \
 		(a)->addmem         = (addmem_f);			\
+		(a)->grow           = NULL;				\
+		(a)->grow_ctx       = NULL;				\
+		(a)->_nest          = 0;				\
 									\
 		uk_alloc_stats_reset((a));				\
 		uk_alloc_register((a));					\
@@ -275,6 +281,9 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 		(a)->maxalloc       = (pmaxalloc_func != NULL)		\
 				      ? uk_alloc_maxalloc_ifpages : NULL; \
 		(a)->addmem         = (addmem_func);			\
+		(a)->grow           = NULL;				\
+		(a)->grow_ctx       = NULL;				\
+		(a)->_nest          = 0;				\
 									\
 		uk_alloc_stats_reset((a));				\
 		uk_alloc_register((a));					\

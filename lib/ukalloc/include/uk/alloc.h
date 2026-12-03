@@ -36,6 +36,7 @@
 #define __UK_ALLOC_H__
 
 #include <uk/arch/types.h>
+#include <uk/arch/limits.h>
 #include <uk/config.h>
 #include <uk/assert.h>
 #include <uk/essentials.h>
@@ -69,6 +70,8 @@ typedef __ssz (*uk_alloc_getsize_func_t)
 		(struct uk_alloc *a);
 typedef long  (*uk_alloc_getpsize_func_t)
 		(struct uk_alloc *a);
+typedef int   (*uk_alloc_grow_func_t)
+		(struct uk_alloc *a, __sz min_len, void *ctx);
 
 #if CONFIG_LIBUKALLOC_IFSTATS
 struct uk_alloc_stats {
@@ -117,7 +120,14 @@ struct uk_alloc {
 	struct uk_alloc_stats _stats;
 #endif
 
+	/* optional: provides more memory when an allocation fails, see
+	 * uk_alloc_set_grow()
+	 */
+	uk_alloc_grow_func_t grow;
+	void *grow_ctx;
+
 	/* internal */
+	unsigned int _nest; /* nesting depth of allocation calls */
 	struct uk_alloc *next;
 	__u8 priv[];
 };
@@ -140,10 +150,83 @@ static inline struct uk_alloc *uk_alloc_get_default(void)
 #endif /* !CONFIG_LIBUKALLOC_IFSTATS_PERLIB */
 
 /* wrapper functions */
-static inline void *uk_do_malloc(struct uk_alloc *a, __sz size)
+
+/*
+ * Calls `call` on allocator `a`, which stores its result in `ret`. If `failed`
+ * is true afterwards and the allocator has a grow callback, asks the callback
+ * for at least `len` bytes of additional memory and retries `call` once.
+ * `failed` must only be true for failures that more memory can fix, not for
+ * requests that fail by definition (e.g., size 0) or are invalid. Otherwise,
+ * each such call would grow the allocator for nothing.
+ *
+ * Only the outermost allocation call on an allocator may grow it. Allocation
+ * functions are often implemented on top of each other (e.g., malloc() on top
+ * of palloc()), so without this, a single failing request would grow the
+ * allocator several times. The grow callback itself also runs nested, so that
+ * allocations from within it cannot recurse into it.
+ *
+ * Note: Like the rest of ukalloc, this is not thread-safe. It relies on the
+ * same assumptions as the allocators themselves.
+ */
+#define _uk_alloc_call_grow(a, ret, call, failed, len)			\
+	do {								\
+		(a)->_nest++;						\
+		(ret) = (call);						\
+		(a)->_nest--;						\
+		if (unlikely(failed) && (a)->grow && !(a)->_nest) {	\
+			int _rc;					\
+									\
+			(a)->_nest++;					\
+			_rc = (a)->grow((a), (len), (a)->grow_ctx);	\
+			if (!_rc)					\
+				(ret) = (call);				\
+			(a)->_nest--;					\
+		}							\
+	} while (0)
+
+static inline __sz _uk_alloc_mul_sat(__sz a, __sz b)
+{
+	if (b && a > __SZ_MAX / b)
+		return __SZ_MAX;
+	return a * b;
+}
+
+static inline __sz _uk_alloc_add_sat(__sz a, __sz b)
+{
+	if (a > __SZ_MAX - b)
+		return __SZ_MAX;
+	return a + b;
+}
+
+/**
+ * Sets a callback that is called when an allocation on `a` fails. The
+ * callback should add at least `min_len` bytes of memory to `a` (e.g., with
+ * uk_alloc_addmem()) and return 0, or return a negative error code if it
+ * cannot. On success, the allocation is retried once. The callback must not
+ * allocate from `a`.
+ *
+ * @param a
+ *   The allocator
+ * @param grow
+ *   The callback, or NULL to remove it
+ * @param ctx
+ *   Passed to the callback
+ */
+static inline void uk_alloc_set_grow(struct uk_alloc *a,
+				     uk_alloc_grow_func_t grow, void *ctx)
 {
 	UK_ASSERT(a);
-	return a->malloc(a, size);
+	a->grow     = grow;
+	a->grow_ctx = ctx;
+}
+
+static inline void *uk_do_malloc(struct uk_alloc *a, __sz size)
+{
+	void *ret;
+
+	UK_ASSERT(a);
+	_uk_alloc_call_grow(a, ret, a->malloc(a, size), !ret && size, size);
+	return ret;
 }
 
 /**
@@ -168,8 +251,13 @@ static inline void *uk_malloc(struct uk_alloc *a, __sz size)
 static inline void *uk_do_calloc(struct uk_alloc *a,
 				 __sz nmemb, __sz size)
 {
+	void *ret;
+
 	UK_ASSERT(a);
-	return a->calloc(a, nmemb, size);
+	_uk_alloc_call_grow(a, ret, a->calloc(a, nmemb, size),
+			    !ret && nmemb && size,
+			    _uk_alloc_mul_sat(nmemb, size));
+	return ret;
 }
 
 /**
@@ -199,8 +287,15 @@ static inline void *uk_calloc(struct uk_alloc *a,
 static inline void *uk_do_realloc(struct uk_alloc *a,
 				  void *ptr, __sz size)
 {
+	void *ret;
+
 	UK_ASSERT(a);
-	return a->realloc(a, ptr, size);
+	/* realloc() with size 0 frees `ptr` and may return NULL. Never retry
+	 * it. A failed realloc() leaves `ptr` intact, so retrying is safe.
+	 */
+	_uk_alloc_call_grow(a, ret, a->realloc(a, ptr, size),
+			    !ret && size > 0, size);
+	return ret;
 }
 
 /**
@@ -231,8 +326,15 @@ static inline void *uk_realloc(struct uk_alloc *a, void *ptr, __sz size)
 static inline int uk_do_posix_memalign(struct uk_alloc *a, void **memptr,
 				       __sz align, __sz size)
 {
+	int ret;
+
 	UK_ASSERT(a);
-	return a->posix_memalign(a, memptr, align, size);
+	/* Returns an error number instead of NULL. Only ENOMEM can be helped
+	 * by more memory, not EINVAL (size 0 or invalid alignment).
+	 */
+	_uk_alloc_call_grow(a, ret, a->posix_memalign(a, memptr, align, size),
+			    ret == ENOMEM, _uk_alloc_add_sat(size, align));
+	return ret;
 }
 
 /**
@@ -262,8 +364,16 @@ static inline int uk_posix_memalign(struct uk_alloc *a, void **memptr,
 static inline void *uk_do_memalign(struct uk_alloc *a,
 				   __sz align, __sz size)
 {
+	void *ret;
+
 	UK_ASSERT(a);
-	return a->memalign(a, align, size);
+	/* memalign() also fails for size 0 and invalid alignments. More
+	 * memory does not help there.
+	 */
+	_uk_alloc_call_grow(a, ret, a->memalign(a, align, size),
+			    !ret && size && !(align & (align - 1)),
+			    _uk_alloc_add_sat(size, align));
+	return ret;
 }
 
 /**
@@ -308,8 +418,13 @@ static inline void uk_free(struct uk_alloc *a, void *ptr)
 
 static inline void *uk_do_palloc(struct uk_alloc *a, unsigned long num_pages)
 {
+	void *ret;
+
 	UK_ASSERT(a);
-	return a->palloc(a, num_pages);
+	_uk_alloc_call_grow(a, ret, a->palloc(a, num_pages),
+			    !ret && num_pages,
+			    _uk_alloc_mul_sat(num_pages, (__sz)__PAGE_SIZE));
+	return ret;
 }
 
 /**
