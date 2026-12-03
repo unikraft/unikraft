@@ -181,6 +181,22 @@ config LIBUKBOOT_HEAP_GROW_STEP
 	  more. If there is not enough free memory for a full step, the
 	  heap grows by just what the failed request needs.
 
+config LIBUKBOOT_TEST_HEAP_GROW
+	bool "Enable heap growth test"
+	default n
+	depends on LIBUKBOOT_HEAP_BACKED_SIZE != 0
+	select LIBUKTEST
+	select LIBUKNOFAULT
+	help
+	  Fills the heap with malloc() until it returns NULL, and checks
+	  that every block it returns is backed by physical memory and that
+	  the heap grows through (almost) all free memory.
+
+	  The heap keeps the memory afterwards, so other tests that need
+	  free physical memory fail when they run after this one. Enable it
+	  only in a dedicated test image. For the same reason, it is not
+	  part of LIBUKTEST_ALL.
+
 # Hidden configuration option that specifies that scheduling should be
 # initialized. The check for !LIBUKBOOT_INITNOSCHED is not sufficient, as
 # the option is also not available if !LIBUKBOOT_INITALLOC is set. The
