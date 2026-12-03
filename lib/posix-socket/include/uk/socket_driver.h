@@ -647,7 +647,12 @@ posix_socket_socketpair(struct posix_socket_driver *d, int family, int type,
 			int protocol, void *usockvec[2])
 {
 	UK_ASSERT(d);
-	UK_ASSERT(d->ops->socketpair);
+
+	/* Not every family supports socket pairs (on Linux, in practice only
+	 * AF_UNIX does). Report it like Linux instead of crashing.
+	 */
+	if (!d->ops->socketpair)
+		return -EOPNOTSUPP;
 	return d->ops->socketpair(d, family, type, protocol, usockvec);
 }
 
