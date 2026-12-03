@@ -29,15 +29,16 @@ void hyperlight_time_resync_to(__u64 now);
 void hyperlight_time_restore(void);
 
 /**
- * Undo the last hyperlight_time_restore(), if nothing has since: the
- * entry it ran on was not a restore's but the first after a snapshot the
- * sandbox took and carried on from, which Hyperlight enters the same way.
+ * Settle the last hyperlight_time_restore(), on the call its entry
+ * carries.  A restore's (@restored) keeps the re-anchored clock.  Any
+ * other undoes it: the entry was the first after a snapshot the sandbox
+ * took and carried on from, which Hyperlight enters the same way.
  * The vCPU and its counter are the ones from before, so the time the guest
  * spent halted counts, as it does on x86; re-anchored, a sleeping thread
  * would wait its whole sleep again.  Stays re-anchored if the counter is
  * behind where the clock stood.
  */
-void hyperlight_time_continue(void);
+void hyperlight_time_continue(int restored);
 #endif
 
 #endif /* __HYPERLIGHT_TIME_H__ */

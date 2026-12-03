@@ -113,13 +113,18 @@ void hyperlight_time_restore(void)
 	cnt_start = cnt_read() - ns_to_cnt(mono_last);
 }
 
-void hyperlight_time_continue(void)
+void hyperlight_time_continue(int restored)
 {
 	__u64 cnt;
 
 	if (!cnt_reanchored)
 		return;
+	/* Settled either way: left set after a restore, the next call would
+	 * put back the counter base of the vCPU that took the snapshot.
+	 */
 	cnt_reanchored = 0;
+	if (restored)
+		return;
 	/* Not behind the last reading, the re-anchored clock's included */
 	cnt = cnt_read();
 	if (cnt >= cnt_start_kept &&
