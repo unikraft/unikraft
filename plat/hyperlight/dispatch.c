@@ -49,6 +49,7 @@
 #include <hyperlight/outb.h>
 #include <hyperlight/setup.h>
 #include <hyperlight/step.h>
+#include <hyperlight/time.h>
 #include <hyperlight/transport.h>
 
 /* Correlation ID of the guest function call in flight, 0 if none. */
@@ -343,6 +344,14 @@ hyperlight_dispatch_inner(void)
 	 * thousands of times a second.
 	 */
 #if CONFIG_HYPERLIGHT_STEP
+#if defined(__aarch64__)
+	/* The entry after a restore re-anchored the monotonic clock.  Only
+	 * `resume` follows a restore; any other call follows a snapshot this
+	 * sandbox took and carried on from, and gets its clock back.
+	 */
+	if (!hl_pc_name_is(&call, "resume"))
+		hyperlight_time_continue();
+#endif /* __aarch64__ */
 	/* A named call carries the host's environment version: the kernel
 	 * fetches only when it changed.  `resume` skips it: the host gives
 	 * the first call after a restore a new version.

@@ -27,6 +27,17 @@ void hyperlight_time_resync_to(__u64 now);
  * jump, possibly backwards.  Runs before anything reads the clock.
  */
 void hyperlight_time_restore(void);
+
+/**
+ * Undo the last hyperlight_time_restore(), if nothing has since: the
+ * entry it ran on was not a restore's but the first after a snapshot the
+ * sandbox took and carried on from, which Hyperlight enters the same way.
+ * The vCPU and its counter are the ones from before, so the time the guest
+ * spent halted counts, as it does on x86; re-anchored, a sleeping thread
+ * would wait its whole sleep again.  Stays re-anchored if the counter is
+ * behind where the clock stood.
+ */
+void hyperlight_time_continue(void);
 #endif
 
 #endif /* __HYPERLIGHT_TIME_H__ */

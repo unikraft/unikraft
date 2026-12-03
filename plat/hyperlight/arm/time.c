@@ -18,6 +18,9 @@
  * remembers the last value it returned, and hyperlight_time_restore()
  * re-anchors it there before anything else runs after a restore.  The
  * monotonic clock then carries on from the snapshot, as it does on x86.
+ * Hyperlight enters a sandbox that took a snapshot and carried on the same
+ * way; there the counter is the same one, and hyperlight_time_continue()
+ * puts the clock back.
  *
  * Wall-clock epoch is obtained from the host via GetWallClockNs at
  * boot so the guest can report real timestamps, and again on a resume
@@ -41,6 +44,12 @@ static __u64 cnt_start;	/* counter value at monotonic time 0 */
 
 /* The last monotonic time returned, to carry on from after a restore. */
 static __nsec mono_last;
+
+/* What hyperlight_time_restore() replaced, for hyperlight_time_continue(),
+ * and whether it is there to put back.
+ */
+static __u64 cnt_start_kept;
+static int cnt_reanchored;
 
 /* Wall-clock epoch: ns since Unix epoch at boot, from host */
 static __u64 wall_clock_boot_ns;
@@ -97,8 +106,25 @@ __nsec ukplat_wall_clock(void)
 
 void hyperlight_time_restore(void)
 {
-	if (cnt_freq)
-		cnt_start = cnt_read() - ns_to_cnt(mono_last);
+	if (!cnt_freq)
+		return;
+	cnt_start_kept = cnt_start;
+	cnt_reanchored = 1;
+	cnt_start = cnt_read() - ns_to_cnt(mono_last);
+}
+
+void hyperlight_time_continue(void)
+{
+	__u64 cnt;
+
+	if (!cnt_reanchored)
+		return;
+	cnt_reanchored = 0;
+	/* Not behind the last reading, the re-anchored clock's included */
+	cnt = cnt_read();
+	if (cnt >= cnt_start_kept &&
+	    cnt - cnt_start_kept >= ns_to_cnt(mono_last))
+		cnt_start = cnt_start_kept;
 }
 
 void hyperlight_time_resync_to(__u64 now)
