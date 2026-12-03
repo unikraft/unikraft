@@ -135,6 +135,54 @@ struct uk_semaphore main_sema;
 
 #if defined(CONFIG_LIBUKBOOT_HEAP_BASE) && defined(CONFIG_LIBUKVMEM)
 static struct uk_vas kernel_vas;
+
+#if defined(CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE) && \
+	CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE > 0
+#define HEAP_BACKED_LEN	((__sz)CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE << 20)
+
+/* Backs the heap from `start` up to HEAP_BACKED_LEN (rounded up to the large
+ * page size, limited by the heap VMA) with physical memory and hands only
+ * this range to the allocator. The rest of the heap VMA stays reserved but
+ * unused. This way the allocator never hands out memory that cannot be backed,
+ * and its own metadata writes into managed memory cannot fault either.
+ */
+static int heap_add_backed(struct uk_alloc *a, __vaddr_t heap_base,
+			   __vaddr_t start, __vaddr_t vma_end)
+{
+	__vaddr_t end;
+	__sz len;
+	int rc;
+
+	end = ALIGN_UP(heap_base + HEAP_BACKED_LEN, UK_PAGING_PAGE_LARGE_SIZE);
+	end = MIN(end, vma_end);
+	if (unlikely(end <= start)) {
+		uk_pr_err("Not enough memory for a backed heap\n");
+		return -ENOMEM;
+	}
+	len = end - start;
+
+	/* Pages that are already present (i.e., the bootstrap heap) are
+	 * skipped. On failure, pages backed so far stay in the heap VMA.
+	 */
+	rc = uk_vma_advise(&kernel_vas, start, len, UK_VMA_ADV_WILLNEED,
+			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+	if (unlikely(rc)) {
+		uk_pr_err("Cannot back initial heap of %" __PRIsz " KiB: %d\n",
+			  len >> 10, rc);
+		return rc;
+	}
+
+	rc = uk_alloc_addmem(a, (void *)start, len);
+	if (unlikely(rc))
+		return rc;
+
+	uk_pr_info("Heap: %" __PRIsz " KiB backed, %" __PRIsz " KiB reserved\n",
+		   (__sz)(end - heap_base) >> 10,
+		   (__sz)(vma_end - heap_base) >> 10);
+
+	return 0;
+}
+#endif /* CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE > 0 */
 #endif /* CONFIG_LIBUKBOOT_HEAP_BASE && CONFIG_LIBUKVMEM */
 
 static struct uk_alloc *heap_init()
@@ -146,6 +194,7 @@ static struct uk_alloc *heap_init()
 	__vaddr_t heap_base;
 #ifdef CONFIG_LIBUKVMEM
 	__vaddr_t vaddr;
+	__sz heap_len;
 #endif /* CONFIG_LIBUKVMEM */
 	int rc;
 #else /* CONFIG_LIBUKBOOT_HEAP_BASE */
@@ -173,7 +222,9 @@ static struct uk_alloc *heap_init()
 	 * But then, we would have to cope with VMA objects from different
 	 * allocators. So instead, we just initialize a small heap using fixed
 	 * mappings and then create the VMA on top. Afterwards, we add the
-	 * remainder of the VMA to the allocator.
+	 * remainder of the VMA to the allocator. With
+	 * CONFIG_LIBUKBOOT_HEAP_BACKED_SIZE, we only add a part of the VMA
+	 * that we back with physical memory first.
 	 */
 	rc = uk_paging_page_map(pt, heap_base, UK_PAGING_PADDR_ANY,
 				HEAP_INITIAL_PAGES, UK_PAGING_PAGE_ATTR_PROT_RW,
@@ -196,18 +247,24 @@ static struct uk_alloc *heap_init()
 
 	free_pages  = pt->fa->free_memory >> UK_PAGING_PAGE_SHIFT;
 	alloc_pages = free_pages - UK_PAGING_PT_PAGES(free_pages);
+	heap_len    = (alloc_pages + HEAP_INITIAL_PAGES) <<
+		      UK_PAGING_PAGE_SHIFT;
 
 	vaddr = heap_base;
-	rc = uk_vma_map_anon(&kernel_vas, &vaddr,
-			     (alloc_pages + HEAP_INITIAL_PAGES) << UK_PAGING_PAGE_SHIFT,
+	rc = uk_vma_map_anon(&kernel_vas, &vaddr, heap_len,
 			     UK_PAGING_PAGE_ATTR_PROT_RW,
 			     UK_VMA_MAP_UNINITIALIZED,
 			     "heap");
 	if (unlikely(rc))
 		return NULL;
 
+#ifdef HEAP_BACKED_LEN
+	rc = heap_add_backed(a, heap_base, heap_base + HEAP_INITIAL_LEN,
+			     heap_base + heap_len);
+#else /* !HEAP_BACKED_LEN */
 	rc = uk_alloc_addmem(a, (void *)(heap_base + HEAP_INITIAL_LEN),
 			     (alloc_pages - HEAP_INITIAL_PAGES) << UK_PAGING_PAGE_SHIFT);
+#endif /* !HEAP_BACKED_LEN */
 	if (unlikely(rc))
 		return NULL;
 #else /* CONFIG_LIBUKVMEM */

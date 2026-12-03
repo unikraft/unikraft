@@ -144,6 +144,29 @@ config LIBUKBOOT_HEAP_BASE
 	depends on LIBUKPAGING
 	depends on LIBUKBOOT_INITALLOC
 
+config LIBUKBOOT_HEAP_BACKED_SIZE
+	int "Heap backed by physical memory at boot (MiB)"
+	default 0
+	range 0 1048576
+	depends on LIBUKPAGING && LIBUKBOOT_INITALLOC
+	depends on LIBUKVMEM
+	# ukallocregion ignores memory added after initialization
+	depends on !LIBUKBOOT_INITREGION
+	help
+	  Amount of heap that is backed with physical memory at boot and
+	  handed to the memory allocator. The allocator only ever gets this
+	  backed memory, so malloc() returns NULL when it is used up instead
+	  of returning memory that cannot be backed later.
+
+	  The heap does not grow beyond this size yet. The size is rounded
+	  up to the large page size and limited by the available memory.
+	  Boot fails if this much memory cannot be backed.
+
+	  0 keeps the previous behavior: all free memory is handed to the
+	  allocator and backed on first access. Other users of physical
+	  memory (e.g., mmap()) may then take memory that the allocator
+	  has already handed out, and the first access to it crashes.
+
 # Hidden configuration option that specifies that scheduling should be
 # initialized. The check for !LIBUKBOOT_INITNOSCHED is not sufficient, as
 # the option is also not available if !LIBUKBOOT_INITALLOC is set. The
