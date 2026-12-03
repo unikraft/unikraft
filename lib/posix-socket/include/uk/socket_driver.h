@@ -364,7 +364,8 @@ typedef ssize_t (*posix_socket_sendto_func_t)(posix_sock *sock,
 		const struct sockaddr *dest_addr, socklen_t addrlen);
 
 /**
- * Create a pair of connected sockets.
+ * Create a pair of connected sockets. Optional; if NULL, socketpair()
+ * returns EOPNOTSUPP.
  *
  * @param d The socket driver
  * @param family The domain of the sockets
@@ -647,7 +648,12 @@ posix_socket_socketpair(struct posix_socket_driver *d, int family, int type,
 			int protocol, void *usockvec[2])
 {
 	UK_ASSERT(d);
-	UK_ASSERT(d->ops->socketpair);
+
+	/* Not every family supports socket pairs (on Linux, in practice only
+	 * AF_UNIX does). Report it like Linux instead of crashing.
+	 */
+	if (unlikely(!d->ops->socketpair))
+		return -EOPNOTSUPP;
 	return d->ops->socketpair(d, family, type, protocol, usockvec);
 }
 
