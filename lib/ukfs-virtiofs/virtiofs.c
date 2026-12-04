@@ -134,16 +134,85 @@ int virtiofs_live_nodekind(const struct viofs_node *n,
 	return virtiofs_node_fmode(n) == fmt;
 }
 
+/*
+ * Attribute cache ordering
+ *
+ * Several open files, possibly used by processes on different CPUs, share
+ * one node and its cached attributes. The host answers each request with
+ * the attributes as of the time it handled that request, and concurrent
+ * requests may complete in any order. A ticket is therefore drawn from a
+ * device-wide clock before sending any request that returns attributes,
+ * and the reply only replaces the cache if nothing with a later ticket was
+ * cached in the meantime. Local size growth after a completed write draws
+ * a ticket as well, so a reply that was produced before the write cannot
+ * shrink the cached size again.
+ */
+static inline
+uint64_t virtiofs_attr_ticket(struct viofs_dev *d)
+{
+	return __atomic_add_fetch(&d->attr_clock, 1, __ATOMIC_SEQ_CST);
+}
+
 static
-int virtiofs_node_fetchattr(struct viofs_node *n)
+void virtiofs_attr_publish(struct viofs_node *n, uint64_t ticket,
+			   const struct fuse_attr *attr)
+{
+	uk_mutex_lock(&n->attrlk);
+	if (ticket > n->attr_seq) {
+		n->attr = *attr;
+		n->attr_seq = ticket;
+	}
+	uk_mutex_unlock(&n->attrlk);
+}
+
+static
+void virtiofs_attr_grow(struct viofs_node *n, uint64_t size)
+{
+	const uint64_t ticket = virtiofs_attr_ticket(n->dev);
+
+	uk_mutex_lock(&n->attrlk);
+	if (size > n->attr.size)
+		n->attr.size = size;
+	if (ticket > n->attr_seq)
+		n->attr_seq = ticket;
+	uk_mutex_unlock(&n->attrlk);
+}
+
+static
+void virtiofs_attr_snapshot(struct viofs_node *n, struct fuse_attr *attr)
+{
+	uk_mutex_lock(&n->attrlk);
+	*attr = n->attr;
+	uk_mutex_unlock(&n->attrlk);
+}
+
+static
+uint64_t virtiofs_attr_size(struct viofs_node *n)
+{
+	uint64_t size;
+
+	uk_mutex_lock(&n->attrlk);
+	size = n->attr.size;
+	uk_mutex_unlock(&n->attrlk);
+	return size;
+}
+
+/* Fetch attributes from the host into attr and cache them in order */
+static
+int virtiofs_node_fetchattr(struct viofs_node *n, struct fuse_attr *attr)
 {
 	const uint32_t fl = (n->flags & VIRTIOFS_NODE_OPEN) ?
 			    FUSE_GETATTR_FH : 0;
 	struct fuse_attr_out_trunc out;
 	const union virtiofs_fuse_attr_outp op = { .trunc = &out };
+	const uint64_t ticket = virtiofs_attr_ticket(n->dev);
+	int r;
 
-	return virtiofs_fuse_getattr(&n->dev->fdev, n->inode, n->fh, fl,
-				     op, &n->attr);
+	r = virtiofs_fuse_getattr(&n->dev->fdev, n->inode, n->fh, fl,
+				  op, attr);
+	if (likely(!r))
+		virtiofs_attr_publish(n, ticket, attr);
+	return r;
 }
 
 /* Convenience inline for FUSE_DESTROY that prints errors, but ignores them */
@@ -160,6 +229,7 @@ void fuse_destroy(struct viofs_dev *d)
 static
 struct viofs_dev *virtiofs_dev_open(struct uk_virtiofs_dev *vd)
 {
+	struct fuse_attr rootattr;
 	struct viofs_dev *d;
 	int err;
 
@@ -177,7 +247,7 @@ struct viofs_dev *virtiofs_dev_open(struct uk_virtiofs_dev *vd)
 	if (unlikely(err))
 		goto err_shutdown;
 	virtiofs_init_node(&d->rootnode, d, FUSE_ROOT_ID, &d->rootnode);
-	err = virtiofs_node_fetchattr(&d->rootnode);
+	err = virtiofs_node_fetchattr(&d->rootnode, &rootattr);
 	if (unlikely(err))
 		goto err_destroy;
 
@@ -635,9 +705,9 @@ ssize_t virtiofs_live_write(struct viofs_node *n,
 	if (unlikely(r))
 		return r;
 	r = _do_write(n, iov, iovcnt, off, flags);
-	if (r > 0 && off + r > n->attr.size)
+	if (r > 0)
 		/* Update local file size if it has grown */
-		n->attr.size = off + r;
+		virtiofs_attr_grow(n, off + r);
 	return r;
 }
 
@@ -654,6 +724,7 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 		.arg = n
 	};
 	struct viofs_regnode *rn = viofs_node2reg(n);
+	uint64_t size = 0;
 	ssize_t r;
 	UK_SPARSEBUF_EMBED_HEAD(iohead, &rn->iomem.io);
 
@@ -671,10 +742,11 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 	case UKFILE_MEM_ACQUIRE_PINNED:
 	case UKFILE_MEM_ACQUIRE:
 	case UKFILE_MEM_RELEASE:
-		if (unlikely(off >= n->attr.size))
+		size = virtiofs_attr_size(n);
+		if (unlikely(off >= size))
 			return 0;
-		if (off + len > n->attr.size)
-			len = n->attr.size - off;
+		if (off + len > size)
+			len = size - off;
 		break;
 	case UKFILE_MEM_GIFT:
 		return -ENODEV;
@@ -720,7 +792,7 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 #if CONFIG_LIBUKDEBUG_ENABLE_ASSERT
 			uk_pr_err("Cannot fill pinned file pages: %ld (op %d, off %zu, len %zu, pgoff %zu, npages %zu, size %llu)\n",
 				  (long)r, (int)op, off, len, pgoff, npages,
-				  (unsigned long long)n->attr.size);
+				  (unsigned long long)size);
 #endif
 			return r;
 		}
@@ -820,19 +892,26 @@ int virtiofs_live_getstat(struct viofs_node *n,
 			  unsigned int mask, struct uk_statx *arg,
 			  unsigned long mntflags __unused)
 {
+	struct fuse_attr attr;
+
 	/* statx op pending support by VMM; can only return basic stats */
 	mask &= UK_STATX_BASIC_STATS;
 	if (mask & VIRTIOFS_VOLATILE_STATS) {
 		/* TODO: check validity & use cached vals w/ attr timeout */
-		int r = virtiofs_node_fetchattr(n);
+		int r = virtiofs_node_fetchattr(n, &attr);
 
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
 			return r;
+		/* Report this reply, not the shared cache: a concurrent
+		 * request may have cached an older reply in the meantime.
+		 */
+	} else {
+		virtiofs_attr_snapshot(n, &attr);
 	}
 	/* We can return all basic stats at no cost */
 	mask |= UK_STATX_BASIC_STATS;
-	virtiofs_attr2statx(&n->attr, arg);
+	virtiofs_attr2statx(&attr, arg);
 	arg->stx_mask = mask;
 	return 0;
 }
@@ -845,7 +924,10 @@ int virtiofs_live_setstat(struct viofs_node *n,
 	struct fuse_setattr_in in;
 	struct fuse_attr_out_trunc out;
 	const union virtiofs_fuse_attr_outp op = { .trunc = &out };
+	struct fuse_attr attr;
 	uint32_t valid = 0;
+	uint64_t ticket;
+	int r;
 
 	if (unlikely(mask & ~VIRTIOFS_SETTABLE_STATS))
 		return -EINVAL;
@@ -883,8 +965,11 @@ int virtiofs_live_setstat(struct viofs_node *n,
 	}
 	in.valid = valid;
 
-	return virtiofs_fuse_setattr(&n->dev->fdev, n->inode, &in,
-				     op, &n->attr);
+	ticket = virtiofs_attr_ticket(n->dev);
+	r = virtiofs_fuse_setattr(&n->dev->fdev, n->inode, &in, op, &attr);
+	if (likely(!r))
+		virtiofs_attr_publish(n, ticket, &attr);
+	return r;
 }
 
 static
@@ -909,10 +994,12 @@ int virtiofs_fsync(struct viofs_node *n, uint32_t flags)
 static
 int virtiofs_ftrunc(struct viofs_node *n, uint64_t len)
 {
-	const uint64_t prevlen __maybe_unused = n->attr.size;
+	const uint64_t prevlen __maybe_unused = virtiofs_attr_size(n);
 	struct fuse_setattr_in in;
 	struct fuse_attr_out_trunc out;
 	const union virtiofs_fuse_attr_outp op = { .trunc = &out };
+	struct fuse_attr attr;
+	uint64_t ticket;
 	int r;
 
 	in.size = len;
@@ -922,9 +1009,11 @@ int virtiofs_ftrunc(struct viofs_node *n, uint64_t len)
 		in.valid |= FATTR_FH;
 	}
 
-	r = virtiofs_fuse_setattr(&n->dev->fdev, n->inode, &in, op, &n->attr);
+	ticket = virtiofs_attr_ticket(n->dev);
+	r = virtiofs_fuse_setattr(&n->dev->fdev, n->inode, &in, op, &attr);
 	if (unlikely(r))
 		return r;
+	virtiofs_attr_publish(n, ticket, &attr);
 
 #if CONFIG_LIBUKFS_VIRTIOFS_IOMEM
 	/* Update local iomem */
@@ -942,6 +1031,7 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 		    uint64_t off, uint64_t len)
 {
 	struct viofs_regnode *rn __maybe_unused = viofs_node2reg(n);
+	struct fuse_attr attr;
 	int r;
 
 	if (unlikely(virtiofs_node_fmode(n) != S_IFREG))
@@ -1006,7 +1096,7 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 	case FALLOC_FL_INSERT_RANGE:
 	case FALLOC_FL_ZERO_RANGE:
 		/* Size may have changed; re-fetch from file */
-		r = virtiofs_node_fetchattr(n);
+		r = virtiofs_node_fetchattr(n, &attr);
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
 			/* Fallocate did not fail => no error out, just warn */
@@ -1130,9 +1220,10 @@ struct viofs_node *virtiofs_newnode(struct fuse_entry_out *out,
 	return newnode;
 }
 
+/* ticket must be drawn before sending the request that produced out */
 static
 struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
-				    struct viofs_node *parent)
+				    struct viofs_node *parent, uint64_t ticket)
 {
 	struct viofs_dev *const dev = parent->dev;
 	struct viofs_node *newnode;
@@ -1160,6 +1251,7 @@ struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 						   out->nodeid, parent);
 				/* New node; write valid attr before insert */
 				newnode->attr = out->attr;
+				newnode->attr_seq = ticket;
 				UK_RB_INSERT(virtiofs_nodemap, &dev->nodemap,
 					     newnode);
 			}
@@ -1168,7 +1260,7 @@ struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 		break;
 	}
 	if (update_attr) {
-		newnode->attr = out->attr;
+		virtiofs_attr_publish(newnode, ticket, &out->attr);
 		/* This local node already owns a remote lookup reference. Each
 		 * additional LOOKUP/LINK reply contributes another remote
 		 * reference, which must not leak until session destruction.
@@ -1189,6 +1281,7 @@ int virtiofs_live_fs_lookup(struct viofs_node *n,
 	struct fuse_entry_out out;
 	const union virtiofs_fuse_entry_outp op = { .full = &out };
 	size_t cur = 0;
+	uint64_t ticket;
 	int r;
 
 	if (unlikely(len && virtiofs_node_fmode(n) != S_IFDIR)) {
@@ -1211,12 +1304,13 @@ int virtiofs_live_fs_lookup(struct viofs_node *n,
 		return UKFS_STOP_NOD;
 	}
 
+	ticket = virtiofs_attr_ticket(n->dev);
 	r = virtiofs_fuse_lookup(&n->dev->fdev, n->inode, path, cur, op, NULL);
 	UK_ASSERT(r <= 0);
 	if (unlikely(r < 0))
 		return r;
 
-	newnode = virtiofs_getnode(&out, n);
+	newnode = virtiofs_getnode(&out, n, ticket);
 	if (unlikely(PTRISERR(newnode))) {
 		r = PTR2ERR(newnode);
 		goto out_noderr;
@@ -1353,6 +1447,7 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 	union UK_FS_TMPL_LIVE_CREATE_TARGET(virtiofs) target,
 	unsigned long mntflags __unused)
 {
+	uint64_t ticket;
 	int r;
 
 	switch (mode & S_IFMT) {
@@ -1365,13 +1460,14 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 
 		/* Device cross-check is performed by upper layers */
 		UK_ASSERT(target_node->dev == n->dev);
+		ticket = virtiofs_attr_ticket(n->dev);
 		r = virtiofs_fuse_link(&n->dev->fdev, n->inode,
 				       target_node->inode,
 				       name, len, op, NULL);
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
 			return ERR2PTR(r);
-		newnode = virtiofs_getnode(&out, n);
+		newnode = virtiofs_getnode(&out, n, ticket);
 		UK_ASSERT(newnode == target_node);
 		return newnode;
 	}
@@ -1382,12 +1478,13 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 		struct fuse_entry_out out;
 		const union virtiofs_fuse_entry_outp op = { .full = &out };
 
+		ticket = virtiofs_attr_ticket(n->dev);
 		r = virtiofs_fuse_symlink(&n->dev->fdev, n->inode, name, len,
 					  sym_target, linklen, op, NULL);
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
 			return ERR2PTR(r);
-		return virtiofs_getnode(&out, n);
+		return virtiofs_getnode(&out, n, ticket);
 	}
 	case S_IFDIR: /* mkdir */
 	{
@@ -1398,12 +1495,13 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 		struct fuse_entry_out out;
 		const union virtiofs_fuse_entry_outp op = { .full = &out };
 
+		ticket = virtiofs_attr_ticket(n->dev);
 		r = virtiofs_fuse_mkdir(&n->dev->fdev, n->inode, name, len,
 					&in, op, NULL);
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
 			return ERR2PTR(r);
-		return virtiofs_getnode(&out, n);
+		return virtiofs_getnode(&out, n, ticket);
 	}
 	case S_IFREG: /* create */
 	{
@@ -1423,6 +1521,7 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 		if (unlikely(PTRISERR(newnode)))
 			return newnode;
 
+		ticket = virtiofs_attr_ticket(n->dev);
 		r = virtiofs_fuse_create(&n->dev->fdev, n->inode, name, len,
 					 &in, op, &newnode->attr, &open_out);
 		UK_ASSERT(r <= 0);
@@ -1433,6 +1532,7 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 
 		virtiofs_live_acquire(n);
 		virtiofs_init_node(newnode, n->dev, entry_out.nodeid, n);
+		newnode->attr_seq = ticket;
 		UK_ASSERT(virtiofs_node_fmode(newnode) == S_IFREG);
 		virtiofs_commit_open(newnode, &open_out);
 		uk_mutex_lock(&n->dev->maplk);

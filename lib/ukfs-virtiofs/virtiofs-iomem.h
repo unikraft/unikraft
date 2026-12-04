@@ -86,11 +86,16 @@ ssize_t virtiofs_pod_pgwb(const void *addr, size_t npages,
 	struct viofs_node *n = arg;
 	const size_t off = pgoff * UK_PAGING_PAGE_SIZE;
 	const size_t size = npages * UK_PAGING_PAGE_SIZE;
-	/* Bytes after EOF in the last page must never extend the file. */
-	const size_t bytes = off < n->attr.size ?
-		MIN(size, n->attr.size - off) : 0;
+	uint64_t fsize;
+	size_t bytes;
 	size_t done = 0;
 	ssize_t r;
+
+	uk_mutex_lock(&n->attrlk);
+	fsize = n->attr.size;
+	uk_mutex_unlock(&n->attrlk);
+	/* Bytes after EOF in the last page must never extend the file. */
+	bytes = off < fsize ? MIN(size, fsize - off) : 0;
 
 	while (done < bytes) {
 		const struct iovec iov = {
