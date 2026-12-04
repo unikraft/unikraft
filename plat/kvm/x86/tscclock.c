@@ -52,10 +52,13 @@
  * SUCH DAMAGE.
  */
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include <kvm/tscclock.h>
 #include <uk/arch/util.h>
+#include <uk/intctlr.h>
+#include <uk/intctlr/limits.h>
 #include <uk/lcpu.h>
 #include <uk/pcpuvar.h>
 #include <uk/plat/config.h>
@@ -66,6 +69,7 @@
 #include <uk/assert.h>
 #include <uk/atomic.h>
 
+#define PIT_IRQ              0
 #define TIMER_CNTR           0x40
 #define TIMER_MODE           0x43
 #define TIMER_SEL0           0x00
@@ -109,6 +113,62 @@ static __u64 tsc_boot;
 
 /* Multiplier for converting TSC ticks to nsecs. (0.32) fixed point. */
 static __u32 tsc_mult;
+
+static unsigned int timer_irq = PIT_IRQ;
+
+#if CONFIG_LIBUKINTCTLR_APIC
+static __uk_pcpuvar bool lapic_timer_initialized;
+
+static bool lapic_deadline_supported(void)
+{
+	const __u32 x2apic = UK_ARCH_X86_64_APIC_BASE_EN |
+			     UK_ARCH_X86_64_APIC_BASE_EXTD;
+	__u32 eax, ebx, ecx, edx;
+
+	uk_arch_x86_64_cpuid(1, 0, &eax, &ebx, &ecx, &edx);
+	if (!(ecx & UK_ARCH_X86_64_CPUID1_ECX_TSC_DEADLINE))
+		return false;
+
+	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_BASE, &eax, &edx);
+	return (eax & x2apic) == x2apic;
+}
+
+static __u64 lapic_tsc_deadline(__u64 until)
+{
+	/* Invert the monotonic clock conversion, rounding up to a TSC tick.
+	 * Split the quotient so that no 128-bit division is needed.
+	 */
+	__u64 whole = until / tsc_mult;
+	__u64 rem = until % tsc_mult;
+	__u64 ticks;
+
+	if (unlikely(whole > (UINT64_MAX >> 32)))
+		return UINT64_MAX;
+
+	ticks = (whole << 32) + (((rem << 32) + tsc_mult - 1) / tsc_mult);
+	return unlikely(ticks > UINT64_MAX - tsc_boot) ? UINT64_MAX :
+	       tsc_boot + ticks;
+}
+
+static void lapic_deadline_block(__u64 until)
+{
+	__u64 deadline = lapic_tsc_deadline(until);
+
+	if (!uk_pcpuvar_current_get(lapic_timer_initialized)) {
+		__u32 vector = timer_irq + UK_INTCTLR_XPIC_VECTOR_BASE;
+		__u32 lvt = vector | UK_ARCH_X86_64_APIC_LVT_TIMER_TSC_DEADLINE;
+
+		uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_LVT_TIMER, lvt, 0);
+		uk_pcpuvar_current_set(lapic_timer_initialized, true);
+	}
+
+	uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE, deadline);
+	uk_lcpu_halt_irq();
+	/* Disarm a deadline that was superseded by an early interrupt. */
+	if (uk_arch_x86_64_rdtsc() < deadline)
+		uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE, 0);
+}
+#endif /* CONFIG_LIBUKINTCTLR_APIC */
 
 /*
  * Multiplier for converting nsecs to PIT ticks. (1.32) fixed point.
@@ -225,12 +285,6 @@ int tscclock_init(void)
 	__u64 tsc_freq = 0, rtc_boot, cal_start;
 	__u32 eax, ebx, ecx, edx;
 
-	/* Initialise i8254 timer channel 0 to mode 2 at CONFIG_HZ frequency */
-	uk_arch_x86_64_outb(TIMER_MODE,
-			    TIMER_SEL0 | TIMER_RATEGEN | TIMER_16BIT);
-	uk_arch_x86_64_outb(TIMER_CNTR, (TIMER_HZ / CONFIG_HZ) & 0xff);
-	uk_arch_x86_64_outb(TIMER_CNTR, (TIMER_HZ / CONFIG_HZ) >> 8);
-
 	/*
 	 * Read RTC "time at boot". This must be done just before tsc_boot is
 	 * initialised in order to get a correct offset below.
@@ -257,7 +311,13 @@ int tscclock_init(void)
 	 * undesirable as it delays the boot sequence.
 	 */
 	if (!tsc_freq) {
+		const unsigned int reload = TIMER_HZ / CONFIG_HZ;
+
 		uk_pr_info("Calibrating TSC clock against i8254 timer\n");
+		uk_arch_x86_64_outb(TIMER_MODE,
+				    TIMER_SEL0 | TIMER_RATEGEN | TIMER_16BIT);
+		uk_arch_x86_64_outb(TIMER_CNTR, reload & 0xff);
+		uk_arch_x86_64_outb(TIMER_CNTR, reload >> 8);
 		cal_start = uk_arch_x86_64_rdtsc();
 		i8254_delay(100000);
 		tsc_freq = (uk_arch_x86_64_rdtsc() - cal_start) * 10;
@@ -285,6 +345,20 @@ int tscclock_init(void)
 	 */
 	rtc_epochoffset = rtc_boot - tscclock_monotonic();
 
+#if CONFIG_LIBUKINTCTLR_APIC
+	if (lapic_deadline_supported() &&
+	    !uk_intctlr_irq_alloc(&timer_irq, 1)) {
+		/*
+		 * xPIC masks ISA inputs through the 8259 PIC. PIT_IRQ names
+		 * that input. MADT source overrides describe I/O APIC routing.
+		 */
+		uk_intctlr_irq_mask(PIT_IRQ);
+		uk_pr_info("Clock event: LAPIC TSC deadline\n");
+		return 0;
+	}
+#endif /* CONFIG_LIBUKINTCTLR_APIC */
+
+	uk_pr_info("Clock event: i8254 PIT\n");
 	/*
 	 * Initialise i8254 timer channel 0 to mode 4 (one shot).
 	 */
@@ -334,11 +408,19 @@ static inline void i8254_oneshot_program(__u64 delta_ns)
 static __spinlock pit_lock = UKARCH_SPINLOCK_INITIALIZER();
 static __u64 pit_cpu_deadline[CONFIG_UKPLAT_CPU_MAXCOUNT];
 
+unsigned int tscclock_irq(void)
+{
+	return timer_irq;
+}
+
 void tscclock_timer_irq(void)
 {
 #if CONFIG_HAVE_SMP
 	__u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT];
 	unsigned int i, n = 0;
+
+	if (timer_irq != PIT_IRQ)
+		return;
 
 	for (i = 1; i < CONFIG_UKPLAT_CPU_MAXCOUNT; i++) {
 		if (UK_READ_ONCE(pit_cpu_deadline[i]) != 0)
@@ -360,7 +442,7 @@ void tscclock_timer_irq(void)
  * kind of mutex_lock. It will simply halt the cpu, not allowing any
  * other thread to execute.
  */
-static void tscclock_cpu_block(__u64 until)
+static void i8254_block(__u64 until)
 {
 	__u64 cpu_idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
 	__u64 now, delta_ns, min_until, pit_delta_ns;
@@ -424,7 +506,12 @@ __uk_pcpuvar unsigned long sched_have_pending_events;
 void time_block_until(__snsec until)
 {
 	while ((__snsec) ukplat_monotonic_clock() < until) {
-		tscclock_cpu_block(until);
+#if CONFIG_LIBUKINTCTLR_APIC
+		if (timer_irq != PIT_IRQ)
+			lapic_deadline_block(until);
+		else
+#endif /* CONFIG_LIBUKINTCTLR_APIC */
+			i8254_block(until);
 
 		if (uk_and_relax(uk_pcpuvar_current_ptr_get(
 					 sched_have_pending_events), 0))

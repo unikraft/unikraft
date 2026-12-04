@@ -36,6 +36,7 @@
 int tscclock_init(void);
 __u64 tscclock_monotonic(void);
 __u64 tscclock_epochoffset(void);
+unsigned int tscclock_irq(void);
 void tscclock_timer_irq(void);
 
 #endif /* __KVM_TSCCLOCK_H__ */
