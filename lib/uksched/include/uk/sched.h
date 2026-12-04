@@ -86,6 +86,14 @@ struct uk_sched_stats {
 };
 #endif /* CONFIG_LIBUKSCHED_STATS */
 
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+enum uk_sched_idle_poll_state {
+	UK_SCHED_IDLE_INACTIVE,
+	UK_SCHED_IDLE_POLLING,
+	UK_SCHED_IDLE_WAKE_PENDING,
+};
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
+
 struct uk_sched {
 	uk_sched_yield_func_t yield;
 
@@ -102,6 +110,9 @@ struct uk_sched {
 	__spinlock lock;
 	int lcpu_idx;
 	bool is_started;
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+	unsigned int idle_poll_state;
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 	struct uk_thread_list thread_list;
 	struct uk_thread_list exited_threads;
 	struct uk_alloc *a;       /**< default allocator for struct uk_thread */

@@ -29,6 +29,9 @@
  * The scheduler is non-preemptive (cooperative), and schedules according
  * to Round Robin algorithm.
  */
+#include <stdbool.h>
+
+#include <uk/arch/time.h>
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
 #include <uk/plat/memory.h>
@@ -165,11 +168,37 @@ static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 		schedcoop_sleepq_remove(c, t);
 }
 
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+#define HALT_POLL_MIN ukarch_time_usec_to_nsec((__nsec)50)
+#define HALT_POLL_MAX ukarch_time_usec_to_nsec((__nsec)200)
+
+static bool schedcoop_poll_idle(struct uk_sched *s, __nsec until)
+{
+	unsigned int state;
+
+	uk_lcpu_enable_irq();
+	while (__atomic_load_n(&s->idle_poll_state, __ATOMIC_ACQUIRE) ==
+	       UK_SCHED_IDLE_POLLING && ukplat_monotonic_clock() < until)
+		uk_arch_spinwait();
+	uk_lcpu_disable_irq();
+
+	/* A wakeup observed here can skip HLT. A later wake sends an IPI
+	 * while IRQs are still disabled and will wake the CPU from HLT.
+	 */
+	state = __atomic_exchange_n(&s->idle_poll_state, UK_SCHED_IDLE_INACTIVE,
+				    __ATOMIC_ACQ_REL);
+	return state == UK_SCHED_IDLE_WAKE_PENDING;
+}
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
+
 static __noreturn void idle_thread_fn(void *argp)
 {
 	struct schedcoop *c = (struct schedcoop *) argp;
 	__nsec now, wake_up_time;
 	unsigned long flags;
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+	__nsec poll_budget = uk_lcpu_discovered_count() > 1 ? HALT_POLL_MIN : 0;
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 
 	UK_ASSERT(c);
 
@@ -192,9 +221,33 @@ static __noreturn void idle_thread_fn(void *argp)
 		 * them so a remote wakeup IPI cannot pass before hlt.
 		 */
 		wake_up_time = c->idle_return_time;
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+		/* Publish the polling state while holding the queue lock. */
+		if (poll_budget)
+			__atomic_store_n(&c->sched.idle_poll_state,
+					 UK_SCHED_IDLE_POLLING,
+					 __ATOMIC_RELEASE);
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 		ukarch_spin_unlock(&c->sched.lock);
 
 		now = ukplat_monotonic_clock();
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+		if (poll_budget) {
+			__nsec until = now + poll_budget;
+
+			if (wake_up_time && wake_up_time < until)
+				until = wake_up_time;
+			if (schedcoop_poll_idle(&c->sched, until)) {
+				poll_budget = MIN(poll_budget * 2,
+						  HALT_POLL_MAX);
+				uk_lcpu_restore_irqf(flags);
+				schedcoop_yield(&c->sched);
+				continue;
+			}
+			poll_budget = MAX(poll_budget / 2, HALT_POLL_MIN);
+			now = ukplat_monotonic_clock();
+		}
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 		if (!wake_up_time || wake_up_time > now) {
 			if (wake_up_time)
 				uk_lcpu_halt_irq_until(wake_up_time);

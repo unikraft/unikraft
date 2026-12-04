@@ -69,6 +69,19 @@ void uk_sched_kick_cpu(struct uk_sched *s)
 		__u64 target = (__u64)s->lcpu_idx;
 		__u64 curr = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
 
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+		unsigned int state;
+
+		state = __atomic_load_n(&s->idle_poll_state, __ATOMIC_RELAXED);
+		if (state == UK_SCHED_IDLE_POLLING &&
+		    __atomic_compare_exchange_n(&s->idle_poll_state, &state,
+						UK_SCHED_IDLE_WAKE_PENDING,
+						false, __ATOMIC_RELEASE,
+						__ATOMIC_RELAXED))
+			return;
+		if (state == UK_SCHED_IDLE_WAKE_PENDING)
+			return;
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 		if (target != curr) {
 			unsigned int count = 1;
 
@@ -324,6 +337,9 @@ int uk_sched_start(struct uk_sched *s)
 	/* Enable scheduler, like time slicing, etc. and notify that `s`
 	 * has an (already) scheduled thread
 	 */
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+	s->idle_poll_state = UK_SCHED_IDLE_INACTIVE;
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 	ret = s->sched_start(s, main_thread);
 	if (ret < 0)
 		goto err_unset_thread_current;

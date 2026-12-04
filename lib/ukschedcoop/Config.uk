@@ -4,3 +4,10 @@ config LIBUKSCHEDCOOP
 	select LIBNOLIBC if !HAVE_LIBC
 	select LIBUKSCHED
 	select LIBUKLCPU
+
+config LIBUKSCHEDCOOP_HALT_POLL
+	bool "Poll briefly before halting idle SMP CPUs"
+	depends on LIBUKSCHEDCOOP && HAVE_SMP && PLAT_KVM && ARCH_X86_64
+	help
+	  Poll for scheduler wakeups before entering HLT. A remote wakeup can
+	  notify a polling CPU through memory without sending an interrupt.
