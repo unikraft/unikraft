@@ -211,6 +211,15 @@ static inline int uk_mutex_trylock(struct uk_mutex *m)
 	return _uk_mutex_trylock_wait(m, tid, v);
 }
 
+/* The returned owner may change immediately. Use it for identity checks. */
+static inline const struct uk_thread *
+uk_mutex_owner_snapshot(struct uk_mutex *m)
+{
+	__uptr owner = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
+
+	return (const struct uk_thread *)(owner & ~_UK_MUTEX_STATE_MASK);
+}
+
 static inline int uk_mutex_is_locked(struct uk_mutex *m)
 {
 	__uptr tid;
