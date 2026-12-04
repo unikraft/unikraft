@@ -539,6 +539,12 @@ struct uk_netdev {
 	struct uk_netdev_stats _stats;
 	__spinlock _stats_lock;
 #endif /* CONFIG_LIBUKNETDEV_STATS */
+
+	/** Optional transmit path that leaves notification to tx_flush. */
+	uk_netdev_tx_one_t tx_one_deferred;
+	/** Notify the device of pending packets on a transmit queue. */
+	void (*tx_flush)(struct uk_netdev *dev,
+			 struct uk_netdev_tx_queue *queue);
 };
 
 #ifdef __cplusplus
