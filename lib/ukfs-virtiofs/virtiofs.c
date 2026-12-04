@@ -165,6 +165,18 @@ void virtiofs_attr_publish(struct viofs_node *n, uint64_t ticket,
 	uk_mutex_unlock(&n->attrlk);
 }
 
+/* Cache the reply of a request that changed the attributes on the host,
+ * such as a setattr or truncate. Such replies were always cached before
+ * tickets existed; drawing the ticket only now keeps it that way, so a
+ * getattr that was sent earlier cannot hide the completed change.
+ */
+static
+void virtiofs_attr_publish_now(struct viofs_node *n,
+			       const struct fuse_attr *attr)
+{
+	virtiofs_attr_publish(n, virtiofs_attr_ticket(n->dev), attr);
+}
+
 static
 void virtiofs_attr_grow(struct viofs_node *n, uint64_t size)
 {
@@ -926,7 +938,6 @@ int virtiofs_live_setstat(struct viofs_node *n,
 	const union virtiofs_fuse_attr_outp op = { .trunc = &out };
 	struct fuse_attr attr;
 	uint32_t valid = 0;
-	uint64_t ticket;
 	int r;
 
 	if (unlikely(mask & ~VIRTIOFS_SETTABLE_STATS))
@@ -965,10 +976,9 @@ int virtiofs_live_setstat(struct viofs_node *n,
 	}
 	in.valid = valid;
 
-	ticket = virtiofs_attr_ticket(n->dev);
 	r = virtiofs_fuse_setattr(&n->dev->fdev, n->inode, &in, op, &attr);
 	if (likely(!r))
-		virtiofs_attr_publish(n, ticket, &attr);
+		virtiofs_attr_publish_now(n, &attr);
 	return r;
 }
 
@@ -999,7 +1009,6 @@ int virtiofs_ftrunc(struct viofs_node *n, uint64_t len)
 	struct fuse_attr_out_trunc out;
 	const union virtiofs_fuse_attr_outp op = { .trunc = &out };
 	struct fuse_attr attr;
-	uint64_t ticket;
 	int r;
 
 	in.size = len;
@@ -1009,11 +1018,10 @@ int virtiofs_ftrunc(struct viofs_node *n, uint64_t len)
 		in.valid |= FATTR_FH;
 	}
 
-	ticket = virtiofs_attr_ticket(n->dev);
 	r = virtiofs_fuse_setattr(&n->dev->fdev, n->inode, &in, op, &attr);
 	if (unlikely(r))
 		return r;
-	virtiofs_attr_publish(n, ticket, &attr);
+	virtiofs_attr_publish_now(n, &attr);
 
 #if CONFIG_LIBUKFS_VIRTIOFS_IOMEM
 	/* Update local iomem */
