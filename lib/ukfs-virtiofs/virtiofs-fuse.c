@@ -180,7 +180,9 @@ int virtiofs_fuse_destroy(struct virtiofs_fuse_dev *fdev)
 	return check_reply(rlen, NULL);
 }
 
-#define VIRTIOFS_FUSE_FLAGS (FUSE_BIG_WRITES)
+#define VIRTIOFS_FUSE_REQUIRED_FLAGS FUSE_BIG_WRITES
+/* Host submounts are traversed as directories within the VirtioFS mount. */
+#define VIRTIOFS_FUSE_FLAGS (VIRTIOFS_FUSE_REQUIRED_FLAGS | FUSE_SUBMOUNTS)
 
 int virtiofs_fuse_init(struct virtiofs_fuse_dev *fdev)
 {
@@ -235,9 +237,10 @@ int virtiofs_fuse_init(struct virtiofs_fuse_dev *fdev)
 	/* Check flags */
 	if (unlikely(paylen < FIELDLEN(struct fuse_init_out, flags)))
 		return -ENODEV;
-	if (unlikely(out.flags != VIRTIOFS_FUSE_FLAGS)) {
-		uk_pr_err("Flags mismatch: %x vs. %x\n",
-			  VIRTIOFS_FUSE_FLAGS, out.flags);
+	if (unlikely((out.flags & VIRTIOFS_FUSE_REQUIRED_FLAGS) !=
+		     VIRTIOFS_FUSE_REQUIRED_FLAGS)) {
+		uk_pr_err("FUSE INIT flags %#x lack required flags %#x\n",
+			  out.flags, VIRTIOFS_FUSE_REQUIRED_FLAGS);
 		err = -EPROTO;
 		goto err_destroy;
 	}
