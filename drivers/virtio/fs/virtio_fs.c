@@ -56,6 +56,8 @@ int virtiofs_dev_negotiate(struct virtio_dev *vdev)
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_F_VERSION_1);
 	else if (VIRTIO_FEATURE_HAS(dev_features, VIRTIO_F_ANY_LAYOUT))
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_F_ANY_LAYOUT);
+	if (VIRTIO_FEATURE_HAS(dev_features, VIRTIO_F_EVENT_IDX))
+		VIRTIO_FEATURE_SET(drv_features, VIRTIO_F_EVENT_IDX);
 
 	uk_pr_debug("Dev %p requesting features %lx\n", vdev, drv_features);
 	vdev->features = drv_features;
@@ -169,17 +171,21 @@ int virtiofs_recv(struct virtqueue *vq, void *priv)
 	__u32 len;
 	int dequeued = 0;
 
-	while (virtqueue_buffer_dequeue(vq, (void **)&cookie, &len) >= 0) {
-		unsigned long flags;
+	do {
+		while (virtqueue_buffer_dequeue(vq, (void **)&cookie,
+						&len) >= 0) {
+			unsigned long flags;
 
-		ukplat_spin_lock_irqsave(&cookie->lock, flags);
-		cookie->rlen = len;
-		cookie->done = 1;
-		if (cookie->waiter)
-			uk_thread_wake_isr(cookie->waiter);
-		ukplat_spin_unlock_irqrestore(&cookie->lock, flags);
-		dequeued = 1;
-	}
+			ukplat_spin_lock_irqsave(&cookie->lock, flags);
+			cookie->rlen = len;
+			cookie->done = 1;
+			if (cookie->waiter)
+				uk_thread_wake_isr(cookie->waiter);
+			ukplat_spin_unlock_irqrestore(&cookie->lock, flags);
+			dequeued = 1;
+		}
+		/* Rearm used_event and drain any reply that raced with it. */
+	} while (virtqueue_intr_enable(vq));
 	if (dequeued && dev)
 		uk_waitq_wake_up_isr(&dev->space_waitq);
 	return 1;

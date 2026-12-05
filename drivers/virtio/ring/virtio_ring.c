@@ -82,8 +82,8 @@ struct virtqueue_vring {
 	__u16 last_used_desc_idx;
 	/* EVENT_IDX notification suppression is used */
 	__u8 uses_event_idx;
-	/* EVENT_IDX last notified idx */
-	__u16 last_notified_idx;
+	/* Available entries published since the last notify decision */
+	__u32 num_added;
 	/* Cookie to identify driver buffer */
 	struct virtqueue_desc_info vq_info[];
 };
@@ -208,6 +208,7 @@ static inline void virtqueue_ring_update_avail(struct virtqueue_vring *vrq,
 	 */
 	uk_arch_wmb();
 	vrq->vring.avail->idx++;
+	vrq->num_added++;
 }
 
 static inline void virtqueue_detach_desc(struct virtqueue_vring *vrq,
@@ -236,41 +237,38 @@ static inline void virtqueue_detach_desc(struct virtqueue_vring *vrq,
 
 static inline int virtqueue_notify_enabled_locked(struct virtqueue_vring *vrq)
 {
-	__u16 old, new;
+	struct vring *ring = &vrq->vring;
+	const __u32 added = vrq->num_added;
+	const __u16 new = ring->avail->idx;
 
+	if (!added)
+		return 0;
+	vrq->num_added = 0;
+
+	/* Publish the new avail index before reading device suppression. */
+	uk_arch_mb();
 	if (vrq->uses_event_idx) {
-		new = vrq->vring.avail->idx;
-		old = vrq->last_notified_idx;
+		const __u16 event = UK_READ_ONCE(vring_avail_event(ring));
 
-		return vring_need_event(vring_avail_event(&vrq->vring),
-					new, old);
+		return added > __U16_MAX ||
+		       vring_need_event(event, new, (__u16)(new - added));
 	}
 
-	return ((vrq->vring.used->flags & VRING_USED_F_NO_NOTIFY) == 0);
+	return !(UK_READ_ONCE(ring->used->flags) & VRING_USED_F_NO_NOTIFY);
 }
 
 void virtqueue_host_notify(struct virtqueue *vq)
 {
 	struct virtqueue_vring *vrq;
 	unsigned long irqf;
-	int do_notify = 0;
+	int do_notify;
 
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
 
-	/*
-	 * Before notifying the virtio backend on the host we should make sure
-	 * that the virtqueue index update operation happened. Note that this
-	 * function is declared as inline.
-	 */
-	uk_arch_mb();
-
 	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
-	if (vq->vq_notify_host && virtqueue_notify_enabled_locked(vrq)) {
-		vrq->last_notified_idx = vrq->vring.avail->idx;
-		do_notify = 1;
-	}
+	do_notify = vq->vq_notify_host && virtqueue_notify_enabled_locked(vrq);
 	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
 
 	if (do_notify) {
@@ -639,7 +637,7 @@ struct virtqueue *virtqueue_create(__u16 queue_id, __u16 nr_descs, __u16 align,
 	virtqueue_vring_init(vrq, nr_descs, align);
 	vrq->uses_event_idx =
 		VIRTIO_FEATURE_HAS(vdev->features, VIRTIO_F_EVENT_IDX);
-	vrq->last_notified_idx = 0;
+	vrq->num_added = 0;
 
 
 	vq = &vrq->vq;
