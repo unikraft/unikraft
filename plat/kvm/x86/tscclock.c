@@ -117,7 +117,7 @@ static __u32 tsc_mult;
 static unsigned int timer_irq = PIT_IRQ;
 
 #if CONFIG_LIBUKINTCTLR_APIC
-static __uk_pcpuvar bool lapic_timer_initialized;
+static __uk_pcpuvar __u64 lapic_programmed_deadline;
 
 static bool lapic_deadline_supported(void)
 {
@@ -153,20 +153,24 @@ static __u64 lapic_tsc_deadline(__u64 until)
 static void lapic_deadline_block(__u64 until)
 {
 	__u64 deadline = lapic_tsc_deadline(until);
+	__u64 programmed = uk_pcpuvar_current_get(lapic_programmed_deadline);
 
-	if (!uk_pcpuvar_current_get(lapic_timer_initialized)) {
+	if (!programmed) {
 		__u32 vector = timer_irq + UK_INTCTLR_XPIC_VECTOR_BASE;
 		__u32 lvt = vector | UK_ARCH_X86_64_APIC_LVT_TIMER_TSC_DEADLINE;
 
 		uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_LVT_TIMER, lvt, 0);
-		uk_pcpuvar_current_set(lapic_timer_initialized, true);
 	}
 
-	uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE, deadline);
+	/* The caller waits only for future deadlines. The same deadline
+	 * therefore remains armed after an unrelated interrupt.
+	 */
+	if (deadline != programmed) {
+		uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE,
+				      deadline);
+		uk_pcpuvar_current_set(lapic_programmed_deadline, deadline);
+	}
 	uk_lcpu_halt_irq();
-	/* Disarm a deadline that was superseded by an early interrupt. */
-	if (uk_arch_x86_64_rdtsc() < deadline)
-		uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE, 0);
 }
 #endif /* CONFIG_LIBUKINTCTLR_APIC */
 
