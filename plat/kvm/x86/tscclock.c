@@ -117,6 +117,7 @@ static __u32 tsc_mult;
 static unsigned int timer_irq = PIT_IRQ;
 
 #if CONFIG_LIBUKINTCTLR_APIC
+static __uk_pcpuvar bool lapic_timer_initialized;
 static __uk_pcpuvar __u64 lapic_programmed_deadline;
 
 static bool lapic_deadline_supported(void)
@@ -155,16 +156,15 @@ static void lapic_deadline_block(__u64 until)
 	__u64 deadline = lapic_tsc_deadline(until);
 	__u64 programmed = uk_pcpuvar_current_get(lapic_programmed_deadline);
 
-	if (!programmed) {
+	if (!uk_pcpuvar_current_get(lapic_timer_initialized)) {
 		__u32 vector = timer_irq + UK_INTCTLR_XPIC_VECTOR_BASE;
 		__u32 lvt = vector | UK_ARCH_X86_64_APIC_LVT_TIMER_TSC_DEADLINE;
 
 		uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_LVT_TIMER, lvt, 0);
+		uk_pcpuvar_current_set(lapic_timer_initialized, true);
 	}
 
-	/* The caller waits only for future deadlines. The same deadline
-	 * therefore remains armed after an unrelated interrupt.
-	 */
+	/* An unrelated interrupt leaves the programmed deadline armed. */
 	if (deadline != programmed) {
 		uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE,
 				      deadline);
@@ -422,10 +422,17 @@ void tscclock_timer_irq(void)
 #if CONFIG_HAVE_SMP
 	__u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT];
 	unsigned int i, n = 0;
+#endif /* CONFIG_HAVE_SMP */
 
-	if (timer_irq != PIT_IRQ)
+#if CONFIG_LIBUKINTCTLR_APIC
+	if (timer_irq != PIT_IRQ) {
+		/* The LAPIC disarms the one-shot on expiry. */
+		uk_pcpuvar_current_set(lapic_programmed_deadline, 0);
 		return;
+	}
+#endif /* CONFIG_LIBUKINTCTLR_APIC */
 
+#if CONFIG_HAVE_SMP
 	for (i = 1; i < CONFIG_UKPLAT_CPU_MAXCOUNT; i++) {
 		if (UK_READ_ONCE(pit_cpu_deadline[i]) != 0)
 			targets[n++] = i;
