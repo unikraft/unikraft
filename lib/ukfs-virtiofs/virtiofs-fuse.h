@@ -9,6 +9,7 @@
 #ifndef __UK_VIRTIOFS_FUSE_H__
 #define __UK_VIRTIOFS_FUSE_H__
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/uio.h>
 
@@ -157,7 +158,8 @@ ssize_t virtiofs_fuse_read(struct virtiofs_fuse_dev *fdev, uint64_t node,
 
 ssize_t virtiofs_fuse_write(struct virtiofs_fuse_dev *fdev, uint64_t node,
 			    const struct fuse_write_in *in,
-			    const struct iovec *write_iov, size_t iovcnt);
+			    const struct iovec *write_iov, size_t iovcnt,
+			    bool whole);
 
 int virtiofs_fuse_statfs(struct virtiofs_fuse_dev *fdev,
 			 struct fuse_statfs_out *out);

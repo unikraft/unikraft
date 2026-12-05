@@ -199,6 +199,22 @@ typedef int (*uk_file_setstat_func)(const struct uk_file *f,
  */
 #define UKFILE_CTL_FILE_IO_TIMEOUT 4
 
+/*
+ * PWRITE_SHARED(struct uk_file_pwrite *request, void, void)
+ * Try a positioned write with the shared file I/O lock held. On success
+ * place the write result in the request. Return -ENOTSUP before transferring
+ * any data if the write requires the exclusive file I/O lock.
+ */
+#define UKFILE_CTL_FILE_PWRITE_SHARED 5
+
+struct uk_file_pwrite {
+	const struct iovec *iov;
+	size_t iovcnt;
+	size_t offset;
+	long flags;
+	ssize_t result;
+};
+
 typedef int (*uk_file_ctl_func)(const struct uk_file *f, int fam, int req,
 				uintptr_t arg1, uintptr_t arg2, uintptr_t arg3);
 

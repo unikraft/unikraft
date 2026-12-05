@@ -136,7 +136,8 @@ ssize_t virtiofs_file_write(struct viofs_node *n, size_t off, size_t len,
 	};
 
 	UK_ASSERT(n->flags & VIRTIOFS_NODE_OPEN);
-	return virtiofs_fuse_write(&n->dev->fdev, n->inode, &in, iov, iovcnt);
+	return virtiofs_fuse_write(&n->dev->fdev, n->inode, &in, iov, iovcnt,
+				   false);
 }
 
 #endif /* __UK_VIRTIOFS_BASE_H__ */

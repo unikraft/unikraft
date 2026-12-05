@@ -1114,6 +1114,61 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 }
 
 static
+int virtiofs_pwrite_shared(struct viofs_node *n, struct uk_file_pwrite *req)
+{
+	struct fuse_write_in in;
+	size_t len = 0;
+	__u64 size;
+	ssize_t r;
+
+	if (virtiofs_node_fmode(n) != S_IFREG)
+		return -ENOTSUP;
+
+#if CONFIG_LIBUKFS_VIRTIOFS_IOMEM
+	struct virtiofs_iomem *iomem = &viofs_node2reg(n)->iomem;
+	struct uk_sparsebuf_cur cur;
+
+	UK_SPARSEBUF_EMBED_HEAD(head, &iomem->io);
+
+	/* Local buffered writes still need exclusive access. */
+	if (uk_sparsebuf_lookup(UK_SPARSEBUF_EMBED_HEADP(head, &iomem->io),
+				0, &cur))
+		return -ENOTSUP;
+#endif
+
+	size = virtiofs_attr_size(n);
+	if (req->offset >= size)
+		return -ENOTSUP;
+	size = MIN(size - req->offset, (__u64)n->dev->fdev.max_write);
+	for (size_t i = 0; i < req->iovcnt; i++) {
+		if (req->iov[i].iov_len > size - len)
+			return -ENOTSUP;
+		len += req->iov[i].iov_len;
+	}
+	if (!len)
+		return -ENOTSUP;
+
+	r = virtiofs_ensure_open(n);
+	if (unlikely(r))
+		return (int)r;
+
+	in = (struct fuse_write_in){
+		.fh = n->fh,
+		.offset = req->offset,
+		.size = (uint32_t)len,
+		.flags = req->flags,
+	};
+	r = virtiofs_fuse_write(&n->dev->fdev, n->inode, &in,
+				req->iov, req->iovcnt, true);
+	if (r == -E2BIG)
+		return -ENOTSUP;
+	if (r > 0)
+		virtiofs_attr_grow(n, req->offset + r);
+	req->result = r;
+	return 0;
+}
+
+static
 int virtiofs_live_ctl(struct viofs_node *n, int fam, int req,
 		      uintptr_t arg1, uintptr_t arg2, uintptr_t arg3,
 		      unsigned long mntflags __unused)
@@ -1124,6 +1179,8 @@ int virtiofs_live_ctl(struct viofs_node *n, int fam, int req,
 		case UKFILE_CTL_FILE_SYNC:
 			return virtiofs_fsync(n,
 					      arg1 ? 0 : FUSE_FSYNC_FDATASYNC);
+		case UKFILE_CTL_FILE_PWRITE_SHARED:
+			return virtiofs_pwrite_shared(n, (void *)arg1);
 		case UKFILE_CTL_FILE_TRUNC:
 			return virtiofs_ftrunc(n, (uint64_t)arg1);
 		case UKFILE_CTL_FILE_FALLOC:
@@ -1698,7 +1755,7 @@ int virtiofs_nodecmp(struct viofs_node *a, struct viofs_node *b)
 }
 
 UK_FS_TMPL_LIVE_GENERATE_STATIC(virtiofs, struct viofs_node *, virtiofs_nodecmp,
-				virtiofs_liveops, 0);
+				virtiofs_liveops, UKFS_MODE_SHARED_PWRITE);
 
 UK_FS_DRIVER_REGISTER(virtiofs, UK_FS_TMPL_LIVE_OP_VOPEN(virtiofs),
 		      UK_FS_VOPEN_VOL_RAW | UK_FS_VOPEN_DATA_IGNORE);

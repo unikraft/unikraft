@@ -281,16 +281,58 @@ ssize_t uk_sys_preadv2(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 }
 
 
+static
+ssize_t fdio_pwritev(struct uk_ofile *of, const struct iovec *iov,
+		     size_t iovcnt, off_t offset, long flags)
+{
+	struct uk_sys_io_wait wait = { 0 };
+	const unsigned int mode = of->mode;
+	const struct uk_file *f = of->file;
+	const int iolock = _SHOULD_LOCK(mode);
+	ssize_t r;
+
+	for (;;) {
+		bool written = false;
+
+		if (iolock && (mode & UKFD_O_SHARED_PWRITE) &&
+		    !_IS_APPEND(mode)) {
+			struct uk_file_pwrite req = {
+				.iov = iov,
+				.iovcnt = iovcnt,
+				.offset = offset,
+				.flags = flags,
+			};
+			int ret;
+
+			uk_file_rlock(f);
+			ret = uk_file_ctl(f, UKFILE_CTL_FILE,
+					  UKFILE_CTL_FILE_PWRITE_SHARED,
+					  (uintptr_t)&req, 0, 0);
+			uk_file_runlock(f);
+			written = ret != -ENOTSUP;
+			r = ret ? ret : req.result;
+		}
+		if (!written) {
+			if (iolock)
+				uk_file_wlock(f);
+			r = uk_file_write(f, iov, iovcnt, offset, flags);
+			if (iolock)
+				uk_file_wunlock(f);
+		}
+		if (!_SHOULD_BLOCK(r, mode))
+			break;
+		r = uk_sys_wait_io_retry(f, UKFD_POLLOUT | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
+	}
+	return r;
+}
+
 ssize_t uk_sys_pwritev(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 		       off_t offset)
 {
-	struct uk_sys_io_wait wait = { 0 };
-	ssize_t r;
-	long flags;
-	const struct uk_file *f;
-	int iolock;
-
-	unsigned int mode = of->mode;
+	const unsigned int mode = of->mode;
 
 	if (!_CAN_WRITE(mode))
 		return -EINVAL;
@@ -301,24 +343,8 @@ ssize_t uk_sys_pwritev(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 	if (unlikely(offset < 0))
 		return -EINVAL;
 
-	flags = mode & _WRITE_MODEMASK;
-	iolock = _SHOULD_LOCK(mode);
-	f = of->file;
-	for (;;) {
-		if (iolock)
-			uk_file_wlock(f);
-		r = uk_file_write(f, iov, (size_t)iovcnt, offset, flags);
-		if (iolock)
-			uk_file_wunlock(f);
-		if (!_SHOULD_BLOCK(r, mode))
-			break;
-		r = uk_sys_wait_io_retry(f, UKFD_POLLOUT | UKFD_POLL_ALWAYS,
-					 &wait);
-		if (r)
-			return r;
-	}
-
-	return r;
+	return fdio_pwritev(of, iov, (size_t)iovcnt, offset,
+			     mode & _WRITE_MODEMASK);
 }
 
 ssize_t uk_sys_pwrite(struct uk_ofile *of, const void *buf, size_t count,
@@ -429,6 +455,8 @@ ssize_t uk_sys_pwritev2(struct uk_ofile *of, const struct iovec *iov,
 		xflags |= O_SYNC;
 	if (flags & RWF_DSYNC)
 		xflags |= O_DSYNC;
+	if (seekable && !use_pos && !(flags & RWF_APPEND))
+		return fdio_pwritev(of, iov, (size_t)iovcnt, off, xflags);
 	f = of->file;
 
 	for (;;) {

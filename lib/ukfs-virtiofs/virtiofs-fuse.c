@@ -796,7 +796,8 @@ ssize_t virtiofs_fuse_read(struct virtiofs_fuse_dev *fdev, uint64_t node,
 
 ssize_t virtiofs_fuse_write(struct virtiofs_fuse_dev *fdev, uint64_t node,
 			    const struct fuse_write_in *in,
-			    const struct iovec *write_iov, size_t iovcnt)
+			    const struct iovec *write_iov, size_t iovcnt,
+			    bool whole)
 {
 	struct fuse_in_header hdr = { .nodeid = node };
 	struct fuse_write_in limited = *in;
@@ -817,6 +818,9 @@ ssize_t virtiofs_fuse_write(struct virtiofs_fuse_dev *fdev, uint64_t node,
 				 &count, &tail, &limited.size);
 	if (unlikely(err))
 		return err;
+	if (whole && limited.size != in->size)
+		return -E2BIG;
+
 	const struct uk_virtiofs_iovec ihdr_iov[] = {
 		{ &hdr, sizeof(hdr) }, { &limited, sizeof(limited) }
 	};

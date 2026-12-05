@@ -93,6 +93,8 @@ void uk_ofile_init(struct uk_ofile *of,
 #define UKFD_O_NOSEEK   010
 /* File I/O should not use the file locks (e.g. if driver handles them) */
 #define UKFD_O_NOIOLOCK 020
+/* File can try positioned writes with a shared I/O lock */
+#define UKFD_O_SHARED_PWRITE 0x80000000U
 
 /* INTERNAL. Open file description has .name field allocated */
 #define UKFD_O_NAMED 040
