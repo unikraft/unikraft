@@ -28,6 +28,7 @@
 #include <uk/fs/pathutil.h>
 #include <uk/fs/template/live.h>
 #include <uk/init.h>
+#include <uk/plat/time.h>
 #include <uk/sched.h>
 
 #include "virtiofs-base.h"
@@ -255,14 +256,19 @@ struct viofs_dev *virtiofs_dev_open(struct uk_virtiofs_dev *vd)
 	err = uk_virtiofs_dev_configure(vd);
 	if (unlikely(err))
 		goto err_free;
+	d->fdev.mount_deadline = ukplat_monotonic_clock() +
+				 ukarch_time_sec_to_nsec(10);
 	err = virtiofs_fuse_init(&d->fdev);
 	if (unlikely(err))
 		goto err_shutdown;
 	virtiofs_init_node(&d->rootnode, d, FUSE_ROOT_ID, &d->rootnode);
 	err = virtiofs_node_fetchattr(&d->rootnode, &rootattr);
+	if (unlikely(err == -ETIMEDOUT))
+		goto err_shutdown;
 	if (unlikely(err))
 		goto err_destroy;
 
+	d->fdev.mount_deadline = 0;
 	return d;
 
 err_destroy:
@@ -339,8 +345,12 @@ struct viofs_node *virtiofs_live_vopen(union uk_fs_vopen_vol vol,
 		break;
 	}
 	UK_ASSERT(d);
-	if (unlikely(PTRISERR(d)))
+	if (unlikely(PTRISERR(d))) {
+		if (PTR2ERR(d) == -ETIMEDOUT)
+			uk_pr_err("VirtioFS mount of '%s' timed out\n",
+				  (const char *)vol.raw);
 		return ERR2PTR(PTR2ERR(d));
+	}
 	return &d->rootnode;
 }
 

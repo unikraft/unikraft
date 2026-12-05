@@ -21,6 +21,7 @@ struct virtiofs_fuse_dev {
 	struct uk_virtiofs_dev *dev;
 	uint64_t unique;
 	uint32_t max_write;
+	__snsec mount_deadline;
 };
 
 /* Lifecycle messages */

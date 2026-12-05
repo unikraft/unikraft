@@ -165,6 +165,18 @@ int check_reply_payload(ssize_t ret, struct fuse_out_header *ohdr,
 	return 0;
 }
 
+/* INIT, root GETATTR and rollback share the same mount deadline. */
+static __ssz virtiofs_fuse_request(struct virtiofs_fuse_dev *fdev,
+				   const struct uk_virtiofs_iovec *iov,
+				   __sz in_iovcnt, __sz out_iovcnt)
+{
+	if (fdev->mount_deadline)
+		return uk_virtiofs_mount_request(fdev->dev, iov, in_iovcnt,
+					out_iovcnt,
+					fdev->mount_deadline);
+	return uk_virtiofs_request(fdev->dev, iov, in_iovcnt, out_iovcnt);
+}
+
 /* Lib-internal "public" API for FUSE ops */
 
 int virtiofs_fuse_destroy(struct virtiofs_fuse_dev *fdev)
@@ -176,7 +188,7 @@ int virtiofs_fuse_destroy(struct virtiofs_fuse_dev *fdev)
 	ssize_t rlen;
 
 	init_hdr(fdev, &hdr, FUSE_DESTROY, 0);
-	rlen = uk_virtiofs_request(fdev->dev, iov, 1, 0);
+	rlen = virtiofs_fuse_request(fdev, iov, 1, 0);
 	return check_reply(rlen, NULL);
 }
 
@@ -206,7 +218,7 @@ int virtiofs_fuse_init(struct virtiofs_fuse_dev *fdev)
 	uint32_t minor;
 
 	init_hdr(fdev, &hdr, FUSE_INIT, sizeof(in));
-	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 2);
+	rlen = virtiofs_fuse_request(fdev, iov, 2, 2);
 	if (unlikely((err = check_reply(rlen, &ohdr))))
 		return err;
 
@@ -383,7 +395,7 @@ int virtiofs_fuse_getattr(struct virtiofs_fuse_dev *fdev,
 	ssize_t rlen;
 
 	init_hdr(fdev, &hdr, FUSE_GETATTR, sizeof(in));
-	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 2 + !!out_attr);
+	rlen = virtiofs_fuse_request(fdev, iov, 2, 2 + !!out_attr);
 	return check_reply_payload(rlen, &ohdr, sizeof(struct fuse_attr_out));
 }
 
