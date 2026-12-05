@@ -88,8 +88,10 @@ struct uk_sched_stats {
 
 #if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
 enum uk_sched_idle_poll_state {
-	UK_SCHED_IDLE_INACTIVE,
+	UK_SCHED_IDLE_UNMANAGED,
+	UK_SCHED_IDLE_RUNNING,
 	UK_SCHED_IDLE_POLLING,
+	UK_SCHED_IDLE_HALTING,
 	UK_SCHED_IDLE_WAKE_PENDING,
 };
 #endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
@@ -151,6 +153,7 @@ unsigned int uk_sched_started_count(void);
 
 struct uk_sched *uk_sched_select_round_robin(struct uk_sched *fallback);
 
+/* Call after publishing scheduler work under the scheduler lock. */
 void uk_sched_kick_cpu(struct uk_sched *s);
 
 static inline void uk_sched_thread_blocked(struct uk_thread *t)

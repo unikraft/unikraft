@@ -79,7 +79,11 @@ void uk_sched_kick_cpu(struct uk_sched *s)
 						false, __ATOMIC_RELEASE,
 						__ATOMIC_RELAXED))
 			return;
-		if (state == UK_SCHED_IDLE_WAKE_PENDING)
+		/* A running cooperative CPU will check its queues before
+		 * publishing the state that permits it to halt.
+		 */
+		if (state == UK_SCHED_IDLE_RUNNING ||
+		    state == UK_SCHED_IDLE_WAKE_PENDING)
 			return;
 #endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 		if (target != curr) {
@@ -338,7 +342,7 @@ int uk_sched_start(struct uk_sched *s)
 	 * has an (already) scheduled thread
 	 */
 #if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
-	s->idle_poll_state = UK_SCHED_IDLE_INACTIVE;
+	s->idle_poll_state = UK_SCHED_IDLE_UNMANAGED;
 #endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 	ret = s->sched_start(s, main_thread);
 	if (ret < 0)

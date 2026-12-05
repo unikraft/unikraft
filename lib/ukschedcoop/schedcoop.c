@@ -174,7 +174,7 @@ static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 
 static bool schedcoop_poll_idle(struct uk_sched *s, __nsec until)
 {
-	unsigned int state;
+	unsigned int state = UK_SCHED_IDLE_POLLING;
 
 	uk_lcpu_enable_irq();
 	while (__atomic_load_n(&s->idle_poll_state, __ATOMIC_ACQUIRE) ==
@@ -185,9 +185,12 @@ static bool schedcoop_poll_idle(struct uk_sched *s, __nsec until)
 	/* A wakeup observed here can skip HLT. A later wake sends an IPI
 	 * while IRQs are still disabled and will wake the CPU from HLT.
 	 */
-	state = __atomic_exchange_n(&s->idle_poll_state, UK_SCHED_IDLE_INACTIVE,
-				    __ATOMIC_ACQ_REL);
-	return state == UK_SCHED_IDLE_WAKE_PENDING;
+	if (__atomic_compare_exchange_n(&s->idle_poll_state, &state,
+					UK_SCHED_IDLE_HALTING, false,
+					__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		return false;
+	UK_ASSERT(state == UK_SCHED_IDLE_WAKE_PENDING);
+	return true;
 }
 #endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 
@@ -222,11 +225,11 @@ static __noreturn void idle_thread_fn(void *argp)
 		 */
 		wake_up_time = c->idle_return_time;
 #if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
-		/* Publish the polling state while holding the queue lock. */
-		if (poll_budget)
-			__atomic_store_n(&c->sched.idle_poll_state,
-					 UK_SCHED_IDLE_POLLING,
-					 __ATOMIC_RELEASE);
+		/* Publish the idle state while holding the queue lock. */
+		__atomic_store_n(&c->sched.idle_poll_state,
+				 poll_budget ? UK_SCHED_IDLE_POLLING :
+					       UK_SCHED_IDLE_HALTING,
+				 __ATOMIC_RELEASE);
 #endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 		ukarch_spin_unlock(&c->sched.lock);
 
@@ -240,6 +243,9 @@ static __noreturn void idle_thread_fn(void *argp)
 			if (schedcoop_poll_idle(&c->sched, until)) {
 				poll_budget = MIN(poll_budget * 2,
 						  HALT_POLL_MAX);
+				__atomic_store_n(&c->sched.idle_poll_state,
+						 UK_SCHED_IDLE_RUNNING,
+						 __ATOMIC_RELEASE);
 				uk_lcpu_restore_irqf(flags);
 				schedcoop_yield(&c->sched);
 				continue;
@@ -258,6 +264,10 @@ static __noreturn void idle_thread_fn(void *argp)
 			uk_lcpu_irqs_handle_pending();
 		}
 
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+		__atomic_store_n(&c->sched.idle_poll_state,
+				 UK_SCHED_IDLE_RUNNING, __ATOMIC_RELEASE);
+#endif
 		uk_lcpu_restore_irqf(flags);
 
 		schedcoop_yield(&c->sched);
@@ -276,6 +286,9 @@ static int schedcoop_start(struct uk_sched *s,
 	UK_ASSERT(uk_thread_current() == main_thread);
 
 	c->curr_thread = main_thread;
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+	s->idle_poll_state = UK_SCHED_IDLE_RUNNING;
+#endif
 
 	/* Since we are now starting to schedule, we save the current timestamp
 	 * as the start time for the first time slice.
