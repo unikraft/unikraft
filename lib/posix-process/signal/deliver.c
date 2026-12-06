@@ -337,11 +337,17 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	UK_ASSERT(exit_ctx);
 
 	execenv = exit_ctx->execenv;
+	if (!execenv && exit_ctx->nested_depth != 1)
+		return;
 
 	thread = uk_thread_current();
 	if (!thread || !(thread->flags & UK_THREADF_UKTLS))
 		return;
-	pthread = uk_pthread_current();
+	/* Binary entry has already restored the current thread's UKTLS. */
+	if (exit_ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL)
+		pthread = pthread_self;
+	else
+		pthread = uk_thread_uktls_var(thread, pthread_self);
 	if (unlikely(!pthread)) {
 		if (execenv && !thread->sched)
 			uk_sched_yield();
@@ -349,8 +355,7 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	}
 
 	/* Native syscalls can terminate at the outermost return boundary. */
-	if (!execenv && (exit_ctx->nested_depth != 1 ||
-			 pthread->state == POSIX_THREAD_EXITED ||
+	if (!execenv && (pthread->state == POSIX_THREAD_EXITED ||
 			 pthread->state == POSIX_THREAD_KILLED))
 		return;
 	pproc = pthread->process;
