@@ -2,6 +2,7 @@
 /* Test for circular log buffer implementation */
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -166,6 +167,44 @@ UK_TESTCASE(logbuf_testsuite, test_varied_length_messages)
 	msg_count = testbuf_count();
 	UK_TEST_EXPECT_SNUM_EQ(msg_count, str_count);
 	UK_TEST_EXPECT(testbuf_equal(str_vec));
+}
+
+/* Test: Write as many fixed-size messages as needed to trigger a wraparound */
+UK_TESTCASE(logbuf_testsuite, test_wraparound_fixed_msg_len)
+{
+	struct uk_logbuf_msg *lm;
+	static const char fmt[] = "This is a fixed message, counter=%04u";
+	char expected[sizeof(fmt)];
+	size_t msg_text_len = sizeof(fmt) - 1;
+	size_t msg_size = ALIGN_UP(sizeof(struct uk_logbuf_msg) + msg_text_len,
+				   16);
+
+	/* Number of messages written before wrapping around */
+	size_t num_msgs = sizeof(uk_logbuf_test.buf) / msg_size;
+	size_t n = 0, i = 0;
+
+	testbuf_flush();
+
+	/* Write that many messages */
+	for (n = 0; n < num_msgs; n++) {
+		testbuf_write(fmt, n);
+		if (n > 0)
+			UK_TEST_ASSERT((__u8 *)uk_logbuf_test.tail >
+				       uk_logbuf_test.buf);
+	}
+
+	/* Next log message should then wrap around */
+	testbuf_write(fmt, n);
+	UK_TEST_EXPECT_PTR_EQ(uk_logbuf_test.tail, uk_logbuf_test.buf);
+
+	/* Walk all messages. Since we wrapped around excatly once,
+	 * we should have {1, 2, ..., n} (ie, 0 has been dropped)
+	 */
+	uk_logbuf_foreach(&uk_logbuf_test, lm) {
+		snprintf(expected, sizeof(expected), fmt, ++i);
+		UK_TEST_EXPECT_ZERO(strcmp(lm->msg.msg, expected));
+	}
+	UK_TEST_EXPECT_SNUM_EQ(n, i);
 }
 
 /* Test: Random length messages with possible wrap around */
