@@ -18,7 +18,8 @@
  *   result_max  what any result can be.
  *
  * Every result carries an i32 status ahead of its payload. Operations own
- * their heap buffers so another thread cannot overwrite them during a wait.
+ * their heap buffers so another thread cannot overwrite them during a wait;
+ * a released buffer is kept for the next operation (hostfs_vfsops.c).
  */
 #define HOSTFS_STATUS_LEN 4
 
