@@ -2,10 +2,10 @@
 /* Test for circular log buffer implementation */
 
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
-#include <uk/random.h>
 #include <uk/test.h>
 
 #include "../logbuf.h"
@@ -19,33 +19,6 @@
 #define STRESS_TEST_COUNT	1000
 
 static UK_LOGBUF(uk_logbuf_test);
-
-static long gen_random(void)
-{
-	unsigned long buf;
-	int rc;
-
-	rc = uk_random_fill_buffer(&buf, 1);
-	UK_ASSERT(!rc);
-
-	return buf;
-}
-
-/* Generate a random message of specified length */
-static char *testbuf_gen_random_msg(size_t len)
-{
-	char *msg;
-	__sz i;
-
-	msg = malloc(len + 1);
-	UK_ASSERT(msg);
-
-	for (i = 0; i < len; i++)
-		msg[i] = 'A' + (gen_random() % 26);
-	msg[len] = '\0';
-
-	return msg;
-}
 
 /* Flush test buffer. Assumes all messages statically
  * allocated, or managed by caller otherwise.
@@ -168,6 +141,78 @@ UK_TESTCASE(logbuf_testsuite, test_varied_length_messages)
 	UK_TEST_EXPECT(testbuf_equal(str_vec));
 }
 
+/* Test: Write as many fixed-size messages as needed to trigger a wraparound */
+UK_TESTCASE(logbuf_testsuite, test_wraparound_fixed_msg_len)
+{
+	struct uk_logbuf_msg *lm;
+	static const char fmt[] = "This is a fixed message, counter=%04u";
+	char expected[sizeof(fmt)];
+	size_t msg_size = ALIGN_UP(UK_LOGMSG_SIZE(sizeof(fmt)),
+				   UK_LOGMSG_ALIGN);
+
+	/* Number of messages written before wrapping around */
+	size_t num_msgs = sizeof(uk_logbuf_test.buf) / msg_size;
+	size_t n = 0, i = 0;
+
+	/* The format specifier "%04u" has the same length as its
+	 * formatted representation ("0001") as long as counter<10k
+	 */
+	UK_TEST_ASSERT(num_msgs < 10000);
+
+	testbuf_flush();
+
+	/* Write that many messages */
+	for (n = 0; n < num_msgs; n++) {
+		testbuf_write(fmt, n);
+		if (n > 0)
+			UK_TEST_ASSERT((__u8 *)uk_logbuf_test.tail >
+				       uk_logbuf_test.buf);
+	}
+
+	/* Next log message should then wrap around */
+	testbuf_write(fmt, n);
+	UK_TEST_EXPECT_PTR_EQ(uk_logbuf_test.tail, uk_logbuf_test.buf);
+
+	/* Walk all messages. Since we wrapped around excatly once,
+	 * we should have {1, 2, ..., n} (ie, 0 has been dropped)
+	 */
+	uk_logbuf_foreach(&uk_logbuf_test, lm) {
+		snprintf(expected, sizeof(expected), fmt, ++i);
+		UK_TEST_EXPECT_ZERO(strcmp(lm->msg.msg, expected));
+	}
+	UK_TEST_EXPECT_SNUM_EQ(n, i);
+}
+
+#if CONFIG_LIBUKRANDOM
+#include <uk/random.h>
+
+static long gen_random(void)
+{
+	unsigned long buf;
+	int rc;
+
+	rc = uk_random_fill_buffer(&buf, 1);
+	UK_ASSERT(!rc);
+
+	return buf;
+}
+
+/* Generate a random message of specified length */
+static char *testbuf_gen_random_msg(size_t len)
+{
+	char *msg;
+	__sz i;
+
+	msg = malloc(len + 1);
+	UK_ASSERT(msg);
+
+	for (i = 0; i < len; i++)
+		msg[i] = 'A' + (gen_random() % 26);
+	msg[len] = '\0';
+
+	return msg;
+}
+
 /* Test: Random length messages with possible wrap around */
 UK_TESTCASE(logbuf_testsuite, test_random_length_messages)
 {
@@ -245,5 +290,6 @@ UK_TESTCASE(logbuf_testsuite, test_stress_random)
 	UK_TEST_EXPECT_SNUM_GT(testbuf_count(), 0);
 	UK_TEST_EXPECT_SNUM_LE(testbuf_count(), ARRAY_SIZE(msg_vec));
 }
+#endif /* CONFIG_LIBUKRANDOM */
 
 uk_testsuite_register(logbuf_testsuite, NULL);

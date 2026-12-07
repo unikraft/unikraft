@@ -19,9 +19,6 @@
 #include "print.h"
 #include "snprintf.h"
 
-#define LOGMSG_ALIGN		16
-#define LOGMSG_SIZE(_msg_len)	(sizeof(struct uk_logbuf_msg) + (_msg_len))
-
 #if !__INTERRUPTSAFE__
 UK_LOGBUF(uk_logbuf_default);
 #else /* __INTERRUPTSAFE__ */
@@ -40,8 +37,8 @@ static __uptr logbuf_next(struct uk_logbuf *lb)
 	if (!lb->head)
 		return (__uptr)lb->buf;
 
-	next = ALIGN_UP((__uptr)lb->tail + LOGMSG_SIZE(lb->tail->msg.len),
-			LOGMSG_ALIGN);
+	next = ALIGN_UP((__uptr)lb->tail + UK_LOGMSG_SIZE(lb->tail->msg.len),
+			UK_LOGMSG_ALIGN);
 
 	if (next >= (__uptr)lb->buf + sizeof(lb->buf))
 		next = (__uptr)lb->buf;
@@ -60,15 +57,17 @@ static void update_head(struct uk_logbuf *lb,
 	/* If the new message overlaps with the current head
 	 * shift head to the first non-overlapping message.
 	 */
-	if (RANGE_OVERLAP((__uptr)lb->head, LOGMSG_SIZE(lb->head->msg.len),
-			  (__uptr)logmsg, LOGMSG_SIZE(msg_len))) {
+	if (RANGE_OVERLAP((__uptr)lb->head, UK_LOGMSG_SIZE(lb->head->msg.len),
+			  (__uptr)logmsg, UK_LOGMSG_SIZE(msg_len))) {
 		uk_logbuf_foreach(lb, lm) {
 			/* Use RANGE_OVERLAP instead of numeric comparison as
 			 * we're operating on a circular buffer and hence the
 			 * next element may be at a lower address.
 			 */
-			if (!RANGE_OVERLAP(lm, LOGMSG_SIZE(lm->msg.len),
-					   logmsg, LOGMSG_SIZE(msg_len))) {
+			if (!RANGE_OVERLAP((__uptr)lm,
+					   UK_LOGMSG_SIZE(lm->msg.len),
+					   (__uptr)logmsg,
+					   UK_LOGMSG_SIZE(msg_len))) {
 				lb->head = lm;
 				return;
 			}
@@ -101,7 +100,7 @@ int uk_logbuf_write_isr(struct uk_logbuf *lb, struct uk_print_msg *msg)
 
 	va_end(cp);
 
-	if (LOGMSG_SIZE(msg->len) > sizeof(lb->buf)) {
+	if (UK_LOGMSG_SIZE(msg->len) > sizeof(lb->buf)) {
 		uk_spin_unlock_irqrestore(&lb->lock, irqf);
 		return -EMSGSIZE;
 	}
@@ -112,7 +111,8 @@ int uk_logbuf_write_isr(struct uk_logbuf *lb, struct uk_print_msg *msg)
 	/* Now take the message length into account.
 	 * If we exceed the buffer, wrap around.
 	 */
-	if ((__uptr)logmsg + LOGMSG_SIZE(msg->len) > (__uptr)lb->buf + sizeof(lb->buf))
+	if ((__uptr)logmsg + UK_LOGMSG_SIZE(msg->len) >
+	    (__uptr)lb->buf + sizeof(lb->buf))
 		logmsg = (struct uk_logbuf_msg *)lb->buf;
 
 	/* Update logbuf_head before we overwrite any message objects.

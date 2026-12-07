@@ -12,6 +12,9 @@
 
 #include "print.h"
 
+#define UK_LOGMSG_ALIGN		16
+#define UK_LOGMSG_SIZE(_len)	(sizeof(struct uk_logbuf_msg) + (_len))
+
 extern struct uk_logbuf uk_logbuf_default;
 
 struct uk_logbuf_msg {
