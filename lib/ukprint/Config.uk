@@ -104,7 +104,6 @@ endif
 
 config LIBUKPRINT_TEST
 	bool "Enable unit tests"
-	depends on LIBUKRANDOM
 	depends on LIBUKPRINT_LOGBUF
 	select LIBUKTEST
 
