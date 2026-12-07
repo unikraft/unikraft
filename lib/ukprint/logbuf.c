@@ -67,8 +67,10 @@ static void update_head(struct uk_logbuf *lb,
 			 * we're operating on a circular buffer and hence the
 			 * next element may be at a lower address.
 			 */
-			if (!RANGE_OVERLAP(lm, LOGMSG_SIZE(lm->msg.len),
-					   logmsg, LOGMSG_SIZE(msg_len))) {
+			if (!RANGE_OVERLAP((__uptr)lm,
+					   LOGMSG_SIZE(lm->msg.len),
+					   (__uptr)logmsg,
+					   LOGMSG_SIZE(msg_len))) {
 				lb->head = lm;
 				return;
 			}
