@@ -430,6 +430,39 @@ static void hostsock_refresh(posix_sock *sock, int events)
 #endif
 }
 
+/* After a send of @len bytes returned @ret.
+ *
+ * A stream that took everything it was given was writable a moment ago,
+ * and nothing says it no longer is: keep the published POLLOUT, so that
+ * the next send goes straight to the host instead of first waiting for the
+ * readiness worker to probe again (one more VM halt and entry per send).
+ * The host send is nonblocking: when the buffer does fill it reports a
+ * short count or EAGAIN, and that is what drops the bit and asks the
+ * worker, so a writer never spins on a stale "writable".
+ */
+static void hostsock_sent(posix_sock *sock, __s32 ret, size_t len)
+{
+#if CONFIG_LIBDEVFS
+	struct hostsock *hs = hs_of(sock);
+
+	if (ret >= 0 && (size_t)ret == len && !sock_dead(sock) &&
+	    (hs->type & 0xff) != SOCK_DGRAM &&
+	    (hs->revents & (POLLOUT | HOSTSOCK_ERR)) == POLLOUT) {
+		/* Still let the worker look.  A reply to what was just sent
+		 * is what the caller is likely to wait for next, and the
+		 * worker's fresh look is what bounds how long a kept POLLOUT
+		 * can be stale: without this wake a full buffer would go
+		 * unnoticed until the next send.
+		 */
+		hostsock_wake_waiter();
+		return;
+	}
+#else
+	(void)ret; (void)len;
+#endif
+	hostsock_refresh(sock, POLLOUT);
+}
+
 /* ── Host calls shared by the socket ops and hostsock_resume() ───── */
 
 /* net_socket: a new host socket, or -errno. */
@@ -801,7 +834,7 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 			return -EIO;
 #endif
 
-		hostsock_refresh(sock, POLLOUT);
+		hostsock_sent(sock, ret, len);
 		return ret;
 	} else {
 		/* send (no destination) */
@@ -824,7 +857,7 @@ hostsock_sendto(posix_sock *sock, const void *buf, size_t len,
 			return -EIO;
 #endif
 
-		hostsock_refresh(sock, POLLOUT);
+		hostsock_sent(sock, ret, len);
 		return ret;
 	}
 }
@@ -949,7 +982,7 @@ hostsock_write(posix_sock *sock, const struct iovec *iov, size_t iovcnt)
 		return -EIO;
 #endif
 
-	hostsock_refresh(sock, POLLOUT);
+	hostsock_sent(sock, ret, off);
 	return ret;
 }
 

@@ -332,6 +332,9 @@ int hl_hcall_fs_vecbytes(const char *name, const struct hl_param *params,
 
 /* Socket operations use owned completion buffers before resuming the caller.
  * Non-parkable contexts and old hosts retain the immediate typed calls.
+ * Known, and accepted for now: posix-socket holds the socket's file lock
+ * across these, so a thread ended while parked in one (its process exits)
+ * leaves that lock held, for any process sharing the socket.
  */
 int hl_hcall_net_int(const char *name, const struct hl_param *params,
 		     int nparams, __s32 *out);
