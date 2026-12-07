@@ -1142,7 +1142,8 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
 #endif
 }
 
-/* Boot, restore, and interrupt-disabled paths cannot wait for a future.
+/* Boot, restore, and interrupt-disabled paths cannot wait for a future,
+ * and neither can a thread that is exiting (see below).
  * In particular, do not turn a nested memory-management read into a yield.
  */
 static int hl_io_try_batch(const char *name, const struct hl_param *params,
@@ -1153,9 +1154,21 @@ static int hl_io_try_batch(const char *name, const struct hl_param *params,
 	if (hl_pump_active &&
 	    uk_thread_current() != hl_yield_thread &&
 	    uk_thread_current() != hl_pump_idle &&
-	    !uk_lcpu_irqs_disabled())
-		return hl_async_enqueue(name, params, nparams, out, cap, len,
-					socket ? 2 : 1);
+	    !uk_lcpu_irqs_disabled()) {
+		if (uk_thread_current()->sched)
+			return hl_async_enqueue(name, params, nparams, out, cap,
+						len, socket ? 2 : 1);
+		/* An exiting thread runs its termination hooks after it has
+		 * left the scheduler (uk_sched_thread_terminate()), and the
+		 * last thread of a process closes its files there: a socket
+		 * still open sends net_close. Such a thread can never be
+		 * woken, so it cannot wait for a future. What is queued goes
+		 * first: closing a socket has just queued the cancellation
+		 * of the readiness wait that names it, and on the batched
+		 * path the host sees that before the close.
+		 */
+		hl_async_flush();
+	}
 #else
 	(void)name; (void)params; (void)nparams;
 	(void)out; (void)cap; (void)len;
