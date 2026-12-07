@@ -175,13 +175,17 @@ UK_TESTCASE(logbuf_testsuite, test_wraparound_fixed_msg_len)
 	struct uk_logbuf_msg *lm;
 	static const char fmt[] = "This is a fixed message, counter=%04u";
 	char expected[sizeof(fmt)];
-	size_t msg_text_len = sizeof(fmt) - 1;
-	size_t msg_size = ALIGN_UP(sizeof(struct uk_logbuf_msg) + msg_text_len,
-				   16);
+	size_t msg_size = ALIGN_UP(UK_LOGMSG_SIZE(sizeof(fmt)),
+				   UK_LOGMSG_ALIGN);
 
 	/* Number of messages written before wrapping around */
 	size_t num_msgs = sizeof(uk_logbuf_test.buf) / msg_size;
 	size_t n = 0, i = 0;
+
+	/* The format specifier "%04u" has the same length as its
+	 * formatted representation ("0001") as long as counter<10k
+	 */
+	UK_TEST_ASSERT(num_msgs < 10000);
 
 	testbuf_flush();
 
