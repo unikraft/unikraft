@@ -53,9 +53,15 @@ struct hostfs_mnt {
 	int idx;		/* the host's index for this mount */
 	int stale_rc;		/* why hostfs_resume() could not drop it */
 	int dead;		/* kept past a restore that dropped it */
+	int immediate;		/* the host answers its calls at once */
 };
 
-struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx);
+/* The mount option by which the host says so (fstab opts, mount() data). */
+#define HOSTFS_OPT_IMMEDIATE "immediate"
+
+int hostfs_opt_immediate(const char *opts);
+
+struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, int immediate);
 void hostfs_mnt_del(struct mount *mp);
 
 /*
@@ -80,6 +86,14 @@ struct hostfs_node {
 static inline int hostfs_stale(const struct hostfs_node *np)
 {
 	return np->hf_mnt && np->hf_mnt->dead;
+}
+
+/* Whether calls for np must not park: see hostfs_call_int(). A mount that
+ * could not be registered is taken as any the host did not vouch for.
+ */
+static inline int hostfs_immediate(const struct hostfs_node *np)
+{
+	return np->hf_mnt && np->hf_mnt->immediate;
 }
 
 /* Make the hostfs mounts match the host's after a snapshot restore. */

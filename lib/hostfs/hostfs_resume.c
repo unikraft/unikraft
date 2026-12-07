@@ -17,7 +17,9 @@
  * mount the host no longer serves is unmounted; one it now serves is
  * mounted, its mount point created first as the boot's mkmp would; one
  * whose index or read-only flag changed is unmounted and mounted again,
- * since every node under it carries the index.  A host without GetMounts
+ * since every node under it carries the index; whether its calls may park
+ * (the "immediate" option) is the mount's own, and follows the new host
+ * in place.  A host without GetMounts
  * serves the snapshot's mounts, or none, and the table is left alone.
  *
  * This runs at a boundary, with every guest thread parked, on the resume
@@ -56,7 +58,7 @@
 /* Every hostfs mount, in mount order. */
 static UK_LIST_HEAD(hostfs_mnts);
 
-struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx)
+struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, int immediate)
 {
 	struct hostfs_mnt *m;
 
@@ -73,6 +75,7 @@ struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx)
 	m->idx = idx;
 	m->stale_rc = 0;
 	m->dead = 0;
+	m->immediate = immediate;
 	uk_list_add_tail(&m->list, &hostfs_mnts);
 	return m;
 }
@@ -94,6 +97,7 @@ void hostfs_mnt_del(struct mount *mp)
 struct hostfs_want {
 	const char *sdev;	/* the host's index text, for mount() */
 	const char *path;
+	const char *opts;	/* mount options, or NULL for none */
 	int idx;
 	unsigned long flags;
 	int satisfied;		/* the table has it already */
@@ -113,7 +117,7 @@ static int hostfs_parse_mounts(char *list, struct hostfs_want *want, int max)
 
 	while (entry && *entry) {
 		char *next = strchr(entry, ' ');
-		char *field[4] = { NULL, NULL, NULL, NULL };
+		char *field[5] = { NULL, NULL, NULL, NULL, NULL };
 		char *pos = entry;
 		char *endp;
 		long idx;
@@ -122,7 +126,7 @@ static int hostfs_parse_mounts(char *list, struct hostfs_want *want, int max)
 		if (next)
 			*next++ = '\0';
 
-		for (i = 0; i < 4 && pos; i++) {
+		for (i = 0; i < 5 && pos; i++) {
 			field[i] = pos;
 			pos = strchr(pos, ':');
 			if (pos)
@@ -150,6 +154,7 @@ static int hostfs_parse_mounts(char *list, struct hostfs_want *want, int max)
 		want[n].path = field[1];
 		want[n].idx = (int)idx;
 		want[n].flags = strtoul(field[3], NULL, 0);
+		want[n].opts = field[4] && field[4][0] ? field[4] : NULL;
 		want[n].satisfied = 0;
 		n++;
 skip:
@@ -249,6 +254,11 @@ void hostfs_resume_list(const char *mounts, __sz mounts_len)
 			if (w && !m->dead && w->idx == m->idx &&
 			    (w->flags & MNT_RDONLY) ==
 			    (unsigned long)(m->mp->m_flags & MNT_RDONLY)) {
+				/* Nothing under the mount carries this, and
+				 * no call is in flight here: it can follow
+				 * the new host where the mount stands.
+				 */
+				m->immediate = hostfs_opt_immediate(w->opts);
 				w->satisfied = 1;
 				continue;
 			}
@@ -296,7 +306,7 @@ void hostfs_resume_list(const char *mounts, __sz mounts_len)
 			continue;
 		}
 		if (mount(want[i].sdev, want[i].path, "hostfs", want[i].flags,
-			  NULL) < 0) {
+			  want[i].opts) < 0) {
 			uk_pr_err("hostfs: cannot mount %s (index %d) after "
 				  "restore: %d\n",
 				  want[i].path, want[i].idx, errno);

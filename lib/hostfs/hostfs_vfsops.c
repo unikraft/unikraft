@@ -93,8 +93,24 @@ int hostfs_io_init(void)
 	return 0;
 }
 
+/* Whether a mount's options (comma-separated, or none) hold "immediate". */
+int hostfs_opt_immediate(const char *opts)
+{
+	const __sz len = sizeof(HOSTFS_OPT_IMMEDIATE) - 1;
+
+	while (opts && *opts) {
+		const char *end = strchr(opts, ',');
+		__sz n = end ? (__sz)(end - opts) : strlen(opts);
+
+		if (n == len && !strncmp(opts, HOSTFS_OPT_IMMEDIATE, len))
+			return 1;
+		opts = end ? end + 1 : NULL;
+	}
+	return 0;
+}
+
 static int hostfs_mount(struct mount *mp, const char *dev,
-			int flags __unused, const void *data __unused)
+			int flags __unused, const void *data)
 {
 	struct hostfs_node *root;
 	int mount_idx = 0;
@@ -119,7 +135,7 @@ static int hostfs_mount(struct mount *mp, const char *dev,
 	root->hf_path[0] = '\0'; /* root is "" (relative to host mount) */
 	root->hf_type = VDIR;
 	root->hf_mount_idx = mount_idx;
-	root->hf_mnt = hostfs_mnt_add(mp, mount_idx);
+	root->hf_mnt = hostfs_mnt_add(mp, mount_idx, hostfs_opt_immediate(data));
 
 	mp->m_root->d_vnode->v_data = root;
 	mp->m_root->d_vnode->v_type = VDIR;

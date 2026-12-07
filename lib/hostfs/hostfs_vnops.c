@@ -76,6 +76,47 @@ static __u64 le_get(const __u8 *b, unsigned int n)
 	return v;
 }
 
+/*
+ * One filesystem host call, for the mount np is on.
+ *
+ * vfscore makes every one of these holding vnode locks (the file's in
+ * vfs_read(), the directory's in a lookup), and with a cooperative
+ * scheduler those locks are free of contention only as long as no holder
+ * sleeps. A holder parked on the host breaks two things. A process that
+ * exits ends its other threads where they stand, so one parked here keeps
+ * its vnode locked for good, for every process. And the last thread of a
+ * process closes its files after it has left the scheduler: it cannot
+ * wait for a vnode another thread is parked on, and asserts.
+ *
+ * So a mount whose host answers at once (a host directory, see
+ * hostfs_mnt.immediate) is never parked on. Any other mount is served by
+ * the embedder's code, which may take its time: there the call parks, so
+ * the rest of the guest runs meanwhile, and both hazards above remain.
+ * The price on an immediate mount: file I/O is no scheduling point, and
+ * cannot be made one here, under vfscore's locks.
+ *
+ * A rename or a link names two nodes, always of one mount: vfscore
+ * answers EXDEV before it would reach here with two.
+ */
+static int hostfs_call_int(const struct hostfs_node *np, const char *name,
+			   const struct hl_param *params, int nparams,
+			   __s32 *out)
+{
+	if (hostfs_immediate(np))
+		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
+	return hl_hcall_fs_int(name, params, nparams, out);
+}
+
+static int hostfs_call_vecbytes(const struct hostfs_node *np, const char *name,
+				const struct hl_param *params, int nparams,
+				__u8 *out, __sz cap, __sz *len)
+{
+	if (hostfs_immediate(np))
+		return hl_hcall_vecbytes(name, params, nparams, out, cap,
+					 len) < 0 ? -EIO : 0;
+	return hl_hcall_fs_vecbytes(name, params, nparams, out, cap, len);
+}
+
 /* A successful fs_stat reply: status, size, mode, is_dir, is_file, then
  * the access, modification and status change times, each as 8 bytes of
  * seconds and 4 of nanoseconds.
@@ -84,13 +125,14 @@ static __u64 le_get(const __u8 *b, unsigned int n)
 #define HOST_STAT_LEN (HOST_STAT_TIMES + 3 * 12)
 
 /*
- * Call fs_stat(mount_idx, path) and decode the packed result.
+ * Call fs_stat(np's mount, path) and decode the packed result.
  *
  * Returns 0 on success, positive errno on failure.
  * On success fills size, mode, is_dir, is_file, and @times (access,
  * modification, status change) when it is not NULL.
  */
-static int host_stat(int mount_idx, const char *path, uint64_t *size,
+static int host_stat(const struct hostfs_node *np, const char *path,
+		     uint64_t *size,
 		     uint32_t *mode, int *is_dir, int *is_file,
 		     struct timespec *times)
 {
@@ -99,12 +141,12 @@ static int host_stat(int mount_idx, const char *path, uint64_t *size,
 	__sz len;
 
 	p[0].type = HL_PV_HLINT;
-	p[0].i32_val = mount_idx;
+	p[0].i32_val = np->hf_mount_idx;
 	p[1].type = HL_PV_HLSTRING;
 	p[1].str.ptr = path;
 	p[1].str.len = strlen(path);
 
-	int rc = hl_hcall_fs_vecbytes("fs_stat", p, 2, buf, sizeof(buf), &len);
+	int rc = hostfs_call_vecbytes(np, "fs_stat", p, 2, buf, sizeof(buf), &len);
 	if (rc < 0)
 		return -rc;
 
@@ -158,7 +200,7 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	if (err)
 		return err;
 
-	err = host_stat(dnp->hf_mount_idx, path, &size, &mode,
+	err = host_stat(dnp, path, &size, &mode,
 			&is_dir, &is_file, NULL);
 	if (err)
 		return err;
@@ -238,7 +280,7 @@ hostfs_create(struct vnode *dvp, const char *name, mode_t mode __unused)
 	p[4].vec.ptr = NULL;
 	p[4].vec.len = 0;
 
-	int rc = hl_hcall_fs_int("fs_write_bytes", p, 5, &ret);
+	int rc = hostfs_call_int(dnp, "fs_write_bytes", p, 5, &ret);
 	if (rc < 0)
 		return -rc;
 
@@ -277,7 +319,7 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 
 		__sz len;
 
-		int rc = hl_hcall_fs_vecbytes("fs_read_bytes", p, 4,
+		int rc = hostfs_call_vecbytes(np, "fs_read_bytes", p, 4,
 					    buf, hostfs_io.result_max, &len);
 		if (rc < 0)
 			return -rc;
@@ -384,7 +426,7 @@ hostfs_write(struct vnode *vp, struct uio *uio, int ioflag)
 		p[4].vec.ptr = wbuf;
 		p[4].vec.len = filled;
 
-		int rc = hl_hcall_fs_int("fs_write_bytes", p, 5, &ret);
+		int rc = hostfs_call_int(np, "fs_write_bytes", p, 5, &ret);
 		if (rc < 0)
 			return -rc;
 
@@ -422,7 +464,7 @@ hostfs_readdir(struct vnode *vp, struct vfscore_file *fp,
 	p[1].str.ptr = np->hf_path;
 	p[1].str.len = strlen(np->hf_path);
 
-	int rc = hl_hcall_fs_vecbytes("fs_list", p, 2, buf, hostfs_io.result_max,
+	int rc = hostfs_call_vecbytes(np, "fs_list", p, 2, buf, hostfs_io.result_max,
 				    &len);
 	if (rc < 0)
 		return -rc;
@@ -500,7 +542,7 @@ hostfs_getattr(struct vnode *vp, struct vattr *attr)
 	if (hostfs_stale(np))
 		return ESTALE;
 
-	err = host_stat(np->hf_mount_idx, np->hf_path, &size, &mode,
+	err = host_stat(np, np->hf_path, &size, &mode,
 			&is_dir, &is_file, times);
 	if (err)
 		return err;
@@ -542,7 +584,7 @@ hostfs_setattr(struct vnode *vp, struct vattr *attr)
 		p[2].type = HL_PV_HLINT;
 		p[2].i32_val = (int)attr->va_mode;
 
-		int rc = hl_hcall_fs_int("fs_chmod", p, 3, &ret);
+		int rc = hostfs_call_int(np, "fs_chmod", p, 3, &ret);
 		if (rc < 0)
 			return -rc;
 
@@ -573,7 +615,7 @@ hostfs_setattr(struct vnode *vp, struct vattr *attr)
 		p[6].type = HL_PV_HLINT;
 		p[6].i32_val = (__s32)attr->va_mtime.tv_nsec;
 
-		int rc = hl_hcall_fs_int("fs_set_times", p, 7, &ret);
+		int rc = hostfs_call_int(np, "fs_set_times", p, 7, &ret);
 		if (rc < 0)
 			return -rc;
 
@@ -608,7 +650,7 @@ hostfs_mkdir(struct vnode *dvp, const char *name, mode_t mode __unused)
 	p[1].str.ptr = path;
 	p[1].str.len = strlen(path);
 
-	int rc = hl_hcall_fs_int("fs_mkdir", p, 2, &ret);
+	int rc = hostfs_call_int(dnp, "fs_mkdir", p, 2, &ret);
 	if (rc < 0)
 		return -rc;
 
@@ -634,7 +676,7 @@ hostfs_remove(struct vnode *dvp __unused, struct vnode *vp,
 	p[1].str.ptr = np->hf_path;
 	p[1].str.len = strlen(np->hf_path);
 
-	int rc = hl_hcall_fs_int("fs_unlink", p, 2, &ret);
+	int rc = hostfs_call_int(np, "fs_unlink", p, 2, &ret);
 	if (rc < 0)
 		return -rc;
 
@@ -680,7 +722,7 @@ hostfs_rename(struct vnode *dvp, struct vnode *vp, const char *sname __unused,
 	p[2].str.ptr = new_path;
 	p[2].str.len = strlen(new_path);
 
-	int rc = hl_hcall_fs_int("fs_rename", p, 3, &ret);
+	int rc = hostfs_call_int(dnp, "fs_rename", p, 3, &ret);
 	if (rc < 0)
 		return -rc;
 
@@ -722,7 +764,7 @@ hostfs_link(struct vnode *tdvp, struct vnode *svp, const char *name)
 	p[2].str.ptr = dst_path;
 	p[2].str.len = strlen(dst_path);
 
-	int rc = hl_hcall_fs_int("fs_link", p, 3, &ret);
+	int rc = hostfs_call_int(snp, "fs_link", p, 3, &ret);
 	if (rc < 0)
 		return -rc;
 
@@ -761,7 +803,7 @@ hostfs_symlink(struct vnode *dvp, const char *name, const char *oldpath)
 	p[2].str.ptr = oldpath;
 	p[2].str.len = strlen(oldpath);
 
-	int rc = hl_hcall_fs_int("fs_symlink", p, 3, &ret);
+	int rc = hostfs_call_int(dnp, "fs_symlink", p, 3, &ret);
 	if (rc < 0)
 		return -rc;
 
@@ -787,7 +829,7 @@ hostfs_readlink(struct vnode *vp, struct uio *uio)
 	p[1].str.ptr = np->hf_path;
 	p[1].str.len = strlen(np->hf_path);
 
-	int rc = hl_hcall_fs_vecbytes("fs_readlink", p, 2, buf, hostfs_io.result_max,
+	int rc = hostfs_call_vecbytes(np, "fs_readlink", p, 2, buf, hostfs_io.result_max,
 				    &len);
 	if (rc < 0)
 		return -rc;
@@ -852,7 +894,7 @@ hostfs_truncate(struct vnode *vp, off_t length)
 	p[2].type = HL_PV_HLULONG;
 	p[2].u64_val = (uint64_t)length;
 
-	int rc = hl_hcall_fs_int("fs_truncate", p, 3, &ret);
+	int rc = hostfs_call_int(np, "fs_truncate", p, 3, &ret);
 	if (rc < 0)
 		return -rc;
 

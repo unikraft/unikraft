@@ -321,7 +321,9 @@ int hl_hcall_async_int(const char *name, const struct hl_param *params,
 		      int nparams, __s32 *result);
 
 /* Hostfs operations may park in an active pump. Boot/restore and
- * interrupt-disabled calls stay immediate. Return 0 or a negative errno.
+ * interrupt-disabled calls stay immediate, and hostfs itself keeps to
+ * hl_hcall_int()/hl_hcall_vecbytes() on a mount whose host answers at once
+ * (see hostfs_call_int()). Return 0 or a negative errno.
  */
 int hl_hcall_fs_int(const char *name, const struct hl_param *params,
 		    int nparams, __s32 *out);
