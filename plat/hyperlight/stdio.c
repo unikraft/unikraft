@@ -10,9 +10,13 @@
 #include <termios.h>
 #include <uk/console.h>
 #include <uk/init.h>
+#include <uk/lcpu.h>
+#include <uk/posix-fd.h>
 #include <uk/posix-fdtab.h>
 #include <uk/posix-serialfile.h>
 #include <uk/print.h>
+#include <uk/sched.h>
+#include <uk/thread.h>
 #include <hyperlight/console.h>
 #include <hyperlight/hcall.h>
 
@@ -53,6 +57,28 @@ static int stream_ctl(const struct uk_file *f, int fam, int req,
 	return base->ops->ctl(base, fam, req, a, b, c);
 }
 
+/* A write is a scheduling point, as it was when it parked for the host's
+ * reply: a thread that only writes must not keep the others from running.
+ * It yields holding nothing. The streams' own descriptors take no I/O lock
+ * (see hl_stdio_init()); one opened by name does, in posix-fdio, around
+ * this call, and a thread that has yielded can be ended as one that parked
+ * could (its process exits), which would leave that lock held for every
+ * process: so with the lock taken there is no yield.
+ *
+ * By-name streams exist only with CONFIG_LIBPOSIX_TTY_DEVFS, which the
+ * shipped vfscore configuration leaves off: there the check never fires.
+ * A by-name read would still park with that lock held; it needs the same
+ * treatment before a configuration that enables it ships.
+ */
+static void stream_yield(const struct uk_file *f)
+{
+	if (f->state->iolock.nactive)
+		return;
+	if (!uk_thread_current()->sched || uk_lcpu_irqs_disabled())
+		return;
+	uk_sched_yield();
+}
+
 static ssize_t stream_write(const struct uk_file *f, const struct iovec *iov,
 			    size_t count, size_t off, long flags __unused)
 {
@@ -73,6 +99,7 @@ static ssize_t stream_write(const struct uk_file *f, const struct iovec *iov,
 		if ((size_t)n < iov[i].iov_len)
 			break;
 	}
+	stream_yield(f);
 	return total;
 }
 
@@ -134,7 +161,7 @@ static ssize_t stream_read(const struct uk_file *f, const struct iovec *iov,
 }
 
 /* Wrap the standard serial files after TTY setup, before application threads.
- * Keep their metadata/termios implementation, but own the I/O and its locks.
+ * Keep their metadata/termios implementation, but own the I/O.
  * Kernel diagnostics continue to use the immediate console callbacks.
  */
 static int hl_stdio_init(struct uk_init_ctx *ictx __unused)
@@ -170,7 +197,15 @@ static int hl_stdio_init(struct uk_init_ctx *ictx __unused)
 		streams[i].ops = &stream_ops[i];
 		streams[i].refcnt = &refs[i];
 		streams[i].state = &states[i];
-		fd = uk_fdtab_open_named(&streams[i], old->mode, names[i], strlen(names[i]));
+		/* No I/O lock: a write makes its host calls without a
+		 * scheduling point in between, so it needs none to stay
+		 * whole, and a read owns its reply. A lock held across a
+		 * read's wait for the host, or a write's yield, would stay
+		 * held if the thread were ended there.
+		 */
+		fd = uk_fdtab_open_named(&streams[i],
+					 old->mode | UKFD_O_NOIOLOCK,
+					 names[i], strlen(names[i]));
 		uk_ofile_release(old);
 		if (fd < 0) {
 			rc = fd;

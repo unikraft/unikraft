@@ -433,7 +433,7 @@ int hl_call_get_random_bytes_async(__u8 *out_buf, __sz len)
 	return rc ? rc : (got == len ? 0 : -EPROTO);
 }
 
-static __ssz host_write(const char *fn, const char *buf, __sz len, int async)
+static __ssz host_write(const char *fn, const char *buf, __sz len)
 {
 	__u64 max = hl_hcall_max_payload();
 	struct hl_param p = { .type = HL_PV_HLVECBYTES };
@@ -448,8 +448,6 @@ static __ssz host_write(const char *fn, const char *buf, __sz len, int async)
 		max -= 64;
 	while (sent < len) {
 		__sz n = MIN(len - sent, max), back = 0;
-		__u8 reply[4];
-		__sz rlen;
 
 		/* Avoid splitting valid UTF-8 between calls from different threads. */
 		if (n < len - sent) {
@@ -461,19 +459,7 @@ static __ssz host_write(const char *fn, const char *buf, __sz len, int async)
 		}
 		p.vec.ptr = (const __u8 *)buf + sent;
 		p.vec.len = n;
-		rc = async ? hl_hcall_console_try(fn, &p, 1, reply,
-						  sizeof(reply), &rlen) : EAGAIN;
-		if (rc != EAGAIN) {
-			if (rc)
-				return -rc;
-			if (rlen != sizeof(reply))
-				return -EPROTO;
-			written = (__s32)((__u32)reply[0] | (__u32)reply[1] << 8 |
-					 (__u32)reply[2] << 16 | (__u32)reply[3] << 24);
-			rc = 0;
-		} else {
-			rc = hl_hcall_int(fn, &p, 1, &written);
-		}
+		rc = hl_hcall_int(fn, &p, 1, &written);
 		/* The host ran the call: do not duplicate output on a bad reply. */
 		if (rc == HL_HCALL_BAD_RESULT) {
 			sent += n;
@@ -492,15 +478,22 @@ static __ssz host_write(const char *fn, const char *buf, __sz len, int async)
 
 __ssz hl_call_host_write(const char *buf, __sz len)
 {
-	return host_write("HostWrite", buf, len, 0);
+	return host_write("HostWrite", buf, len);
 }
 
 __ssz hl_call_host_write_err(const char *buf, __sz len)
 {
-	return host_write("HostWriteErr", buf, len, 0);
+	return host_write("HostWriteErr", buf, len);
 }
 
+/* A stream write does not park, unlike a stream read. Its caller may hold
+ * the stream's write lock (posix-fdio takes it for a descriptor opened by
+ * name), and a process that exits ends its other threads where they stand:
+ * a writer parked here would keep the lock for good, and no process sharing
+ * the stream could write again. The write yields afterwards instead, where
+ * that is safe (stream_yield() in stdio.c).
+ */
 __ssz hl_call_host_write_async(const char *buf, __sz len, int err)
 {
-	return host_write(err ? "HostWriteErr" : "HostWrite", buf, len, 1);
+	return host_write(err ? "HostWriteErr" : "HostWrite", buf, len);
 }
