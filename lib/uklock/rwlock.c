@@ -88,6 +88,21 @@ void uk_rwlock_wlock(struct uk_rwlock *rwl)
 	uk_spin_unlock(&rwl->sl);
 }
 
+int uk_rwlock_rtrylock(struct uk_rwlock *rwl)
+{
+	int acquired;
+
+	UK_ASSERT(rwl);
+
+	uk_spin_lock(&rwl->sl);
+	acquired = rwl->nactive >= 0 && rwl->npending_writes == 0;
+	if (acquired)
+		rwl->nactive++;
+	uk_spin_unlock(&rwl->sl);
+
+	return acquired;
+}
+
 void uk_rwlock_runlock(struct uk_rwlock *rwl)
 {
 	int wake_writers;

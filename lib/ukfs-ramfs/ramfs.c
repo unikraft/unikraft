@@ -1334,51 +1334,35 @@ void ramfs_dentry_xchg(struct ramfs_dentry *da, struct ramfs_dentry *db,
 		ramfs_node_relink(db->target.node, pb);
 }
 
-/**
- * Check whether the source dentry `sd` may replace the existing destination
- * dentry `dd`, as required by POSIX rename():
- * - a non-directory can only replace a non-directory
- * - a directory can only replace an empty directory
- *
- * Replacing a node drops its link, which may free an entire directory tree.
- *
- * @param n Directory containing `sd`, locked by the caller
- * @param sd Source dentry
- * @param dd Destination dentry
- *
- * @return
- *   == 0: `dd` may be replaced by `sd`
- *    < 0: Negative errno
- */
-static
-int ramfs_rename_check_replace(const struct ramfs_node *n,
-			       const struct ramfs_dentry *sd,
-			       const struct ramfs_dentry *dd)
-{
-	const int sd_isdir = (ramfs_dentry_type(sd) == DT_DIR);
-	const int dd_isdir = (ramfs_dentry_type(dd) == DT_DIR);
-
-	if (!sd_isdir)
-		return dd_isdir ? -EISDIR : 0;
-	if (!dd_isdir)
-		return -ENOTDIR;
-
-	/* The destination directory may be the one containing `sd`, which is
-	 * never empty and already locked by the caller; do not lock it again.
-	 */
-	if (dd->target.node == n || !ramfs_dir_isempty(dd->target.node))
-		return -ENOTEMPTY;
-	return 0;
-}
-
+/* Replace dd while holding the destination directory stable. */
 static inline
 int ramfs_dentry_move(struct ramfs_dentry *sd, struct ramfs_dentry *dd,
 		      struct ramfs_node *src, struct ramfs_node *dest)
 {
-	int r = ramfs_rename_check_replace(src, sd, dd);
+	const int sd_isdir = (ramfs_dentry_type(sd) == DT_DIR);
+	const int dd_isdir = (ramfs_dentry_type(dd) == DT_DIR);
+	struct ramfs_node *replaced = NULL;
+	struct uk_file_state *state = NULL;
 
-	if (unlikely(r))
-		return r;
+	if (sd_isdir != dd_isdir)
+		return dd_isdir ? -EISDIR : -ENOTDIR;
+
+	if (dd_isdir) {
+		replaced = dd->target.node;
+		/* The old parent contains sd and is already locked. */
+		if (replaced == src)
+			return -ENOTEMPTY;
+		/* Parent locks are held. Do not wait on a third inode. */
+		state = ramfs_live_state(replaced);
+		if (!uk_rwlock_rtrylock(&state->iolock))
+			return -EBUSY;
+		if (!UK_RB_EMPTY(&replaced->dir_data.children)) {
+			uk_file_state_runlock(state);
+			return -ENOTEMPTY;
+		}
+		/* Keep the inode alive after dropping the destination dentry. */
+		ramfs_live_acquire(replaced);
+	}
 
 	ramfs_dentry_release_target(dd);
 	dd->type = sd->type;
@@ -1387,6 +1371,11 @@ int ramfs_dentry_move(struct ramfs_dentry *sd, struct ramfs_dentry *dd,
 		ramfs_node_relink(dd->target.node, dest);
 	ramfs_dir_remove(src, sd);
 	ramfs_obj_free(sd);
+
+	if (replaced) {
+		uk_file_state_runlock(state);
+		ramfs_live_release(replaced);
+	}
 	return 0;
 }
 

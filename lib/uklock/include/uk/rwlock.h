@@ -75,6 +75,16 @@ void uk_rwlock_init_config(struct uk_rwlock *rwl, unsigned int config_flags);
 void uk_rwlock_rlock(struct uk_rwlock *rwl);
 
 /**
+ * Try to acquire the reader-writer lock for reading without waiting.
+ *
+ * @param rwl
+ *   Reader-writer lock to be acquired
+ * @return
+ *   Nonzero on success, zero if the lock would block
+ */
+int uk_rwlock_rtrylock(struct uk_rwlock *rwl);
+
+/**
  * Acquire the reader-writer lock for writing. Only a single writer can
  * acquire the lock at the same time
  *
