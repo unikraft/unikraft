@@ -858,7 +858,15 @@ static int hl_async_await(struct hl_async_wait *wait, __u64 *len)
 	int error;
 
 	while (!wait->done) {
-		if (!wait->uninterruptible && uk_thread_is_interrupted(wait->thread)) {
+		/* Only a thread that must leave: one asked out of its call
+		 * for a signal handler stays for the host's answer, as a
+		 * call on Linux that has begun its work is not interrupted.
+		 * The call may be done on the host already, and a program
+		 * told EINTR would make it twice; calls that never fail
+		 * with EINTR (getsockname()) come here too.
+		 */
+		if (!wait->uninterruptible &&
+		    uk_thread_is_interrupted_hard(wait->thread)) {
 			if (wait->must_submit && wait->queued_len)
 				hl_async_flush();
 			hl_async_cancel(wait->id);
@@ -1145,7 +1153,8 @@ static int hl_ending_unwind(struct hl_ending *e)
 		    !(t->flags & UK_THREADF_UKTLS) ||
 		    uk_thread_uktls_var(t, hl_ending_call) != e->pid + 1)
 			continue;
-		if (!uk_thread_is_interrupted(t)) {
+		/* A request made for a signal handler becomes one to leave */
+		if (!uk_thread_is_interrupted_hard(t)) {
 			uk_thread_uktls_var(t, hl_ending_stop) = 1;
 			uk_thread_set_interrupted(t);
 			if (!uk_thread_is_runnable(t))
@@ -1615,7 +1624,7 @@ static int hl_io_try_host(const char *name, const struct hl_param *params,
 	if (!hl_io_can_wait())
 		return EAGAIN;
 	/* As a wait would end before anything was sent */
-	if (uk_thread_is_interrupted(uk_thread_current()))
+	if (uk_thread_is_interrupted_hard(uk_thread_current()))
 		return EINTR;
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
