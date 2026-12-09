@@ -8,6 +8,7 @@
 #include <errno.h>
 
 #include <uk/paging.h>
+#include <uk/lcpu.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <uk/virtio_fs.h>
@@ -130,21 +131,51 @@ struct uk_virtiofs_dev *uk_virtiofs_dev_lookup(const char *tag)
 struct virtiofs_thread_cookie {
 	struct uk_thread *thread;
 	__u32 rlen;
+	/* The reply is in: the thread may be woken for something else */
+	int done;
 };
+
+/* Sleep until the reply to the request of @cookie is in.  A wake-up alone
+ * does not say so: a thread is also woken to leave its system call (a
+ * signal ends its process, or it is to run a handler), and one that
+ * returned then would leave the device a request whose cookie and buffers
+ * are on a stack frame that is gone.
+ */
+static void virtiofs_wait(struct virtiofs_thread_cookie *cookie)
+{
+	unsigned long irqf;
+
+	for (;;) {
+		irqf = uk_lcpu_save_irqf();
+		if (__atomic_load_n(&cookie->done, __ATOMIC_ACQUIRE)) {
+			uk_lcpu_restore_irqf(irqf);
+			break;
+		}
+		uk_thread_block_until(cookie->thread, 0);
+		uk_lcpu_restore_irqf(irqf);
+		uk_sched_yield();
+	}
+}
 
 /* Called when a reply is received; dequeue and wake the target thread */
 static
 int virtiofs_recv(struct virtqueue *vq, void *priv __unused)
 {
 	struct virtiofs_thread_cookie *cookie;
+	struct uk_thread *thread;
 	__u32 len;
 	int r;
 
 	r = virtqueue_buffer_dequeue(vq, (void **)&cookie, &len);
 	if (unlikely(r < 0))
 		return r;
+	/* Read first: once done is set, the waiter may return (on another
+	 * CPU) and its stack frame, where the cookie is, be gone
+	 */
+	thread = cookie->thread;
 	cookie->rlen = len;
-	uk_thread_wake(cookie->thread);
+	__atomic_store_n(&cookie->done, 1, __ATOMIC_RELEASE);
+	uk_thread_wake(thread);
 	return 0;
 }
 
@@ -342,11 +373,10 @@ __ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
 	if (unlikely(r < 0))
 		return r;
 	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
 	virtqueue_host_notify(vq);
-	uk_sched_yield();
+	virtiofs_wait(&cookie);
 
-	/* Awoken, request complete; cookie has length of reply from device */
+	/* Request complete; cookie has length of reply from device */
 	return cookie.rlen;
 }
 
@@ -390,11 +420,10 @@ __ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
 	if (unlikely(r < 0))
 		return r;
 	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
 	virtqueue_host_notify(vq);
-	uk_sched_yield();
+	virtiofs_wait(&cookie);
 
-	/* Awoken, request complete; cookie has length of reply from device */
+	/* Request complete; cookie has length of reply from device */
 	return cookie.rlen;
 }
 
