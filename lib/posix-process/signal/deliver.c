@@ -20,31 +20,6 @@
 #include "signal.h"
 #include "siginfo.h"
 
-struct pprocess_signal_handler_ctx {
-	void *handler_fn;
-	void *handler_sp;
-	siginfo_t *siginfo;
-	ucontext_t *ucontext;
-	int signo;
-} __packed;
-
-UK_CTASSERT(__offsetof(struct pprocess_signal_handler_ctx, handler_fn) ==
-	    PPROCESS_SIGHNDL_CTX_FN_OFFS);
-UK_CTASSERT(__offsetof(struct pprocess_signal_handler_ctx, handler_sp) ==
-	    PPROCESS_SIGHNDL_CTX_SP_OFFS);
-UK_CTASSERT(__offsetof(struct pprocess_signal_handler_ctx, signo) ==
-	    PPROCESS_SIGHNDL_CTX_SN_OFFS);
-UK_CTASSERT(__offsetof(struct pprocess_signal_handler_ctx, siginfo) ==
-	    PPROCESS_SIGHNDL_CTX_SI_OFFS);
-UK_CTASSERT(__offsetof(struct pprocess_signal_handler_ctx, ucontext) ==
-	    PPROCESS_SIGHNDL_CTX_UC_OFFS);
-
-/* Notice: We implement this in pure asm, as there is a number of issues
- *         with correctly preserving context in inline asm.
- */
-void pprocess_signal_jmp_handler(struct pprocess_signal_handler_ctx *h,
-				 struct ukarch_execenv *execenv);
-
 static void uk_sigact_term(int __unused sig)
 {
 	struct posix_thread *thread, *threadn;
@@ -139,104 +114,125 @@ bool pprocess_signal_is_deliverable(struct posix_thread *pthread, int signum)
 	return (!IS_MASKED(pthread, signum) && !IS_IGNORED(proc, signum));
 }
 
-static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
-			struct ukarch_execenv *execenv)
+/* The program's stack pointer is on the alternate stack: Linux's test */
+static inline __bool sp_on_altstack(const stack_t *altstack, __uptr sp)
 {
-	struct pprocess_signal_handler_ctx handler_ctx;
-	ucontext_t ucontext;
-	struct posix_process *this_process;
+	return altstack->ss_sp && !(altstack->ss_flags & SS_DISABLE) &&
+	       sp > (__uptr)altstack->ss_sp &&
+	       sp - (__uptr)altstack->ss_sp <= altstack->ss_size;
+}
+
+__bool pprocess_signal_on_altstack(struct posix_thread *pthread, __uptr sp)
+{
+	return sp_on_altstack(&pthread->signal->altstack, sp);
+}
+
+/* Have the calling thread enter the handler of @sig when it goes back to
+ * the program, as Linux does: the context it would have gone back to
+ * (@execenv, a system call's or a fault's) is saved in a frame on the
+ * program's stack, and @execenv is set to start the handler there. The
+ * handler returns through rt_sigreturn(), which loads that context again;
+ * one that leaves another way (siglongjmp(), setcontext()) leaves nothing
+ * of it behind in the kernel. @old_mask: the mask to go back to, which
+ * the caller replaced already with the handler's.
+ */
+static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
+			struct ukarch_execenv *execenv,
+			const uk_sigset_t *old_mask)
+{
+	struct posix_thread *pthread;
 	stack_t *altstack;
-	bool on_altstack;
-	__uptr ulsp;
+	stack_t uc_stack;
+	void *restorer;
+	__uptr sp, top, lo;
 
 	UK_ASSERT(sig);
 	UK_ASSERT(ks);
 	UK_ASSERT(execenv);
 
-	/* We expect to be operating on the aux stack */
-	UK_ASSERT(SP_IN_AUXSP(uk_arch_read_sp(),
-			      uk_pcpuvar_current_get(UK_LCPU_AUXSP_SYM)));
+	pthread = uk_pthread_current();
+	UK_ASSERT(pthread);
 
-	this_process = uk_pprocess_current();
-	UK_ASSERT(this_process);
+	altstack = &pthread->signal->altstack;
 
-	altstack = &this_process->signal->altstack;
+	sp = uk_lcpu_regs_get(execenv->regs, SP);
 
 	uk_pr_debug("tid %d handling signal %d, handler: 0x%lx, flags: 0x%lx\n",
 		    uk_sys_gettid(), sig->siginfo.si_signo,
 		    (__u64)ks->ks_handler,
 		    ks->ks_flags);
 
-	/* TODO: Make sure sigaltstack() does not modify the altstack state
-	 * while we are executing on it, neither sigaction() modifies
-	 * sa_flags->SA_ONSTACK.
+	/* What the handler is told of the alternate stack (uc_stack), and
+	 * where its frame goes: an SA_ONSTACK handler runs at the top of the
+	 * alternate stack if there is one and the program is not on it
+	 * already; else below the stack pointer, past the red zone. Whether
+	 * the program is on the alternate stack is told by its stack
+	 * pointer, as on Linux: a handler that leaves it without returning
+	 * leaves nothing to undo.
 	 */
-	/* An SA_ONSTACK handler runs on the alternate stack when one is
-	 * installed, else on the current stack, as on Linux.  The choice is
-	 * remembered: the flag is released below only if it was taken here.
-	 */
-	on_altstack = (ks->ks_flags & SA_ONSTACK) &&
-		      !(altstack->ss_flags & SS_DISABLE) && altstack->ss_sp;
-	if (on_altstack) {
-		UK_ASSERT(!(altstack->ss_flags & SS_ONSTACK));
+	if (altstack->ss_sp && !(altstack->ss_flags & SS_DISABLE)) {
+		uc_stack = *altstack;
+		uc_stack.ss_flags = sp_on_altstack(altstack, sp) ?
+				    SS_ONSTACK : 0;
+	} else {
+		uc_stack = (stack_t){ .ss_flags = SS_DISABLE };
+	}
 
-		altstack->ss_flags |= SS_ONSTACK;
-
+	/* On the alternate stack, the frame must fit in it, as on Linux */
+	lo = 0;
+	if ((ks->ks_flags & SA_ONSTACK) && !uc_stack.ss_flags) {
+		top = (__uptr)altstack->ss_sp + altstack->ss_size;
+		lo = (__uptr)altstack->ss_sp;
 		uk_pr_debug("Using altstack, ss_sp: 0x%lx, ss_size: 0x%lx\n",
 			    (__u64)altstack->ss_sp, altstack->ss_size);
-
-		ulsp = ukarch_gen_sp(altstack->ss_sp, altstack->ss_size);
 	} else {
-		ulsp = ALIGN_DOWN(uk_lcpu_regs_get(execenv->regs, SP),
-				  UKARCH_SP_ALIGN);
-		uk_pr_debug("Using the application stack @ 0x%lx\n", ulsp);
+		top = sp - PPROCESS_SIGNAL_REDZONE;
+		if (uc_stack.ss_flags == SS_ONSTACK)
+			lo = (__uptr)altstack->ss_sp;
+		uk_pr_debug("Using the application stack @ 0x%lx\n", top);
 	}
 
-	handler_ctx.handler_fn = ks->ks_handler;
-	handler_ctx.handler_sp = (void *)ulsp;
-	handler_ctx.signo = sig->siginfo.si_signo;
+	restorer = (ks->ks_flags & SA_RESTORER) && ks->ks_restorer ?
+		   (void *)ks->ks_restorer : (void *)pprocess_signal_restorer;
 
-	if (ks->ks_flags & SA_SIGINFO) {
-		handler_ctx.siginfo = &sig->siginfo;
-		handler_ctx.ucontext = &ucontext;
-
-		pprocess_signal_arch_set_ucontext(execenv, &ucontext);
-		pprocess_signal_jmp_handler(&handler_ctx, execenv);
-		pprocess_signal_arch_get_ucontext(&ucontext, execenv);
-	} else {
-		handler_ctx.siginfo = __NULL;
-		handler_ctx.ucontext = __NULL;
-
-		pprocess_signal_jmp_handler(&handler_ctx, execenv);
-	}
-
-	if (on_altstack) {
-		UK_ASSERT(altstack->ss_flags & SS_ONSTACK);
-		altstack->ss_flags &= ~SS_ONSTACK;
+	/* No room: the process ends of a SIGSEGV, as Linux's does */
+	if (unlikely(pprocess_signal_arch_frame_push(execenv, top, lo,
+						     &sig->siginfo,
+						     ks->ks_handler, restorer,
+						     old_mask, &uc_stack))) {
+		uk_pr_err("tid %d: no room on the alternate stack for the frame of signal %d\n",
+			  uk_sys_gettid(), sig->siginfo.si_signo);
+		uk_sigact_core(SIGSEGV);
 	}
 }
 
-/* Deliver a signal to a thread. The caller must check that the signal
- * is not masked by the handling thread or ignored by the process or its
- * default disposition.
+/* Deliver a signal to the calling thread. The caller must check that the
+ * signal is not masked by the handling thread or ignored by the process or
+ * its default disposition. @suspended: the mask sigsuspend() replaced, if
+ * this is its way out, else NULL; the first handler's frame takes it as the
+ * mask to go back to, and it is then set to NULL.
  */
 static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
-		       struct ukarch_execenv *execenv)
+		       struct ukarch_execenv *execenv,
+		       const uk_sigset_t **suspended)
 {
+	struct kern_sigaction *ks;
 	struct posix_process *pproc;
-	uk_sigset_t saved_mask;
+	uk_sigset_t old_mask;
 	int signum;
 
 	UK_ASSERT(sig && sig->siginfo.si_signo);
 	UK_ASSERT(pthread);
+	UK_ASSERT(pthread == uk_pthread_current());
 
 	pproc = tid2pprocess(pthread->tid);
 	UK_ASSERT(pproc);
 
 	signum = sig->siginfo.si_signo;
+	ks = KERN_SIGACTION(pproc, signum);
 
 	/* Execute the default action if a signal handler is not defined */
-	if (KERN_SIGACTION(pproc, signum)->ks_handler == SIG_DFL) {
+	if (ks->ks_handler == SIG_DFL) {
 		/* Standard signals: Invoke signal-specific default action */
 		if (signum < SIGRTMIN) {
 			if (UK_BIT(signum) & SIGACT_CORE_MASK)
@@ -258,32 +254,41 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 		return;
 	}
 
-	/* Save original mask and apply mask from sigaction */
-	saved_mask = pthread->signal->mask;
-	uk_sigorset(&pthread->signal->mask,
-		    &KERN_SIGACTION(pproc, signum)->ks_mask);
-
-	/* Also add this signal to masked signals */
-	if (!(KERN_SIGACTION(pproc, signum)->ks_flags & SA_NODEFER))
+	/* The mask the handler's frame goes back to; the handler runs with
+	 * the sigaction's added, and its own signal unless SA_NODEFER.
+	 * rt_sigreturn() puts the former back.
+	 */
+	if (suspended && *suspended) {
+		old_mask = **suspended;
+		*suspended = __NULL;
+	} else {
+		old_mask = pthread->signal->mask;
+	}
+	uk_sigorset(&pthread->signal->mask, &ks->ks_mask);
+	if (!(ks->ks_flags & SA_NODEFER))
 		SET_MASKED(pthread, signum);
+	uk_sigdelset(&pthread->signal->mask, SIGKILL);
+	uk_sigdelset(&pthread->signal->mask, SIGSTOP);
 
-	/* Execute handler */
-	handle_self(sig, KERN_SIGACTION(pproc, signum), execenv);
+	handle_self(sig, ks, execenv, &old_mask);
 
-	/* Restore original mask */
-	pthread->signal->mask = saved_mask;
-
-	/* If SA_RESETHAND flag is set, restore the default handler */
-	if (KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESETHAND)
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
+	/* SA_RESETHAND: the default action from now on, as on Linux once
+	 * the handler is set up
+	 */
+	if (ks->ks_flags & SA_RESETHAND)
+		pprocess_signal_sigaction_clear(ks);
 }
 
-/* Deliver pending signals of a given process. We deliver each
- * pending signal to the first thread that doesn't mask that
- * signal.
+/* Deliver pending signals of a given process: each to this thread, if no
+ * other thread is to take it (see below). One of each number at most: a
+ * handler's frame masks its signal (unless SA_NODEFER), and the next is
+ * delivered once it returns, on the way out of its rt_sigreturn(), as on
+ * Linux. Handlers for several numbers are entered one inside the other,
+ * the last one delivered first.
  */
 static int deliver_pending_proc(struct posix_process *proc,
-				struct ukarch_execenv *execenv)
+				struct ukarch_execenv *execenv,
+				const uk_sigset_t **suspended)
 {
 	struct posix_thread *thread, *threadn;
 	struct posix_thread *this_thread;
@@ -312,6 +317,10 @@ static int deliver_pending_proc(struct posix_process *proc,
 		 *
 		 * 1. No other thread has that signal unblocked
 		 * 2. No other thread is in sigwait() for that signal (TODO)
+		 *
+		 * The handler runs on this thread either way: under its
+		 * mask, which its frame records and its rt_sigreturn() puts
+		 * back.
 		 */
 		uk_pprocess_foreach_pthread(proc, thread, threadn) {
 			if (thread->tid == this_thread->tid)
@@ -320,9 +329,10 @@ static int deliver_pending_proc(struct posix_process *proc,
 			if (IS_MASKED(thread, signum))
 				continue;
 
-			while ((sig = pprocess_signal_dequeue(proc, __NULL,
-							      signum))) {
-				do_deliver(thread, sig, execenv);
+			sig = pprocess_signal_dequeue(proc, __NULL, signum);
+			if (sig) {
+				do_deliver(this_thread, sig, execenv,
+					   suspended);
 				uk_signal_free(proc->_a, sig);
 				handled = true;
 				handled_cnt++;
@@ -335,11 +345,11 @@ static int deliver_pending_proc(struct posix_process *proc,
 			if (IS_MASKED(this_thread, signum))
 				continue;
 
-			while ((sig = pprocess_signal_dequeue(proc, __NULL,
-							      signum))) {
-				do_deliver(this_thread, sig, execenv);
+			sig = pprocess_signal_dequeue(proc, __NULL, signum);
+			if (sig) {
+				do_deliver(this_thread, sig, execenv,
+					   suspended);
 				uk_signal_free(proc->_a, sig);
-				handled = true;
 				handled_cnt++;
 			}
 		}
@@ -349,7 +359,8 @@ static int deliver_pending_proc(struct posix_process *proc,
 }
 
 static int deliver_pending_thread(struct posix_thread *thread,
-				  struct ukarch_execenv *execenv)
+				  struct ukarch_execenv *execenv,
+				  const uk_sigset_t **suspended)
 {
 	struct posix_process *proc;
 	struct uk_signal *sig;
@@ -362,14 +373,15 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	/* Deliver this thread's signals. SUS requires that RT signals
 	 * must be delivered starting from the lowest signal number.
 	 * Delivery order of standard signals is undefined. We deliver
-	 * all signals in order.
+	 * all signals in order, one of each number (see above).
 	 */
 	pprocess_signal_foreach(signum) {
 		if (!pprocess_signal_is_deliverable(thread, signum))
 			continue;
 
-		while ((sig = pprocess_signal_dequeue(proc, thread, signum))) {
-			do_deliver(thread, sig, execenv);
+		sig = pprocess_signal_dequeue(proc, thread, signum);
+		if (sig) {
+			do_deliver(thread, sig, execenv, suspended);
 			uk_signal_free(thread->_a, sig);
 			handled++;
 		}
@@ -393,13 +405,39 @@ static __bool pthread_signal_sigsuspend_take(struct posix_thread *pthread,
 	return true;
 }
 
+/* Which call a thread is in is what tells whether a signal handler may
+ * interrupt it (see pthread_signal_interrupt()).  Only a call from the
+ * program: one the kernel makes is part of the call it serves.
+ */
+static void uk_signal_enter(struct uk_syscall_enter_ctx *enter_ctx)
+{
+	struct posix_thread *pthread;
+
+	if (!(enter_ctx->flags & UK_SYSCALL_ENTER_CTX_BINARY_SYSCALL))
+		return;
+
+	pthread = uk_pthread_current();
+	if (unlikely(!pthread))
+		return;
+
+	pthread->sys_nr = _UK_EXECENV_REGS_GET(enter_ctx->execenv,
+					       __syscall_rsyscall) + 1;
+	pthread->sys_restart = false;
+	pthread->sys_rret0 = _UK_EXECENV_REGS_GET(enter_ctx->execenv,
+						  __syscall_rret0);
+	pthread->sys_sp = uk_lcpu_regs_get(enter_ctx->execenv->regs, SP);
+}
+
+uk_syscall_entertab_prio(uk_signal_enter, UK_PRIO_EARLIEST);
+
 static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 {
 	struct ukarch_execenv *execenv;
 	struct posix_thread *pthread;
 	struct posix_process *pproc;
 	uk_sigset_t sigsuspend_saved;
-	__bool sigsuspend_restore;
+	const uk_sigset_t *suspended;
+	__bool restart, sigreturn;
 
 	UK_ASSERT(exit_ctx);
 
@@ -409,9 +447,12 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	 *        by kernel context and pass execenv to syscalls in native
 	 *        mode.
 	 */
-	if (!execenv) {
-		/* Nothing is delivered here: a sigsuspend() of the caller's
-		 * gets its mask back at once
+	if (!execenv ||
+	    !(exit_ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL)) {
+		/* Nothing is delivered here (a handler is entered by going
+		 * back to the program, which a call the kernel makes does
+		 * not): a sigsuspend() of the caller's gets its mask back at
+		 * once
 		 */
 		pthread = uk_pthread_current();
 		if (pthread_signal_sigsuspend_take(pthread, &sigsuspend_saved))
@@ -423,10 +464,24 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	 * before: a call the kernel makes from within it has no execenv, and
 	 * must leave the request to the call it is part of.
 	 */
-	uk_thread_clear_interrupted(uk_thread_current());
-
 	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
+
+	/* A call that a handler's signal interrupted, and that gave up its
+	 * wait for it (EINTR; one that had something to return keeps its
+	 * result), is made again after the handlers if that signal's was
+	 * installed with SA_RESTART and the call is one that restarts.  Out
+	 * of the call from here on: a signal sent while a handler runs finds
+	 * nothing to interrupt.
+	 */
+	restart = uk_thread_is_interrupted_signal(uk_thread_current()) &&
+		  pthread->sys_restart &&
+		  (long)_UK_EXECENV_REGS_GET(execenv, __syscall_rret0) == -EINTR;
+	sigreturn = pthread->sys_nr == SYS_rt_sigreturn + 1;
+	pthread->sys_nr = 0;
+	pthread->sys_restart = false;
+
+	uk_thread_clear_interrupted(uk_thread_current());
 
 	pproc = uk_pprocess_current();
 	UK_ASSERT(pproc);
@@ -451,18 +506,61 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGSTOP));
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGCONT));
 
-	/* Deliver all pending signals of this process & thread, under the
-	 * mask sigsuspend() set, if this is its way out; then put back the
-	 * one it replaced.
+	/* Made again by going back to the call's instruction: a handler's
+	 * frame records that, so it is where the handler returns to, as on
+	 * Linux
 	 */
-	sigsuspend_restore = pthread_signal_sigsuspend_take(pthread,
-							    &sigsuspend_saved);
-	deliver_pending_proc(pproc, execenv);
+	if (restart)
+		pprocess_signal_arch_restart(execenv, pthread->sys_rret0);
+
+	/* Deliver the pending signals of this process & thread, under the
+	 * mask sigsuspend() set, if this is its way out: the first handler's
+	 * frame goes back to the one it replaced, or it is put back now if
+	 * none runs.
+	 */
+	suspended = pthread_signal_sigsuspend_take(pthread, &sigsuspend_saved) ?
+		    &sigsuspend_saved : __NULL;
+	deliver_pending_proc(pproc, execenv, &suspended);
 	if (pthread->state == POSIX_THREAD_RUNNING ||
 	    pthread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-		deliver_pending_thread(pthread, execenv);
-	if (sigsuspend_restore)
-		pthread->signal->mask = sigsuspend_saved;
+		deliver_pending_thread(pthread, execenv, &suspended);
+	if (suspended)
+		pthread->signal->mask = *suspended;
+
+	/* The context rt_sigreturn() loaded may have registers the plain
+	 * way back from a system call does not restore
+	 */
+	if (sigreturn)
+		exit_ctx->flags |= UK_SYSCALL_EXIT_CTX_LOAD;
+}
+
+/* The way back from a handler: the restorer it returns to makes this call
+ * on the handler's frame (see handle_self())
+ */
+UK_LLSYSCALL_R_E_DEFINE(long, rt_sigreturn)
+{
+	struct posix_thread *pthread;
+	uk_sigset_t mask;
+	long ret;
+
+	pthread = uk_pthread_current();
+	UK_ASSERT(pthread);
+	UK_ASSERT(execenv);
+
+	/* A context the CPU cannot go back to: the process ends of a
+	 * SIGSEGV, as Linux's does when its own return to it faults
+	 */
+	if (unlikely(pprocess_signal_arch_frame_pop(execenv, &mask, &ret))) {
+		uk_pr_err("tid %d: rt_sigreturn() to a bad context\n",
+			  uk_sys_gettid());
+		uk_sigact_core(SIGSEGV);
+	}
+
+	uk_sigdelset(&mask, SIGKILL);
+	uk_sigdelset(&mask, SIGSTOP);
+	pthread->signal->mask = mask;
+
+	return ret;
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));
@@ -658,7 +756,11 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 	sys_error_siginfo(error, &sig.siginfo);
 
 	/* Execute standard delivery path */
-	do_deliver(pthread, &sig, ee);
+	/* Its handler starts when the trampoline goes back to the program
+	 * with @ee, and returns to the faulting instruction (or to where it
+	 * set its context to) through rt_sigreturn()
+	 */
+	do_deliver(pthread, &sig, ee, __NULL);
 
 	return;
 

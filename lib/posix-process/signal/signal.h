@@ -29,13 +29,6 @@
 
 #define SIG_ARRAY_COUNT		_NSIG /* SIGRTMAX + 1 */
 
-/* struct pprocess_signal_handler_ctx */
-#define	PPROCESS_SIGHNDL_CTX_FN_OFFS	 0/* handler_fn */
-#define	PPROCESS_SIGHNDL_CTX_SP_OFFS	 8/* handler_sp */
-#define	PPROCESS_SIGHNDL_CTX_SI_OFFS	16/* siginfo_t */
-#define	PPROCESS_SIGHNDL_CTX_UC_OFFS	24/* ucontext_t */
-#define	PPROCESS_SIGHNDL_CTX_SN_OFFS	32/* signum */
-
 #if !__ASSEMBLY__
 /* Check if signal number is valid */
 #define IS_VALID(_signum)						\
@@ -170,7 +163,6 @@ struct uk_signal_queue {
 struct uk_signal_pdesc {
 	__sz queued_count;
 	__sz queued_max;
-	stack_t altstack;
 	struct uk_signal_queue sigqueue;
 	/* We use dynamically allocated memory for sigaction as passing
 	 * CLONE_SIGHAND to clone() requires that the parent and the child
@@ -181,6 +173,16 @@ struct uk_signal_pdesc {
 	struct uk_signal_files_ctx sigfiles_ctx;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
 };
+
+/* What a handler on the program's stack leaves to the code it interrupted
+ * below that code's stack pointer: x86_64's red zone, nothing on arm64 (as
+ * on Linux)
+ */
+#if CONFIG_ARCH_X86_64
+#define PPROCESS_SIGNAL_REDZONE		128
+#else /* !CONFIG_ARCH_X86_64 */
+#define PPROCESS_SIGNAL_REDZONE		0
+#endif /* !CONFIG_ARCH_X86_64 */
 
 /* Signal descriptor of a posix_thread.
  *
@@ -208,6 +210,10 @@ struct uk_signal_tdesc {
 	struct uk_signal_queue sigqueue;
 	struct uk_semaphore deliver_semaphore;
 	struct uk_semaphore pending_semaphore;
+	/* The alternate signal stack (sigaltstack()): each thread's own, as
+	 * on Linux, where runtimes give one to each thread
+	 */
+	stack_t altstack;
 };
 
 /* System error descriptor passed to handler */
@@ -313,30 +319,42 @@ int pprocess_signal_notify_parent(struct posix_process *parent, int signum);
 int pprocess_signal_send(struct posix_process *proc, int signum,
 			 siginfo_t *siginfo);
 
-/* Jump to signal handler
- *
- * Trampoline to jump from unikraft to userspace context.
- *
- * @param signum signal number
- * @param si     data to pass as the 2nd parameter to the handler
- *               if SA_SIGINFO is set, or NULL
- * @param ctx    user context to pass as the 3rd parameter to
- *               the handler if SA_SIGINFO is set, or NULL
- * @param sp     the user stack pointer address to switch to
- *               before calling the handler
+/* Build at @sp, the top of the stack a handler runs on, the frame it finds
+ * there, as Linux lays it out: the context @execenv holds (with its
+ * extended state), @mask as the mask to return to, @ss as the alternate
+ * stack, the signal's information @si and the return address @restorer.
+ * @execenv then enters @handler on it, with the signal number, @si and
+ * the context as arguments. Returns -1, having changed nothing, if the
+ * frame would reach below @lo (the bottom of the alternate stack it is
+ * placed on, else 0).
  */
-void pprocess_signal_arch_jmp_handler(struct ukarch_execenv *execenv,
-				      int signum, siginfo_t *si,
-				      ucontext_t *ctx,
-				      void *handler, void *sp);
+int pprocess_signal_arch_frame_push(struct ukarch_execenv *execenv,
+				    __uptr sp, __uptr lo, const siginfo_t *si,
+				    void *handler, void *restorer,
+				    const uk_sigset_t *mask,
+				    const stack_t *ss);
 
-/* Populate POSIX u_context from ukarch_execenv */
-void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
-				       ucontext_t *ucontext);
+/* rt_sigreturn(): load @execenv, a system call's, with the context the
+ * frame the program's stack pointer is on records, as the handler left it,
+ * and give the mask it records in @mask and, in @ret, the value of the
+ * register the call's result goes to. Returns 0, or -1 for a context the
+ * CPU cannot go back to (the process is then to end of a SIGSEGV, as on
+ * Linux).
+ */
+int pprocess_signal_arch_frame_pop(struct ukarch_execenv *execenv,
+				   uk_sigset_t *mask, long *ret);
 
-/* Populate ukarch_execenv from POSIX u_context */
-void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
-				       struct ukarch_execenv *execenv);
+/* Send @execenv, a system call's, back to its system call instruction,
+ * with @rret0 in the register the result went to: the call is made again
+ */
+void pprocess_signal_arch_restart(struct ukarch_execenv *execenv,
+				  long rret0);
+
+/* Whether @sp is on the alternate stack of @pthread */
+__bool pprocess_signal_on_altstack(struct posix_thread *pthread, __uptr sp);
+
+/* Where a handler installed without SA_RESTORER returns: rt_sigreturn() */
+void pprocess_signal_restorer(void);
 
 /* Checks whether a signal can be delivered to a given thread, depending
  * on the thread's mask, whether the process chooses to ingores this signal,

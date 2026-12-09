@@ -103,6 +103,21 @@ struct posix_thread {
 	enum posix_thread_state state;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_tdesc *signal;
+	/* The system call the thread is in, plus one; 0 when in none (see
+	 * pthread_signal_interrupt())
+	 */
+	long sys_nr;
+	/* The signal that interrupted that call restarts it (SA_RESTART) */
+	__bool sys_restart;
+	/* What the register the result goes to held when the call was made
+	 * (its number on x86_64, its first argument on arm64): put back for
+	 * a call made again
+	 */
+	long sys_rret0;
+	/* The program's stack pointer at its last system call: whether it
+	 * runs on the alternate stack (sigaltstack())
+	 */
+	__uptr sys_sp;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	pid_t wait_pid;
 	/* With wait_pid == -1: the process group waited on, 0 for any */

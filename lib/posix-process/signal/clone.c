@@ -26,6 +26,7 @@ int uk_posix_clone_sighand(void *arg)
 	struct posix_process *pp; /* parent process */
 	struct posix_process *cp; /* child process */
 	struct posix_thread *ct; /* child thread */
+	struct posix_thread *pt; /* parent thread */
 	pid_t ppid; /* parent pid */
 	pid_t cpid; /* child pid */
 
@@ -67,6 +68,18 @@ int uk_posix_clone_sighand(void *arg)
 	 * pprocess_create_pthread())
 	 */
 	UK_ASSERT(ct->signal);
+
+	/* sigaltstack(2): a child inherits the alternate stack of the thread
+	 * that made it, unless clone() was passed CLONE_VM and not
+	 * CLONE_VFORK (a new thread, mostly): then it has none, as its
+	 * signal descriptor was made (see pprocess_signal_tdesc_init()).
+	 */
+	if (event_data->parent &&
+	    !((cl_args->flags & CLONE_VM) && !(cl_args->flags & CLONE_VFORK))) {
+		pt = tid2pthread(ukthread2tid(event_data->parent));
+		if (pt)
+			ct->signal->altstack = pt->signal->altstack;
+	}
 
 	/* If CLONE_THREAD was passed, the child is assigned to the
 	 * calling process, so no further action is required.
@@ -111,17 +124,6 @@ int uk_posix_clone_sighand(void *arg)
 			       pp->signal->sigaction->ks,
 			       sizeof(cp->signal->sigaction->ks));
 		}
-	}
-
-	if (pp) {
-		/* sigaltstack(2): Children created with clone() inherit the
-		 * parent's altstack settings, unless clone() was passed the
-		 * CLONE_VM and not CLONE_VFORK. In that case the altstack
-		 * inherited by the parent is disabled.
-		 */
-		memcpy(&cp->signal->altstack, &pp->signal->altstack, sizeof(stack_t));
-		if ((cl_args->flags & CLONE_VM) && !(cl_args->flags & CLONE_VFORK))
-			cp->signal->altstack.ss_flags = SS_DISABLE;
 	}
 
 	return 0;

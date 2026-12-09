@@ -9,6 +9,7 @@
 #include <uk/process.h>
 #include <uk/refcount.h>
 #include <uk/semaphore.h>
+#include <uk/syscall.h>
 
 #include "process.h"
 #include "sigset.h"
@@ -228,11 +229,131 @@ void pthread_signal_pause(struct posix_thread *pthread)
 	pthread->state = POSIX_THREAD_RUNNING;
 }
 
+/* The system calls a signal handler interrupts: those that wait, with no
+ * bound or up to a deadline, for something only another party brings (data
+ * or room on a socket or a pipe, a connection, a child, a time), and that
+ * wait where the request is checked after another try, so that what has
+ * arrived is returned rather than EINTR.  Not the rest: Linux never fails
+ * them with EINTR (getsockname(), close(), I/O on a regular file) and the
+ * programs that call them do not expect it.  @restarts: whether the call
+ * is made again once a handler installed with SA_RESTART returns, as
+ * signal(7) lists them; the others fail with EINTR whatever the handler.
+ *
+ * Not among them, although Linux interrupts them: futex() (a wait cut
+ * short here reads as a timeout), connect() (a second call does not take
+ * the first up) and the calls that wait for a signal themselves, which
+ * end on their own (see pthread_signal_wakes()).
+ */
+static bool pthread_signal_interrupts(long nr, __bool *restarts)
+{
+	switch (nr) {
+	case SYS_read:
+	case SYS_readv:
+	case SYS_write:
+	case SYS_writev:
+	case SYS_recvfrom:
+	case SYS_recvmsg:
+	case SYS_sendto:
+	case SYS_sendmsg:
+	case SYS_accept:
+	case SYS_accept4:
+	case SYS_wait4:
+	case SYS_waitid:
+		*restarts = true;
+		return true;
+#ifdef SYS_poll
+	case SYS_poll:
+#endif /* SYS_poll */
+	case SYS_ppoll:
+#ifdef SYS_select
+	case SYS_select:
+#endif /* SYS_select */
+	case SYS_pselect6:
+#ifdef SYS_epoll_wait
+	case SYS_epoll_wait:
+#endif /* SYS_epoll_wait */
+	case SYS_epoll_pwait:
+#ifdef SYS_epoll_pwait2
+	case SYS_epoll_pwait2:
+#endif /* SYS_epoll_pwait2 */
+	case SYS_nanosleep:
+	case SYS_clock_nanosleep:
+		*restarts = false;
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Make @thread, which does not block @signum and is to run its handler,
+ * leave the system call it waits in, if it is one a handler interrupts:
+ * signals are taken on the way out of a call, and a thread blocked with
+ * no deadline would never run the handler.  A program that waits in one
+ * thread for a handler another thread triggers (pthread_kill()) before it
+ * does what the first waits for would hang.  The wait returns EINTR; on
+ * the way out the handler runs and the call is restarted or fails with
+ * EINTR (see uk_signal_deliver()).
+ *
+ * Returns whether the thread is now on its way to the handler.
+ */
+static bool pthread_signal_interrupt(struct posix_process *pproc,
+				     struct posix_thread *thread, int signum)
+{
+	struct uk_thread *t = thread->thread;
+	__bool restarts;
+
+	if (!t || t == uk_thread_current() || uk_thread_is_exited(t))
+		return false;
+	if (!thread->sys_nr ||
+	    !pthread_signal_interrupts(thread->sys_nr - 1, &restarts))
+		return false;
+	/* Already asked: the first request decides how the call ends */
+	if (uk_thread_is_interrupted(t))
+		return true;
+
+	thread->sys_restart = restarts &&
+		(KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESTART);
+	uk_thread_set_interrupted_signal(t);
+	if (thread->state == POSIX_THREAD_BLOCKED_WAIT)
+		uk_semaphore_up(&thread->wait_semaphore);
+	else if (!uk_thread_is_runnable(t))
+		uk_thread_wake(t);
+	return true;
+}
+
+/* Whether @pproc runs a handler for @signum */
+static bool pprocess_signal_is_caught(struct posix_process *pproc, int signum)
+{
+	return KERN_SIGACTION(pproc, signum)->ks_handler != SIG_DFL &&
+	       KERN_SIGACTION(pproc, signum)->ks_handler != SIG_IGN;
+}
+
+/* Whether @thread is the one to run the handler of @signum, sent to its
+ * process: it does not block the signal, and it is on its way out of a
+ * system call, where signals are taken.  That is the sender itself, a
+ * thread that was made to leave its call, or one that is running and
+ * reaches the end of its call on its own.  Not a thread blocked in a call
+ * that no handler interrupts.
+ */
+static bool pthread_signal_takes(struct posix_process *pproc,
+				 struct posix_thread *thread, int signum)
+{
+	struct uk_thread *t = thread->thread;
+
+	if (!t || uk_thread_is_exited(t) || IS_MASKED(thread, signum))
+		return false;
+	return t == uk_thread_current() ||
+	       pthread_signal_interrupt(pproc, thread, signum) ||
+	       uk_thread_is_runnable(t);
+}
+
 int pprocess_signal_send(struct posix_process *proc, int signum,
 			 siginfo_t *siginfo)
 {
 	struct posix_thread *thread, *threadn;
+	struct posix_thread *first = NULL;
 	struct uk_signal *sig;
+	bool taken = false;
 	int rc;
 
 	/* A standard signal pending already stands for this one (see
@@ -273,8 +394,34 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	 * whoever sent the signal: a SIGCHLD from an exiting child included.
 	 */
 	uk_pprocess_foreach_pthread(proc, thread, threadn) {
-		if (pthread_signal_wakes(proc, thread, signum))
+		if (pthread_signal_wakes(proc, thread, signum)) {
 			uk_semaphore_up(&thread->signal->deliver_semaphore);
+			taken = true;
+		}
+	}
+
+	/* A caught signal is for one thread to take, as on Linux: the first
+	 * that does not block it, the main thread before the others.  If
+	 * that thread waits in a blocking call it is made to leave it (see
+	 * pthread_signal_interrupt()); the others are left alone.  Nothing
+	 * to do if a paused thread was just woken for it.  A thread blocked
+	 * where a handler does not reach is passed over: any thread may
+	 * run the handler.
+	 */
+	if (taken || !pprocess_signal_is_caught(proc, signum))
+		return 0;
+	uk_pprocess_foreach_pthread(proc, thread, threadn) {
+		if (thread->tid == proc->pid) {
+			first = thread;
+			break;
+		}
+	}
+	if (first && pthread_signal_takes(proc, first, signum))
+		return 0;
+	uk_pprocess_foreach_pthread(proc, thread, threadn) {
+		if (thread != first &&
+		    pthread_signal_takes(proc, thread, signum))
+			break;
 	}
 
 	return 0;
@@ -586,6 +733,9 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 queued:
 	if (pthread_signal_wakes(pproc, pthread, signum))
 		uk_semaphore_up(&pthread->signal->deliver_semaphore);
+	else if (pprocess_signal_is_caught(pproc, signum) &&
+		 !IS_MASKED(pthread, signum))
+		pthread_signal_interrupt(pproc, pthread, signum);
 	/* To a thread or not, a signal that ends the process ends it now;
 	 * sent to a thread, only if that thread takes it.
 	 */
@@ -610,6 +760,7 @@ queued:
 static int pprocess_signal_execve(void *data)
 {
 	struct posix_process_execve_event_data *event_data = data;
+	struct posix_thread *pthread, *pthreadn;
 	struct posix_process *pproc;
 	struct uk_sigaction *shared;
 	int signum;
@@ -637,7 +788,8 @@ static int pprocess_signal_execve(void *data)
 			pprocess_signal_sigaction_clear(
 				KERN_SIGACTION(pproc, signum));
 	}
-	pproc->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+	uk_pprocess_foreach_pthread(pproc, pthread, pthreadn)
+		pthread->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
 
 	return UK_EVENT_HANDLED_CONT;
 }
@@ -698,14 +850,6 @@ int pprocess_signal_pdesc_init(struct posix_process *process)
 	pprocess_signal_foreach(signum)
 		pprocess_signal_sigaction_clear(KERN_SIGACTION(process, signum));
 
-	/* No alternate signal stack until one is inherited or set with
-	 * sigaltstack(2): the record must read SS_DISABLE, not whatever the
-	 * allocation held.  A record with flags 0 and no stack reads as
-	 * installed, and a runtime that asks before installing its own
-	 * (.NET does) then leaves its SA_ONSTACK handlers with nowhere to run.
-	 */
-	pd->altstack = (stack_t){ .ss_flags = SS_DISABLE };
-
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 	uk_signal_files_ctx_init(&pd->sigfiles_ctx);
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
@@ -732,6 +876,14 @@ int pprocess_signal_tdesc_init(struct posix_thread *thread)
 
 	uk_semaphore_init(&thread->signal->pending_semaphore, 0);
 	uk_semaphore_init(&thread->signal->deliver_semaphore, 0);
+
+	/* No alternate signal stack until one is inherited or set with
+	 * sigaltstack(2): the record must read SS_DISABLE, not whatever the
+	 * allocation held.  A record with flags 0 and no stack reads as
+	 * installed, and a runtime that asks before installing its own
+	 * (.NET does) then leaves its SA_ONSTACK handlers with nowhere to run.
+	 */
+	td->altstack = (stack_t){ .ss_flags = SS_DISABLE };
 
 	return 0;
 }

@@ -165,11 +165,21 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 			break;
 		}
 
+		/* Asked to end its waits (a signal ends the process, or the
+		 * thread is to run a handler).  Checked once the children
+		 * have been looked at: a child that ends raises SIGCHLD,
+		 * whose handler must not hide the child from this call.
+		 */
+		if (uk_thread_is_interrupted(uk_thread_current())) {
+			ret = -EINTR;
+			break;
+		}
+
 		/* Wait for a state change on one of our children */
 		uk_semaphore_down(&this_thread->wait_semaphore);
 
-		/* Asked to end its waits (a signal ends the process) */
-		if (uk_thread_is_interrupted(uk_thread_current())) {
+		/* Leaving: the children are not looked at again */
+		if (uk_thread_is_interrupted_hard(uk_thread_current())) {
 			ret = -EINTR;
 			break;
 		}

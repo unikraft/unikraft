@@ -18,11 +18,17 @@
 UK_SYSCALL_R_DEFINE(int, sigaltstack, const stack_t *, ss,
 		    stack_t *, old_ss)
 {
-	struct posix_process *proc;
+	struct posix_thread *pthread;
+	__bool on;
 	stack_t old;
 
-	proc = uk_pprocess_current();
-	UK_ASSERT(proc);
+	pthread = uk_pthread_current();
+	UK_ASSERT(pthread);
+
+	/* Whether the program runs on the alternate stack, as Linux tells:
+	 * by its stack pointer (here at the system call)
+	 */
+	on = pprocess_signal_on_altstack(pthread, pthread->sys_sp);
 
 	/* The state reported: what it was before this call, as on Linux,
 	 * and SS_DISABLE alone for a record with no stack behind it -- such
@@ -30,9 +36,11 @@ UK_SYSCALL_R_DEFINE(int, sigaltstack, const stack_t *, ss,
 	 * before installing its own (the .NET runtime does) trusts the
 	 * answer and leaves its SA_ONSTACK handlers with nowhere to run.
 	 */
-	old = proc->signal->altstack;
+	old = pthread->signal->altstack;
 	if (!old.ss_sp)
 		old = (stack_t){ .ss_flags = SS_DISABLE };
+	else if (on)
+		old.ss_flags |= SS_ONSTACK;
 
 	if (ss) {
 		if (unlikely(ss->ss_flags &&
@@ -44,14 +52,14 @@ UK_SYSCALL_R_DEFINE(int, sigaltstack, const stack_t *, ss,
 		if (unlikely(ss->ss_flags & SS_ONSTACK))
 			return -EPERM;
 
-		if (unlikely(proc->signal->altstack.ss_flags & SS_ONSTACK))
+		if (unlikely(on))
 			return -EPERM;
 
 		if ((unsigned int)ss->ss_flags == SS_DISABLE) {
 			/* Pointer and size are not looked at when disabling,
 			 * as on Linux: callers pass zeros.
 			 */
-			proc->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+			pthread->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
 		} else {
 			if (unlikely(ss->ss_size < MINSIGSTKSZ))
 				return -ENOMEM;
@@ -59,10 +67,7 @@ UK_SYSCALL_R_DEFINE(int, sigaltstack, const stack_t *, ss,
 			if ((unsigned int)ss->ss_flags == SS_AUTODISARM)
 				uk_pr_warn("SS_AUTODISARM stubbed\n");
 
-			/* TODO Don't allow updating the altstack if we are
-			 * executing on it already.
-			 */
-			proc->signal->altstack = *ss;
+			pthread->signal->altstack = *ss;
 		}
 	}
 
