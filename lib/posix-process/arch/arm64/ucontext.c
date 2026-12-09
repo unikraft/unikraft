@@ -14,13 +14,34 @@
 
 #include "../../signal/signal.h"
 
+/* Linux's struct ucontext on arm64, which a C library's ucontext_t
+ * matches: the signal mask has 1024 bits of room before the registers.
+ * The kernel's own ucontext_t (nolibc's) has a 64-bit sigset_t there, so
+ * its uc_mcontext sits 128 bytes too low for a program reading the frame.
+ */
+struct pprocess_signal_ucontext {
+	unsigned long uc_flags;
+	void *uc_link;
+	stack_t uc_stack;
+	uk_sigset_t uc_sigmask;
+	__u8 __pad[1024 / 8 - sizeof(uk_sigset_t)];
+	mcontext_t uc_mcontext __align(16);
+};
+
+UK_CTASSERT(__offsetof(struct pprocess_signal_ucontext, uc_sigmask) == 40);
+UK_CTASSERT(__offsetof(struct pprocess_signal_ucontext, uc_mcontext) == 176);
+UK_CTASSERT(__offsetof(mcontext_t, sp) == 256);
+UK_CTASSERT(__offsetof(mcontext_t, __reserved) == 288);
+UK_CTASSERT(sizeof(struct pprocess_signal_ucontext) == 4560);
+UK_CTASSERT(sizeof(siginfo_t) == 128);
+
 /* A handler's frame, Linux's struct rt_sigframe, followed by the frame
  * record (x29, x30 of the code interrupted) the handler's x29 points to,
  * as Linux lays them out
  */
 struct pprocess_signal_frame {
 	siginfo_t info;
-	ucontext_t uc;
+	struct pprocess_signal_ucontext uc;
 	__u64 fp;
 	__u64 lr;
 };
