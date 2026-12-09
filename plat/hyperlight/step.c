@@ -588,6 +588,10 @@ static struct hl_ending *hl_endings;
 static DEFINE_WAIT_QUEUE(hl_ending_wq);
 /* This thread was caught by an ending: it stops at its syscall exit. */
 static __thread int hl_ending_stop;
+/* This thread is in a system call that waits on a file (hl_ending_waits()):
+ * its process's pid + 1, or 0.
+ */
+static __thread int hl_ending_call;
 
 /* The calling thread's process, or < 0 for none. A thread of the kernel's
  * may have no TLS, where uk_sys_getpid() looks.
@@ -1093,6 +1097,66 @@ static int hl_ending_quiesce(struct hl_ending *e)
 	return 1;
 }
 
+/* Whether system call @nr holds its file open while it waits for it in
+ * generic code, off the host: an accept() with no connection pending, a
+ * read with nothing to read, a write with no room. Each of these waits
+ * ends when its thread is asked to leave (uk_thread_is_interrupted()),
+ * as a fatal signal asks, and survives being woken for nothing.
+ */
+static int hl_ending_waits(long nr)
+{
+	switch (nr) {
+	case SYS_accept:
+	case SYS_accept4:
+	case SYS_recvfrom:
+	case SYS_recvmsg:
+	case SYS_sendto:
+	case SYS_sendmsg:
+	case SYS_read:
+	case SYS_readv:
+	case SYS_write:
+	case SYS_writev:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
+/* Get the owner's siblings out of the calls that wait on a file. Ended
+ * where it waits, a thread keeps its reference to the file, which then is
+ * never closed: the host keeps a listening socket and its port, or a
+ * connection whose peer never sees it end. Asked to leave instead, the
+ * call unwinds and gives the reference back, and the thread stops on its
+ * way out (hl_ending_leave()). Only the calls of hl_ending_waits(): what
+ * else a thread may be blocked in is not known here, and a thread that
+ * lent its stack to a vfork() child must not be woken at all.
+ *
+ * Returns whether such a thread is still on its way out: it can run. One
+ * that blocks again where the request does not reach is ended where it
+ * is, as before.
+ */
+static int hl_ending_unwind(struct hl_ending *e)
+{
+	struct uk_thread *t;
+	int unwinding = 0;
+
+	uk_sched_foreach_thread(e->owner->sched, t) {
+		if (t == e->owner || uk_thread_is_exited(t) ||
+		    !(t->flags & UK_THREADF_UKTLS) ||
+		    uk_thread_uktls_var(t, hl_ending_call) != e->pid + 1)
+			continue;
+		if (!uk_thread_is_interrupted(t)) {
+			uk_thread_uktls_var(t, hl_ending_stop) = 1;
+			uk_thread_set_interrupted(t);
+			if (!uk_thread_is_runnable(t))
+				uk_thread_wake(t);
+		}
+		if (uk_thread_is_runnable(t))
+			unwinding = 1;
+	}
+	return unwinding;
+}
+
 /* The calling thread is about to end its siblings (see struct
  * hl_ending): it is on its scheduler, so it can wait for them to leave
  * the host. From here until it is done (hl_ending_drop()) none parks.
@@ -1119,6 +1183,11 @@ static void hl_ending_begin(int exits)
 	 * the guest to go idle for the host to complete it.
 	 */
 	uk_waitq_wait_event(&hl_ending_wq, !hl_ending_quiesce(e));
+	/* Yielding: these threads are runnable, and need no answer from the
+	 * host to leave (it is asked at once, hl_ending_refuse()).
+	 */
+	while (hl_ending_unwind(e))
+		uk_sched_yield();
 }
 
 /* exit_group() ends the caller's siblings and has no step that says so
@@ -1128,6 +1197,8 @@ static void hl_ending_begin(int exits)
  */
 static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
 {
+	long nr;
+
 	if (!(ctx->flags & UK_SYSCALL_ENTER_CTX_BINARY_SYSCALL))
 		return;
 	/* An execve() that succeeds does not return: the next call the
@@ -1152,8 +1223,9 @@ static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
 					    !hl_ending_find(pid, self));
 		}
 	}
-	if (_UK_EXECENV_REGS_GET(ctx->execenv, __syscall_rsyscall) ==
-	    SYS_exit_group)
+	nr = _UK_EXECENV_REGS_GET(ctx->execenv, __syscall_rsyscall);
+	hl_ending_call = hl_ending_waits(nr) ? hl_ending_pid() + 1 : 0;
+	if (nr == SYS_exit_group)
 		hl_ending_begin(1);
 }
 
@@ -1180,6 +1252,7 @@ static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 	/* First: a thread of the kernel's may have no TLS to look in. */
 	if (!(ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL))
 		return;
+	hl_ending_call = 0;
 	if (unlikely(hl_yield_due)) {
 		struct uk_thread *due = hl_yield_due;
 
