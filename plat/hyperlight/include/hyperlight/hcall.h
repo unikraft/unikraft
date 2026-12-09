@@ -320,13 +320,17 @@ int hl_hcall_int(const char *func_name,
 int hl_hcall_async_int(const char *name, const struct hl_param *params,
 		      int nparams, __s32 *result);
 
-/* Hostfs operations may park in an active pump. Boot/restore and
- * interrupt-disabled calls stay immediate, and hostfs itself keeps to
- * hl_hcall_int()/hl_hcall_vecbytes() on a mount whose host answers at once
- * (see hostfs_call_int()). Return 0 or a negative errno.
+/* Hostfs operations for a mount the host did not mark immediate. The host
+ * is asked at once, and the calling thread parks only if the answer is not
+ * ready yet (see hl_io_try_host()). Boot/restore, interrupt-disabled and
+ * exiting callers cannot park: for them a host that is not ready answers
+ * EAGAIN. Hostfs itself keeps to hl_hcall_int()/hl_hcall_vecbytes() on a
+ * mount whose host answers at once (see hostfs_call_int()). Return 0 or a
+ * negative errno.
  */
 int hl_hcall_fs_int(const char *name, const struct hl_param *params,
 		    int nparams, __s32 *out);
+
 int hl_hcall_fs_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len);
 
@@ -380,5 +384,19 @@ int hl_hcall_string(const char *func_name,
 int hl_hcall_vecbytes(const char *func_name,
 		      const struct hl_param *params, int nparams,
 		      __u8 *out_buf, __sz buf_sz, __sz *out_len);
+
+/**
+ * Call a host function that answers either with its result or with the ID
+ * of a request it keeps running: a Vec<u8> that is a 0 and the result, or
+ * a 2 and the ID (8 bytes, little endian).
+ *
+ * @param out_len  the result's length when it came at once
+ * @param pending  the request to wait for (never 0), or 0 when the result
+ *                 came at once
+ * @return         as hl_hcall_vecbytes()
+ */
+int hl_hcall_try(const char *func_name,
+		 const struct hl_param *params, int nparams,
+		 __u8 *out_buf, __sz buf_sz, __sz *out_len, __u64 *pending);
 
 #endif /* __HYPERLIGHT_HCALL_H__ */

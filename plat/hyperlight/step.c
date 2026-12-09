@@ -943,7 +943,8 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	return hl_async_await(wait, len);
 }
 
-static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
+static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len,
+			     int strip_tag)
 {
 	struct hl_async_wait *wait;
 
@@ -970,6 +971,7 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 		.id = id,
 		.out = out,
 		.cap = cap,
+		.strip_tag = strip_tag,
 #if HL_ENDING
 		.pid = hl_ending_pid(),
 #endif /* HL_ENDING */
@@ -1001,7 +1003,7 @@ int hl_hcall_async_int(const char *name, const struct hl_param *params,
 		if (len != 9)
 			return -EPROTO;
 		error = hl_async_wait_for(hl_async_u64(reply + 1), reply,
-					 sizeof(reply), &completed);
+					 sizeof(reply), &completed, 0);
 		if (error)
 			return -error;
 		len = completed;
@@ -1157,10 +1159,6 @@ static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
 
 uk_syscall_entertab_prio(hl_ending_enter, UK_PRIO_LATEST);
 
-/* On the way out of a system call a thread holds nothing: where one that
- * was caught by an ending stops. Before signals are delivered
- * (uk_signal_deliver()): it must not run a handler either.
- */
 static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 {
 	struct uk_thread *self = uk_thread_current();
@@ -1352,7 +1350,7 @@ static int hl_host_call(struct hlcall_hostcall *arg)
 		if (len != 9)
 			return EPROTO;
 		return hl_async_wait_for(hl_async_u64(hl_reply_buf + 1),
-					 hc.out, hc.out_cap, &arg->out_len);
+					 hc.out, hc.out_cap, &arg->out_len, 0);
 	}
 	arg->out_len = len;
 	if (len > hc.out_cap)
@@ -1447,22 +1445,20 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
 #endif
 }
 
-/* Boot, restore, and interrupt-disabled paths cannot wait for a future,
- * and neither can a thread that is exiting (see below).
- * In particular, do not turn a nested memory-management read into a yield.
- */
-static int hl_io_try_batch(const char *name, const struct hl_param *params,
-			   int nparams, __u8 *out, __u64 cap, __u64 *len,
-			   int socket)
-{
 #if CONFIG_LIBDEVFS
+/* Whether the calling thread can wait for a future. Boot, restore, and
+ * interrupt-disabled paths cannot, and neither can a thread that is
+ * exiting (see below). In particular, do not turn a nested
+ * memory-management read into a yield.
+ */
+static int hl_io_can_wait(void)
+{
 	if (hl_pump_active &&
 	    uk_thread_current() != hl_yield_thread &&
 	    uk_thread_current() != hl_pump_idle &&
 	    !uk_lcpu_irqs_disabled()) {
 		if (uk_thread_current()->sched)
-			return hl_async_enqueue(name, params, nparams, out, cap,
-						len, socket ? 2 : 1);
+			return 1;
 		/* An exiting thread runs its termination hooks after it has
 		 * left the scheduler (uk_sched_thread_terminate()), and the
 		 * last thread of a process closes its files there: a socket
@@ -1474,6 +1470,21 @@ static int hl_io_try_batch(const char *name, const struct hl_param *params,
 		 */
 		hl_async_flush();
 	}
+	return 0;
+}
+#endif /* CONFIG_LIBDEVFS */
+
+/* Queue the call for the next batch and wait for its reply. EAGAIN: make
+ * the call immediately instead.
+ */
+static int hl_io_try_batch(const char *name, const struct hl_param *params,
+			   int nparams, __u8 *out, __u64 cap, __u64 *len,
+			   int socket)
+{
+#if CONFIG_LIBDEVFS
+	if (hl_io_can_wait())
+		return hl_async_enqueue(name, params, nparams, out, cap, len,
+					socket ? 2 : 1);
 #else
 	(void)name; (void)params; (void)nparams;
 	(void)out; (void)cap; (void)len;
@@ -1482,12 +1493,65 @@ static int hl_io_try_batch(const char *name, const struct hl_param *params,
 	return EAGAIN;
 }
 
+/* Ask the host at once, and wait only if its answer is not ready.
+ *
+ * A filesystem call is answered by the embedder's code, which may be
+ * ready at once (memory, a local file) or take its time (a network). Only
+ * the host can tell, call by call, so it is asked through the function's
+ * "_try" twin: the result comes back in the same VM exit when it is ready,
+ * and otherwise the host keeps the operation running and names the request
+ * to wait for. A caller that is never made to wait pays no halt and holds
+ * no lock across a yield. EAGAIN: the caller cannot wait, and makes the
+ * plain call.
+ */
+static int hl_io_try_host(const char *name, const struct hl_param *params,
+			  int nparams, __u8 *out, __u64 cap, __u64 *len)
+{
+#if CONFIG_LIBDEVFS
+	char try_name[48];
+	__u64 id;
+	__sz got, n;
+
+	if (!hl_io_can_wait())
+		return EAGAIN;
+	/* As a wait would end before anything was sent */
+	if (uk_thread_is_interrupted(uk_thread_current()))
+		return EINTR;
+	if (hl_async_waiter_count >= 1024)
+		return ENOBUFS;
+	n = strlen(name);
+	if (n + sizeof("_try") > sizeof(try_name))
+		return EAGAIN;
+	memcpy(try_name, name, n);
+	memcpy(try_name + n, "_try", sizeof("_try"));
+	/* A cancellation this thread queued (its last wait was interrupted)
+	 * reaches the host before the call that follows it, as it would in
+	 * one batch.
+	 */
+	if (hl_cancel_count)
+		hl_async_flush();
+	if (hl_hcall_try(try_name, params, nparams, out, cap, &got, &id) < 0)
+		return EIO;
+	if (!id) {
+		*len = got;
+		return 0;
+	}
+	return hl_async_wait_for(id, out, cap, len, 1);
+#else
+	(void)name; (void)params; (void)nparams;
+	(void)out; (void)cap; (void)len;
+	return EAGAIN;
+#endif
+}
+
 static int hl_io_int(const char *name, const struct hl_param *params,
 		    int nparams, __s32 *out, int socket)
 {
 	__u8 bytes[4];
 	__u64 len;
-	int error = hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket);
+	int error = socket ?
+		hl_io_try_batch(name, params, nparams, bytes, sizeof(bytes), &len, socket) :
+		hl_io_try_host(name, params, nparams, bytes, sizeof(bytes), &len);
 
 	if (error == EAGAIN)
 		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
@@ -1504,7 +1568,9 @@ static int hl_io_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len, int socket)
 {
 	__u64 completed;
-	int error = hl_io_try_batch(name, params, nparams, out, cap, &completed, socket);
+	int error = socket ?
+		hl_io_try_batch(name, params, nparams, out, cap, &completed, socket) :
+		hl_io_try_host(name, params, nparams, out, cap, &completed);
 
 	if (error == EAGAIN)
 		return hl_hcall_vecbytes(name, params, nparams, out, cap, len) < 0 ? -EIO : 0;

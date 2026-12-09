@@ -263,6 +263,7 @@ struct hl_out {
 	void *buf;
 	__sz cap;
 	__sz len;
+	__u64 pending;	/* hl_take_try(): the request to wait for, or 0 */
 };
 
 static int hl_call(const char *func_name, __u8 ret_type,
@@ -370,6 +371,43 @@ static int hl_take_vecbytes(const struct hl_pc_result *result, struct hl_out *ou
 		memcpy(out->buf, result->data, result->len);
 	out->len = result->len;
 	return 0;
+}
+
+/* A reply that is either the result, behind a 0, or a 2 and the ID of the
+ * request the host has kept running (see hl_hcall_try()).
+ */
+static int hl_take_try(const struct hl_pc_result *result, struct hl_out *out)
+{
+	const __u8 *data = result->data;
+	int i;
+
+	if (result->tag != 9 || !result->len)
+		return -1;
+	if (data[0] == 2) {
+		if (result->len != 9)
+			return -1;
+		for (i = 8; i > 0; i--)
+			out->pending = out->pending << 8 | data[i];
+		return out->pending ? 0 : -1;
+	}
+	if (data[0] != 0 || result->len - 1 > out->cap)
+		return -1;
+	memcpy(out->buf, data + 1, result->len - 1);
+	out->len = result->len - 1;
+	return 0;
+}
+
+int hl_hcall_try(const char *func_name,
+		 const struct hl_param *params, int nparams,
+		 __u8 *out_buf, __sz buf_sz, __sz *out_len, __u64 *pending)
+{
+	struct hl_out o = { .buf = out_buf, .cap = buf_sz };
+	int rc = hl_call(func_name, HL_RT_VECBYTES, params, nparams,
+			 hl_take_try, &o);
+
+	*out_len = rc == 0 ? o.len : 0;
+	*pending = rc == 0 ? o.pending : 0;
+	return rc;
 }
 
 int hl_hcall_int(const char *func_name,
