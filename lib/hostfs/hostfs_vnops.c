@@ -94,8 +94,9 @@ static __u64 le_get(const __u8 *b, unsigned int n)
  * hostfs_mnt.immediate) is never parked on. Any other mount is served by
  * the embedder's code, which may take its time: there the call parks, so
  * the rest of the guest runs meanwhile, and the second hazard remains.
- * The price on an immediate mount: file I/O is no scheduling point, and
- * cannot be made one here, under vfscore's locks.
+ * On an immediate mount the call is no scheduling point, and cannot be one
+ * here, under vfscore's locks: the thread gives the others their turn on
+ * the way out of its system call instead (hl_hcall_yield_at_exit()).
  *
  * A rename or a link names two nodes, always of one mount: vfscore
  * answers EXDEV before it would reach here with two.
@@ -104,8 +105,10 @@ static int hostfs_call_int(const struct hostfs_node *np, const char *name,
 			   const struct hl_param *params, int nparams,
 			   __s32 *out)
 {
-	if (hostfs_immediate(np))
+	if (hostfs_immediate(np)) {
+		hl_hcall_yield_at_exit();
 		return hl_hcall_int(name, params, nparams, out) < 0 ? -EIO : 0;
+	}
 	return hl_hcall_fs_int(name, params, nparams, out);
 }
 
@@ -113,9 +116,11 @@ static int hostfs_call_vecbytes(const struct hostfs_node *np, const char *name,
 				const struct hl_param *params, int nparams,
 				__u8 *out, __sz cap, __sz *len)
 {
-	if (hostfs_immediate(np))
+	if (hostfs_immediate(np)) {
+		hl_hcall_yield_at_exit();
 		return hl_hcall_vecbytes(name, params, nparams, out, cap,
 					 len) < 0 ? -EIO : 0;
+	}
 	return hl_hcall_fs_vecbytes(name, params, nparams, out, cap, len);
 }
 

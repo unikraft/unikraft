@@ -331,6 +331,14 @@ int hl_hcall_async_int(const char *name, const struct hl_param *params,
 int hl_hcall_fs_int(const char *name, const struct hl_param *params,
 		    int nparams, __s32 *out);
 
+/* A file call answered at once kept the CPU: nothing else in the guest ran
+ * meanwhile, and a thread that only reads or writes files would never let
+ * another run. It cannot yield where it made the call, under the file
+ * layer's locks: a thread that has yielded can be ended as one that parked
+ * could, and would leave them held. So the caller says it owes a turn, and
+ * gives it on the way out of its system call, holding nothing.
+ */
+void hl_hcall_yield_at_exit(void);
 int hl_hcall_fs_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len);
 

@@ -1159,6 +1159,18 @@ static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
 
 uk_syscall_entertab_prio(hl_ending_enter, UK_PRIO_LATEST);
 
+/* The thread that owes the others a turn: see hl_hcall_yield_at_exit(). */
+static struct uk_thread *hl_yield_due;
+
+void hl_hcall_yield_at_exit(void)
+{
+	hl_yield_due = uk_thread_current();
+}
+
+/* On the way out of a system call a thread holds nothing: where one that
+ * was caught by an ending stops. Before signals are delivered
+ * (uk_signal_deliver()): it must not run a handler either.
+ */
 static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 {
 	struct uk_thread *self = uk_thread_current();
@@ -1168,6 +1180,13 @@ static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 	/* First: a thread of the kernel's may have no TLS to look in. */
 	if (!(ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL))
 		return;
+	if (unlikely(hl_yield_due)) {
+		struct uk_thread *due = hl_yield_due;
+
+		hl_yield_due = NULL;
+		if (due == self && self->sched && !uk_lcpu_irqs_disabled())
+			uk_sched_yield();
+	}
 	if (likely(!hl_endings && !hl_ending_stop))
 		return;
 	/* Its execve() failed after all: the others go on. */
@@ -1207,6 +1226,10 @@ static int hl_ending_execve(void *arg)
 
 POSIX_PROCESS_EXECVE_HANDLER(hl_ending_execve);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
+#else /* !HL_ENDING */
+void hl_hcall_yield_at_exit(void)
+{
+}
 #endif /* HL_ENDING */
 
 /* Wake only after socket/mount/clock restoration and never cancel an old ID
@@ -1428,6 +1451,10 @@ static int hlcall_register(struct uk_init_ctx *ictx __unused)
 }
 
 devfs_initcall(hlcall_register);
+#else /* !CONFIG_LIBDEVFS */
+void hl_hcall_yield_at_exit(void)
+{
+}
 #endif /* CONFIG_LIBDEVFS */
 
 void hl_hcall_interrupt_thread(struct uk_thread *thread)
@@ -1534,6 +1561,7 @@ static int hl_io_try_host(const char *name, const struct hl_param *params,
 		return EIO;
 	if (!id) {
 		*len = got;
+		hl_hcall_yield_at_exit();
 		return 0;
 	}
 	return hl_async_wait_for(id, out, cap, len, 1);
