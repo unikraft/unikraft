@@ -14,6 +14,12 @@ struct uk_syscall_exit_ctx {
 	struct ukarch_execenv *execenv;
 	unsigned long nested_depth;
 #define UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL		(1 << 0)
+/* Set by an exit handler: the program goes back to the context the
+ * execenv holds, all of it, registers a system call leaves as it found
+ * them included (rcx and the flags on x86_64): one that rt_sigreturn()
+ * set, which a signal handler interrupted at any instruction
+ */
+#define UK_SYSCALL_EXIT_CTX_LOAD			(1 << 1)
 	__u32 flags;
 };
 

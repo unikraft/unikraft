@@ -115,6 +115,16 @@ void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	t->tlsp = uk_lcpu_sysctx_get(execenv->sysctx, TLSP);
 #endif /* CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS */
+
+#if CONFIG_ARCH_X86_64
+	/* The way back from a system call (syscall.S) jumps to rcx, which
+	 * leaves rcx and the flags as the call left them: an exit handler
+	 * that set the whole context has it loaded instead, as by iretq.
+	 * arm64 goes back from its exception, which loads them all.
+	 */
+	if (unlikely(exit_ctx.flags & UK_SYSCALL_EXIT_CTX_LOAD))
+		ukarch_execenv_load((long)execenv);
+#endif /* CONFIG_ARCH_X86_64 */
 }
 
 #if CONFIG_LIBSYSCALL_SHIM_DEBUG_HANDLER

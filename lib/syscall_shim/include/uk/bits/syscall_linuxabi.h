@@ -26,6 +26,11 @@
 #define __syscall_rret0		RAX
 #define __syscall_rret1		RDX
 
+/* The length of the system call instruction (syscall), which __syscall_rip
+ * points past
+ */
+#define __syscall_insn_len	2
+
 #elif (defined __ARM_64__)
 #define __syscall_rip		ELR_EL1
 #define __syscall_rsyscall	X8
@@ -38,6 +43,11 @@
 
 #define __syscall_rret0		X0
 #define __syscall_rret1		X1
+
+/* The length of the system call instruction (svc), which __syscall_rip
+ * points past
+ */
+#define __syscall_insn_len	4
 
 #else
 #error "Missing register mappings for selected target architecture"
