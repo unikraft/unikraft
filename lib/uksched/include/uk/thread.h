@@ -180,6 +180,14 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
  *  signal that terminates the process).
  */
 #define UK_THREADF_INTERRUPT  (0x040)
+/*
+ *  With UK_THREADF_INTERRUPT: the request comes from a signal the thread
+ *  is to run a handler for, not from one that ends it.  Only a wait that a
+ *  handler may cut short, as it may on Linux (for a socket, a pipe, a
+ *  child, a deadline), ends early; a wait whose call must run to its end
+ *  (an operation the host has started) may tell the two apart and stay.
+ */
+#define UK_THREADF_INTERRUPT_SIGNAL  (0x080)
 
 #define uk_thread_is_exited(t)   ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t) (!uk_thread_is_exited(t) \
@@ -198,10 +206,29 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
 #define uk_thread_clear_queueable(t) \
 	do { (t)->flags &= ~UK_THREADF_QUEUEABLE; } while (0)
 #define uk_thread_is_interrupted(t) ((t)->flags & UK_THREADF_INTERRUPT)
-#define uk_thread_set_interrupted(t) \
-	do { (t)->flags |= UK_THREADF_INTERRUPT; } while (0)
-#define uk_thread_clear_interrupted(t) \
-	do { (t)->flags &= ~UK_THREADF_INTERRUPT; } while (0)
+/* The thread must leave: the request is not (or no longer) a handler's */
+#define uk_thread_is_interrupted_hard(t)				\
+	(((t)->flags & (UK_THREADF_INTERRUPT |				\
+			UK_THREADF_INTERRUPT_SIGNAL)) == UK_THREADF_INTERRUPT)
+#define uk_thread_is_interrupted_signal(t)				\
+	((t)->flags & UK_THREADF_INTERRUPT_SIGNAL)
+#define uk_thread_set_interrupted(t)					\
+	do {								\
+		(t)->flags = ((t)->flags | UK_THREADF_INTERRUPT) &	\
+			     ~UK_THREADF_INTERRUPT_SIGNAL;		\
+	} while (0)
+/* For a handler to run; a request to leave already made stands */
+#define uk_thread_set_interrupted_signal(t)				\
+	do {								\
+		if (!uk_thread_is_interrupted(t))			\
+			(t)->flags |= UK_THREADF_INTERRUPT |		\
+				      UK_THREADF_INTERRUPT_SIGNAL;	\
+	} while (0)
+#define uk_thread_clear_interrupted(t)					\
+	do {								\
+		(t)->flags &= ~(UK_THREADF_INTERRUPT |			\
+				UK_THREADF_INTERRUPT_SIGNAL);		\
+	} while (0)
 /* NOTE: Setting a thread as EXITED cannot be undone. */
 /* NOTE: Never change the EXIT flag manually. Trnasition to exit state reqiures
  * the terminate funcrtiomns to be called.
