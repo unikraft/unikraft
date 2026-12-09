@@ -83,15 +83,17 @@ static __u64 le_get(const __u8 *b, unsigned int n)
  * vfs_read(), the directory's in a lookup), and with a cooperative
  * scheduler those locks are free of contention only as long as no holder
  * sleeps. A holder parked on the host breaks two things. A process that
- * exits ends its other threads where they stand, so one parked here keeps
- * its vnode locked for good, for every process. And the last thread of a
- * process closes its files after it has left the scheduler: it cannot
- * wait for a vnode another thread is parked on, and asserts.
+ * exits ends its other threads where they stand, and one ended parked here
+ * would keep its vnode locked for good, for every process: the platform
+ * has such a thread leave its call first (struct hl_ending, step.c). And
+ * the last thread of a process closes its files after it has left the
+ * scheduler: it cannot wait for a vnode a thread of another process is
+ * parked on, and asserts.
  *
  * So a mount whose host answers at once (a host directory, see
  * hostfs_mnt.immediate) is never parked on. Any other mount is served by
  * the embedder's code, which may take its time: there the call parks, so
- * the rest of the guest runs meanwhile, and both hazards above remain.
+ * the rest of the guest runs meanwhile, and the second hazard remains.
  * The price on an immediate mount: file I/O is no scheduling point, and
  * cannot be made one here, under vfscore's locks.
  *

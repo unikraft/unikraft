@@ -22,6 +22,16 @@
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
 #include <uk/thread.h>
+#if CONFIG_LIBDEVFS && CONFIG_LIBPOSIX_PROCESS_MULTITHREADING && \
+	CONFIG_LIBSYSCALL_SHIM_HANDLER
+#include <uk/prio.h>
+#include <uk/process.h>
+#include <uk/syscall.h>
+#include <uk/wait.h>
+#define HL_ENDING 1
+#else
+#define HL_ENDING 0
+#endif
 #if CONFIG_LIBDEVFS
 #include <vfscore/uio.h>
 #include <devfs/device.h>
@@ -504,6 +514,9 @@ struct hl_async_wait {
 	int strip_tag;
 	int must_submit;
 	int uninterruptible;
+#if HL_ENDING
+	int pid;	/* the waiting thread's process; < 0: none */
+#endif
 };
 
 static struct hl_async_wait *hl_async_waiters;
@@ -539,6 +552,93 @@ static void hl_async_unqueue(struct hl_async_wait *wait)
 	}
 }
 
+#if HL_ENDING
+/* A process that is ending its other threads: one of its threads called
+ * exit_group(), or execve() and the new image is loaded.
+ *
+ * Those threads are ended where they stand (pprocess_exit(),
+ * pprocess_cleanup()), and one parked on the host stands inside a call
+ * that generic code made holding a lock: a socket's file lock around
+ * hostsock, a vnode's around hostfs, a stream's around a console read.
+ * Ended there, it keeps the lock for good, for every process that shares
+ * the object. So before the owner goes on to end them, its siblings leave
+ * the host: the waits that can be are completed with EINTR, the owner
+ * waits until none is parked, and until it is done none of them parks
+ * again (hl_ending_refuse()). A sibling that was found parked, or made to
+ * fail this way, does not go back to the program, which could only call
+ * again: it stops on its way out of the system call, where it holds
+ * nothing.
+ *
+ * A fatal signal needs none of this: it interrupts the threads and waits
+ * for them itself (uk_sigact_term()).
+ */
+struct hl_ending {
+	struct hl_ending *next;
+	struct uk_thread *owner;
+	int pid;
+	/* exit_group(): the process ends, whatever happens.  Not so
+	 * execve(): a handler of its event may yet fail it, and every
+	 * thread goes on.
+	 */
+	int exits;
+};
+
+static struct hl_ending *hl_endings;
+/* Woken when a wait is gone, and when an ending is. */
+static DEFINE_WAIT_QUEUE(hl_ending_wq);
+/* This thread was caught by an ending: it stops at its syscall exit. */
+static __thread int hl_ending_stop;
+
+/* The calling thread's process, or < 0 for none. A thread of the kernel's
+ * may have no TLS, where uk_sys_getpid() looks.
+ */
+static int hl_ending_pid(void)
+{
+	if (!(uk_thread_current()->flags & UK_THREADF_UKTLS))
+		return -1;
+	return uk_sys_getpid();
+}
+
+/* The ending of @pid that @self is on the wrong side of. */
+static struct hl_ending *hl_ending_find(int pid, struct uk_thread *self)
+{
+	struct hl_ending *e;
+
+	if (pid < 0)
+		return NULL;
+	for (e = hl_endings; e; e = e->next)
+		if (e->pid == pid && e->owner != self)
+			return e;
+	return NULL;
+}
+
+/* Whether the calling thread must not park: its process is ending it. */
+static int hl_ending_refuse(void)
+{
+	return unlikely(hl_endings) &&
+	       hl_ending_find(hl_ending_pid(), uk_thread_current());
+}
+
+/* @owner is done ending its process, one way or the other. */
+static void hl_ending_drop(struct uk_thread *owner)
+{
+	struct hl_ending **link = &hl_endings, *e;
+	int dropped = 0;
+
+	while ((e = *link)) {
+		if (e->owner != owner) {
+			link = &e->next;
+			continue;
+		}
+		*link = e->next;
+		uk_free(uk_alloc_get_default(), e);
+		dropped = 1;
+	}
+	if (dropped)
+		uk_waitq_wake_up(&hl_ending_wq);
+}
+#endif /* HL_ENDING */
+
 static void hl_async_remove(struct hl_async_wait *wait)
 {
 	struct hl_async_wait **link = &hl_async_waiters;
@@ -551,6 +651,10 @@ static void hl_async_remove(struct hl_async_wait *wait)
 		*link = wait->next;
 	hl_async_waiter_count--;
 	uk_free(uk_alloc_get_default(), wait);
+#if HL_ENDING
+	if (unlikely(hl_endings))
+		uk_waitq_wake_up(&hl_ending_wq);
+#endif /* HL_ENDING */
 }
 
 static void hl_async_cancel(__u64 id)
@@ -584,6 +688,10 @@ static void hl_async_thread_term(struct uk_thread *thread)
 		}
 		w = next;
 	}
+#if HL_ENDING
+	if (unlikely(hl_endings))
+		hl_ending_drop(thread);
+#endif /* HL_ENDING */
 }
 
 UK_THREAD_INIT_PRIO_FLAGS(0, hl_async_thread_term, 0, 0);
@@ -778,6 +886,15 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 	__u8 *record;
 
 	hl_hcall_prepare(params, nparams, out, cap);
+#if HL_ENDING
+	/* Not parked, it is asked at once, as before there was parking; what
+	 * is queued goes first, to keep the order the host sees.
+	 */
+	if (hl_ending_refuse()) {
+		hl_async_flush();
+		return EAGAIN;
+	}
+#endif /* HL_ENDING */
 	if (hl_async_waiter_count >= 1024)
 		return ENOBUFS;
 	if (hl_batch_count == HL_ASYNC_BATCH_COUNT ||
@@ -813,6 +930,9 @@ static int hl_async_enqueue(const char *name, const struct hl_param *params,
 		.must_submit = !strcmp(name, "net_close"),
 		.uninterruptible = !strcmp(name, "HostWrite") ||
 				   !strcmp(name, "HostWriteErr"),
+#if HL_ENDING
+		.pid = hl_ending_pid(),
+#endif /* HL_ENDING */
 	};
 	hl_async_put_u32(record, bytes);
 	hl_async_put_u32(record + 4, control);
@@ -829,6 +949,16 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 
 	if (!id)
 		return EPROTO;
+#if HL_ENDING
+	/* The host has the call and its answer is not ready: this cannot
+	 * wait for it, and there is no asking at once.
+	 */
+	if (hl_ending_refuse()) {
+		hl_async_cancel(id);
+		hl_ending_stop = 1;
+		return EINTR;
+	}
+#endif /* HL_ENDING */
 	wait = uk_malloc(uk_alloc_get_default(), sizeof(*wait));
 	if (!wait) {
 		hl_async_cancel(id);
@@ -840,6 +970,9 @@ static int hl_async_wait_for(__u64 id, __u8 *out, __u64 cap, __u64 *len)
 		.id = id,
 		.out = out,
 		.cap = cap,
+#if HL_ENDING
+		.pid = hl_ending_pid(),
+#endif /* HL_ENDING */
 	};
 	hl_async_waiters = wait;
 	hl_async_waiter_count++;
@@ -898,6 +1031,185 @@ static void hl_async_finish(struct hl_async_wait *wait, const __u8 *reply,
 	wait->done = 1;
 	uk_thread_wake(wait->thread);
 }
+
+/* Complete @wait, which is not done, with EINTR: its thread leaves the call. */
+static void hl_async_interrupt(struct hl_async_wait *wait)
+{
+	if (wait->queued_len)
+		hl_async_unqueue(wait);
+	hl_async_cancel(wait->id);
+	wait->id = 0;
+	wait->error = EINTR;
+	wait->len = 0;
+	wait->done = 1;
+	uk_thread_wake(wait->thread);
+}
+
+#if HL_ENDING
+/* Get the owner's siblings out of the host. Returns whether one is still
+ * in a wait: interrupted, it has yet to run and drop it; or its wait is
+ * one that cannot be interrupted, and completes on its own.
+ */
+static int hl_ending_quiesce(struct hl_ending *e)
+{
+	struct hl_async_wait *w;
+	int parked = 0, queued = 0;
+
+	for (w = hl_async_waiters; w; w = w->next) {
+		/* A wait of a thread that is exiting (it left its scheduler
+		 * and cannot be woken) is not one to wait for: its thread
+		 * ends by itself, where it stands or not.
+		 */
+		if (w->pid != e->pid || w->thread == e->owner ||
+		    !w->thread->sched)
+			continue;
+		parked = 1;
+		if (w->queued_len && (w->must_submit || w->uninterruptible))
+			queued = 1;
+	}
+	if (!parked)
+		return 0;
+	/* As when a thread is ended (hl_async_thread_term()): a close must
+	 * reach the host, and so must a call that cannot be interrupted,
+	 * which is waited for. Any other call not yet submitted is dropped
+	 * with its wait below, and the host never hears of it.
+	 */
+	if (queued)
+		hl_async_flush();
+	for (w = hl_async_waiters; w; w = w->next) {
+		if (w->pid != e->pid || w->thread == e->owner ||
+		    !w->thread->sched)
+			continue;
+		/* Also one whose call completes on its own: back in the
+		 * program it could call again and again, each call now
+		 * answered at once, and never let the owner run.
+		 */
+		uk_thread_uktls_var(w->thread, hl_ending_stop) = 1;
+		if (!w->done && !w->uninterruptible)
+			hl_async_interrupt(w);
+	}
+	return 1;
+}
+
+/* The calling thread is about to end its siblings (see struct
+ * hl_ending): it is on its scheduler, so it can wait for them to leave
+ * the host. From here until it is done (hl_ending_drop()) none parks.
+ */
+static void hl_ending_begin(int exits)
+{
+	struct hl_ending *e;
+	int pid = hl_ending_pid();
+
+	if (pid < 0)
+		return;
+	e = uk_malloc(uk_alloc_get_default(), sizeof(*e));
+	/* Without memory the threads are ended where they stand. */
+	if (unlikely(!e))
+		return;
+	*e = (struct hl_ending) {
+		.next = hl_endings,
+		.owner = uk_thread_current(),
+		.pid = pid,
+		.exits = exits,
+	};
+	hl_endings = e;
+	/* Blocked, not yielding: a wait that cannot be interrupted needs
+	 * the guest to go idle for the host to complete it.
+	 */
+	uk_waitq_wait_event(&hl_ending_wq, !hl_ending_quiesce(e));
+}
+
+/* exit_group() ends the caller's siblings and has no step that says so
+ * before it does: caught on the way into the call, where the caller
+ * holds nothing. Only a call from the program counts: the registers of
+ * one made by the kernel do not say which it is.
+ */
+static void hl_ending_enter(struct uk_syscall_enter_ctx *ctx)
+{
+	if (!(ctx->flags & UK_SYSCALL_ENTER_CTX_BINARY_SYSCALL))
+		return;
+	/* An execve() that succeeds does not return: the next call the
+	 * thread makes is the new program's.
+	 */
+	if (unlikely(hl_endings)) {
+		struct uk_thread *self = uk_thread_current();
+		int pid = hl_ending_pid();
+		struct hl_ending *e;
+
+		hl_ending_drop(self);
+		/* A sibling of an ending process starts no new system call
+		 * while the owner waits: execve() has already seen that no
+		 * thread lends its stack to a vfork() child, and a vfork()
+		 * begun now would have the lender ended under its child.
+		 * Nothing is held here, so this is a safe place to stop.
+		 */
+		while ((e = hl_ending_find(pid, self))) {
+			if (e->exits)
+				uk_sched_thread_exit();
+			uk_waitq_wait_event(&hl_ending_wq,
+					    !hl_ending_find(pid, self));
+		}
+	}
+	if (_UK_EXECENV_REGS_GET(ctx->execenv, __syscall_rsyscall) ==
+	    SYS_exit_group)
+		hl_ending_begin(1);
+}
+
+uk_syscall_entertab_prio(hl_ending_enter, UK_PRIO_LATEST);
+
+/* On the way out of a system call a thread holds nothing: where one that
+ * was caught by an ending stops. Before signals are delivered
+ * (uk_signal_deliver()): it must not run a handler either.
+ */
+static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
+{
+	struct uk_thread *self = uk_thread_current();
+	struct hl_ending *e;
+	int pid;
+
+	/* First: a thread of the kernel's may have no TLS to look in. */
+	if (!(ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL))
+		return;
+	if (likely(!hl_endings && !hl_ending_stop))
+		return;
+	/* Its execve() failed after all: the others go on. */
+	hl_ending_drop(self);
+	if (!hl_ending_stop)
+		return;
+	pid = hl_ending_pid();
+	while ((e = hl_ending_find(pid, self))) {
+		/* As if it had called exit(): that also gives back a stack
+		 * it runs on as a vfork child, which the owner waits for
+		 * (pprocess_wait_vfork()).
+		 */
+		if (e->exits)
+			uk_sched_thread_exit();
+		uk_waitq_wait_event(&hl_ending_wq,
+				    !hl_ending_find(pid, self));
+	}
+	hl_ending_stop = 0;
+}
+
+uk_syscall_exittab_prio(hl_ending_leave, UK_PRIO_EARLIEST);
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE
+/* execve() ends the caller's siblings once the new image is loaded, right
+ * after this event: an execve() that fails before, as each try of a
+ * search along PATH does, disturbs nobody. The event is also raised for
+ * the first thread of a new process, by its creator: that ends nothing.
+ */
+static int hl_ending_execve(void *arg)
+{
+	struct posix_process_execve_event_data *data = arg;
+
+	if (data->thread == uk_thread_current())
+		hl_ending_begin(0);
+	return UK_EVENT_HANDLED_CONT;
+}
+
+POSIX_PROCESS_EXECVE_HANDLER(hl_ending_execve);
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
+#endif /* HL_ENDING */
 
 /* Wake only after socket/mount/clock restoration and never cancel an old ID
  * against the new host's request namespace.
@@ -1128,14 +1440,7 @@ void hl_hcall_interrupt_thread(struct uk_thread *thread)
 	for (wait = hl_async_waiters; wait; wait = wait->next) {
 		if (wait->thread != thread || wait->done)
 			continue;
-		if (wait->queued_len)
-			hl_async_unqueue(wait);
-		hl_async_cancel(wait->id);
-		wait->id = 0;
-		wait->error = EINTR;
-		wait->len = 0;
-		wait->done = 1;
-		uk_thread_wake(thread);
+		hl_async_interrupt(wait);
 	}
 #else
 	(void)thread;
@@ -1237,8 +1542,18 @@ int hl_hcall_console_try(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len)
 {
 	__u64 completed;
-	int error = hl_io_try_batch(name, params, nparams, out, cap, &completed, 2);
+	int error;
 
+#if HL_ENDING
+	/* Asked at once, a read of the console would hold the whole guest
+	 * until there is input.
+	 */
+	if (hl_ending_refuse()) {
+		hl_ending_stop = 1;
+		return EINTR;
+	}
+#endif /* HL_ENDING */
+	error = hl_io_try_batch(name, params, nparams, out, cap, &completed, 2);
 	if (!error)
 		*len = completed;
 	return error;
