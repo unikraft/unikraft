@@ -58,7 +58,7 @@
 /* Every hostfs mount, in mount order. */
 static UK_LIST_HEAD(hostfs_mnts);
 
-struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, int immediate)
+struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, const char *opts)
 {
 	struct hostfs_mnt *m;
 
@@ -75,7 +75,8 @@ struct hostfs_mnt *hostfs_mnt_add(struct mount *mp, int idx, int immediate)
 	m->idx = idx;
 	m->stale_rc = 0;
 	m->dead = 0;
-	m->immediate = immediate;
+	m->immediate = hostfs_opt(opts, HOSTFS_OPT_IMMEDIATE);
+	m->map = hostfs_opt(opts, HOSTFS_OPT_MAP) && hostfs_map_mount();
 	uk_list_add_tail(&m->list, &hostfs_mnts);
 	return m;
 }
@@ -258,7 +259,10 @@ void hostfs_resume_list(const char *mounts, __sz mounts_len)
 				 * no call is in flight here: it can follow
 				 * the new host where the mount stands.
 				 */
-				m->immediate = hostfs_opt_immediate(w->opts);
+				m->immediate = hostfs_opt(w->opts,
+						   HOSTFS_OPT_IMMEDIATE);
+				m->map = hostfs_opt(w->opts, HOSTFS_OPT_MAP) &&
+					 hostfs_map_mount();
 				w->satisfied = 1;
 				continue;
 			}

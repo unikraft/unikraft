@@ -220,6 +220,7 @@ hostfs_lookup(struct vnode *dvp, const char *name, struct vnode **vpp)
 	np->hf_type = is_dir ? VDIR : VREG;
 	np->hf_mount_idx = dnp->hf_mount_idx;
 	np->hf_mnt = dnp->hf_mnt;
+	hostfs_map_node_init(np);
 
 	/* Allocate a vnode via the VFS layer. Use a monotonic counter
 	 * as inode number since hostfs has no real inodes. */
@@ -302,8 +303,35 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 {
 	struct hostfs_node *np = vp->v_data;
 
+	/* Only a small read is served from a mapping, or counts toward
+	 * making one: see HOSTFS_MAP_READ_MAX.
+	 */
+	const int small = uio->uio_resid <= HOSTFS_MAP_READ_MAX;
+	int mapped = 0, grew = 0;
+
 	if (hostfs_stale(np))
 		return ESTALE;
+
+	/* What the file's mapping holds is copied from it.  The host serves
+	 * the rest: a file not mapped (yet), and whatever lies at or past
+	 * the size the host recorded for a mapped one, which only it can
+	 * tell from the end of the file.
+	 */
+	if (small) {
+		const __sz asked = uio->uio_resid;
+
+		hostfs_map_read(np, uio);
+		/* A copy is no scheduling point either, and a thread that
+		 * only reads mapped files makes no call that would be one:
+		 * it owes the others their turn as after a call answered at
+		 * once (see hostfs_call_int()).
+		 */
+		if ((__sz)uio->uio_resid != asked)
+			hl_hcall_yield_at_exit();
+		if (uio->uio_resid == 0)
+			return 0;
+		mapped = np->hf_map_slot >= 0;
+	}
 
 	HOSTFS_IO_BUFFER(buf);
 	while (uio->uio_resid > 0) {
@@ -311,6 +339,9 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 
 		if (want > hostfs_io.chunk)
 			want = hostfs_io.chunk;
+
+		if (small)
+			hostfs_map_consider(np);
 
 		struct hl_param p[4];
 
@@ -343,6 +374,7 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 
 		if (got == 0)
 			break; /* EOF */
+		grew = 1;
 
 		/* Copy data to the uio buffers. */
 		size_t remaining = got;
@@ -373,6 +405,14 @@ hostfs_read(struct vnode *vp __unused, struct vfscore_file *fp __unused,
 		if (got < want)
 			break; /* EOF (short read) */
 	}
+
+	/* The host had bytes past the size it recorded for the mapping: the
+	 * file grew behind it (another mount of the same directory wrote, or
+	 * the host).  Have the record brought up to date, so the next read
+	 * of them is a copy.  A read that only found the end changes nothing.
+	 */
+	if (grew && mapped && np->hf_map_slot >= 0)
+		(void)hostfs_map_refresh(np, (__u64)uio->uio_offset);
 
 	return 0;
 }
@@ -917,15 +957,34 @@ static int
 hostfs_inactive(struct vnode *vp)
 {
 	if (vp->v_data) {
+		hostfs_map_drop(vp->v_data);
 		free(vp->v_data);
 		vp->v_data = NULL;
 	}
 	return 0;
 }
 
+/* ── open ─────────────────────────────────────────────────────────── */
+
+/*
+ * An open of a file that is mapped checks the mapping is still of the file
+ * its path names: something on the host may have put another file there (an
+ * editor's rename over it), and a program that opens the path again means
+ * that one.  One host call, on a file that saves many.
+ */
+static int
+hostfs_open(struct vfscore_file *fp)
+{
+	struct vnode *vp = fp->f_dentry->d_vnode;
+	struct hostfs_node *np = vp->v_data;
+
+	if (np && np->hf_map_slot >= 0 && !hostfs_stale(np))
+		(void)hostfs_map_refresh(np, 0);
+	return 0;
+}
+
 /* ── Stubs ────────────────────────────────────────────────────────── */
 
-#define hostfs_open      ((vnop_open_t)vfscore_vop_nullop)
 #define hostfs_close     ((vnop_close_t)vfscore_vop_nullop)
 #define hostfs_seek      ((vnop_seek_t)vfscore_vop_nullop)
 #define hostfs_ioctl     ((vnop_ioctl_t)vfscore_vop_einval)

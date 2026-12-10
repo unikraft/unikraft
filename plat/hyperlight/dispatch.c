@@ -52,6 +52,11 @@
 #include <hyperlight/time.h>
 #include <hyperlight/transport.h>
 
+#ifdef CONFIG_LIBHOSTFS
+/* Drop every file hostfs mapped from the host.  Defined in lib/hostfs. */
+extern void hostfs_map_reset(void);
+#endif /* CONFIG_LIBHOSTFS */
+
 /* Correlation ID of the guest function call in flight, 0 if none. */
 static __u32 g_call_cid;
 
@@ -343,6 +348,21 @@ hyperlight_dispatch_inner(void)
 		hyperlight_dispatch_push_refused_result();
 		return;
 	}
+
+#ifdef CONFIG_LIBHOSTFS
+	/*
+	 * The host is about to take a snapshot, which keeps a copy of every
+	 * page the guest has mapped: give up the files hostfs has mapped
+	 * from the host first, so none of their pages are frozen into the
+	 * snapshot, or into this guest, which carries on from it.  No guest
+	 * thread runs for this, and no host call is made.
+	 */
+	if (hl_pc_name_is(&call, "hostfs_unmap")) {
+		hostfs_map_reset();
+		hyperlight_dispatch_push_empty_result();
+		return;
+	}
+#endif /* CONFIG_LIBHOSTFS */
 
 	/*
 	 * Bring the environment up to date ahead of a named call: after a

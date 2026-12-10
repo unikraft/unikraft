@@ -55,6 +55,8 @@
  * Defined in lib/hostfs.
  */
 extern void hostfs_resume(void);
+/* Drop every file mapping: the host's window starts empty. */
+extern void hostfs_map_reset(void);
 extern void hostfs_resume_list(const char *mounts, __sz mounts_len);
 #endif /* CONFIG_LIBHOSTFS */
 
@@ -1945,6 +1947,13 @@ static void hl_resume(void)
 
 	hl_async_init();
 	hl_restores++;
+#ifdef CONFIG_LIBHOSTFS
+	/* Before the mounts are reconciled: a mount that comes off closes
+	 * its files, which would give their mappings back to a host that
+	 * never made them.
+	 */
+	hostfs_map_reset();
+#endif /* CONFIG_LIBHOSTFS */
 #if CONFIG_LIBUKRANDOM
 	rc = uk_random_reseed();
 	if (unlikely(rc))
