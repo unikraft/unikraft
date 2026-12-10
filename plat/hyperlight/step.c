@@ -1248,6 +1248,15 @@ void hl_hcall_yield_at_exit(void)
 	hl_yield_due = uk_thread_current();
 }
 
+/* The thread that owes the host one: see hl_hcall_host_turn_at_exit(). */
+static struct uk_thread *hl_host_turn_due;
+#define HL_HOST_TURN_NS 50000
+
+void hl_hcall_host_turn_at_exit(void)
+{
+	hl_host_turn_due = uk_thread_current();
+}
+
 /* On the way out of a system call a thread holds nothing: where one that
  * was caught by an ending stops. Before signals are delivered
  * (uk_signal_deliver()): it must not run a handler either.
@@ -1268,6 +1277,18 @@ static void hl_ending_leave(struct uk_syscall_exit_ctx *ctx)
 		hl_yield_due = NULL;
 		if (due == self && self->sched && !uk_lcpu_irqs_disabled())
 			uk_sched_yield();
+	}
+	if (unlikely(hl_host_turn_due)) {
+		struct uk_thread *due = hl_host_turn_due;
+
+		hl_host_turn_due = NULL;
+		/* Asleep, this thread leaves the guest with nothing to run
+		 * (or the others soon do): it halts, and the entry ends.
+		 * For long enough that the idle loop finds it still asleep,
+		 * and no longer: the host comes back when the time is up.
+		 */
+		if (due == self && self->sched && !uk_lcpu_irqs_disabled())
+			uk_sched_thread_sleep(HL_HOST_TURN_NS);
 	}
 	if (likely(!hl_endings && !hl_ending_stop))
 		return;
@@ -1310,6 +1331,10 @@ POSIX_PROCESS_EXECVE_HANDLER(hl_ending_execve);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
 #else /* !HL_ENDING */
 void hl_hcall_yield_at_exit(void)
+{
+}
+
+void hl_hcall_host_turn_at_exit(void)
 {
 }
 #endif /* HL_ENDING */
@@ -1535,6 +1560,10 @@ static int hlcall_register(struct uk_init_ctx *ictx __unused)
 devfs_initcall(hlcall_register);
 #else /* !CONFIG_LIBDEVFS */
 void hl_hcall_yield_at_exit(void)
+{
+}
+
+void hl_hcall_host_turn_at_exit(void)
 {
 }
 #endif /* CONFIG_LIBDEVFS */

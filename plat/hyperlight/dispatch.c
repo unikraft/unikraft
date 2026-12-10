@@ -264,6 +264,12 @@ static int hyperlight_dispatch_buf_init(struct uk_init_ctx *ictx __unused)
 }
 uk_late_initcall(hyperlight_dispatch_buf_init, 0x0);
 
+/* Entries the host has made since boot.  What the host can only do between
+ * two of them (give the sandbox a memory region) cannot have happened
+ * while this stands still: see hostfs_map_consider().
+ */
+__u64 hyperlight_dispatch_entries;
+
 void __attribute__((used))
 hyperlight_dispatch_inner(void)
 {
@@ -272,6 +278,8 @@ hyperlight_dispatch_inner(void)
 	__u32 cid;
 	__u64 control_len;
 	struct hl_pc_call call;
+
+	hyperlight_dispatch_entries++;
 
 	/* Taken off H2G even without a buffer to copy it to, so the next
 	 * entry finds its own message; answered whenever its ID is known,

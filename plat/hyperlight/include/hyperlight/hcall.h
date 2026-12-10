@@ -339,6 +339,14 @@ int hl_hcall_fs_int(const char *name, const struct hl_param *params,
  * gives it on the way out of its system call, holding nothing.
  */
 void hl_hcall_yield_at_exit(void);
+
+/* The caller needs something the host can only do between two entries (it
+ * gives the sandbox a memory region then): on the way out of its system
+ * call, holding nothing, the thread sleeps for a moment, so that the guest
+ * halts and the entry ends.  Where a thread cannot sleep this does nothing,
+ * and the caller finds out at the next entry there happens to be.
+ */
+void hl_hcall_host_turn_at_exit(void);
 int hl_hcall_fs_vecbytes(const char *name, const struct hl_param *params,
 			 int nparams, void *out, __sz cap, __sz *len);
 
