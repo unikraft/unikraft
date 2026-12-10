@@ -94,4 +94,10 @@ config LIBPOSIX_PROCESS_SIGNALFD
 config LIBPOSIX_PROCESS_DEBUG
 	bool "Enable debug messages"
 
+config LIBPOSIX_PROCESS_TEST
+	bool "Enable unit tests"
+	depends on LIBPOSIX_PROCESS_SIGNAL
+	select LIBUKTEST
+	select LIBSYSCALL_SHIM
+
 endif
