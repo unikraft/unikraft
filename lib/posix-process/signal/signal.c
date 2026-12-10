@@ -43,6 +43,8 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 		return -EAGAIN;
 
 	signum = sig->siginfo.si_signo;
+	/* Signal 0 has no queue (list_head[0] is never initialized) */
+	UK_ASSERT(signum > 0);
 
 	if (pthread) {
 		/* Standard signals can be queued once */
@@ -235,6 +237,10 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 			if (!signal_check_perm(pproc))
 				continue;
 
+			/* signum == 0: permission check only */
+			if (!signum)
+				continue;
+
 			if (pprocess_signal_should_drop(pproc, signum))
 				continue;
 
@@ -287,6 +293,10 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 
 	pproc = tid2pprocess(tid);
 	UK_ASSERT(pproc);
+
+	/* signum == 0: thread existence check only, nothing to send */
+	if (!signum)
+		return 0;
 
 	sig = uk_signal_alloc(pthread->_a);
 	if (unlikely(!sig)) {
