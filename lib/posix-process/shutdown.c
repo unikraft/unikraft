@@ -32,6 +32,23 @@ static inline void force_kill(struct posix_process *pproc)
 	pprocess_exit(pproc, POSIX_PROCESS_KILLED, SIGKILL);
 }
 
+/* Without LIBUKBOOT_MAINTHREAD, main() runs on the boot thread (PID 1).
+ * Mark PID 1 exited instead of signaling it or overwriting ctx->exit_code.
+ */
+static inline int shutdown_self_init(struct posix_process *pproc_init,
+				     struct uk_term_ctx *ctx)
+{
+	struct posix_thread *pt = uk_pthread_current();
+
+	if (!pt || pt->process != pproc_init)
+		return 0;
+
+	if (pproc_init->state == POSIX_PROCESS_RUNNING)
+		pprocess_exit(pproc_init, POSIX_PROCESS_EXITED,
+			      ctx->exit_code);
+	return 1;
+}
+
 /* We can enter this path if UK_PID_INIT returns, or
  * while it's still running via the shutdown signal.
  */
@@ -40,7 +57,7 @@ static inline void force_kill(struct posix_process *pproc)
  * send a signal and block until it terminates. Once the application
  * is terminated, kill any remaining processes.
  */
-static void pprocess_system_shutdown(struct uk_term_ctx *ctx __unused)
+static void pprocess_system_shutdown(struct uk_term_ctx *ctx)
 {
 	struct posix_process *pproc_init;
 	struct posix_process *pproc;
@@ -59,7 +76,7 @@ static void pprocess_system_shutdown(struct uk_term_ctx *ctx __unused)
 	 * terminated by an exit syscall or a signal. Propagate its exit
 	 * status.
 	 */
-	if (pproc_init) {
+	if (pproc_init && !shutdown_self_init(pproc_init, ctx)) {
 		if (pproc_init->state == POSIX_PROCESS_RUNNING) {
 			rc = pprocess_signal_send(pproc_init, SIGTERM, NULL);
 			if (unlikely(rc))
@@ -97,7 +114,7 @@ static void pprocess_system_shutdown(struct uk_term_ctx *ctx)
 	 * terminated by an exit syscall or by signal. Propagate its
 	 * exit status.
 	 */
-	if (pproc_init) {
+	if (pproc_init && !shutdown_self_init(pproc_init, ctx)) {
 		if (pproc_init->state == POSIX_PROCESS_RUNNING)
 			ctx->exit_code = 0x80 | SIGKILL;
 		else

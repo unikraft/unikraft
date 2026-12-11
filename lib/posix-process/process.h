@@ -171,6 +171,17 @@ void pprocess_exit(struct posix_process *process,
 		   int exit_status);
 
 /**
+ * INTERNAL. Check that terminating a process does not kill the boot thread
+ *
+ * Without LIBUKBOOT_MAINTHREAD, PID 1 runs on the boot thread, so exiting
+ * it via uk_sched_thread_exit() leaves uk_boot_entry() unable to run
+ * shutdown handlers. Crash loudly instead of hanging.
+ *
+ * @param pprocess  The terminating process.
+ */
+void pprocess_check_exit_mainthread(struct posix_process *pprocess);
+
+/**
  * INTERNAL. Release pthread
  *
  * Releases thread resources.
