@@ -43,8 +43,8 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 		return -EAGAIN;
 
 	signum = sig->siginfo.si_signo;
-	/* Signal 0 has no queue (list_head[0] is never initialized) */
-	UK_ASSERT(signum > 0);
+	/* Only valid signals have a queue (list_head[0] is unused) */
+	UK_ASSERT(IS_VALID(signum));
 
 	if (pthread) {
 		/* Standard signals can be queued once */
@@ -286,6 +286,9 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 	struct posix_process *pproc;
 	struct uk_signal *sig;
 	int rc;
+
+	if (unlikely(signum != 0 && !IS_VALID(signum)))
+		return -EINVAL;
 
 	pthread = tid2pthread(tid);
 	if (unlikely(!pthread))
