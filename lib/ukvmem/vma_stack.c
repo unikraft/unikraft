@@ -107,8 +107,8 @@ const struct uk_vma_ops uk_vma_stack_ops = {
 	.destroy	= __NULL,
 	.fault		= vma_op_stack_fault,
 	.unmap		= uk_vma_op_unmap,	/* default */
-	.split		= uk_vma_op_deny,	/* deny */
-	.merge		= uk_vma_op_deny,	/* deny */
+	.split		= uk_vma_op_deny_split,	/* deny */
+	.merge		= uk_vma_op_deny_merge,	/* deny */
 	.set_attr	= uk_vma_op_set_attr,	/* default */
 	.advise		= uk_vma_op_advise,	/* default */
 };
