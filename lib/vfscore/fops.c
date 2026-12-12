@@ -42,7 +42,7 @@
 int vfs_close(struct vfscore_file *fp)
 {
 	struct vnode *vp = fp->f_dentry->d_vnode;
-	int error;
+	int error, close_error;
 
 	vn_lock(vp);
 	/* This is called when there are no more strong references to this file
@@ -52,20 +52,10 @@ int vfs_close(struct vfscore_file *fp)
 	 * may flush cached contents.
 	 */
 	error = VOP_FSYNC(vp, fp);
-	if (unlikely(error))
-		return error;
-
-	error = VOP_CLOSE(vp, fp);
+	close_error = VOP_CLOSE(vp, fp);
 	vn_unlock(vp);
 
-	if (error)
-		return error;
-
-	/* Release the dentry */
-	drele(fp->f_dentry);
-	fp->f_dentry = NULL;
-
-	return 0;
+	return error ? error : close_error;
 }
 
 int vfs_read(struct vfscore_file *fp, struct uio *uio, int flags)
