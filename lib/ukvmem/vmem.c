@@ -444,6 +444,19 @@ int uk_vma_op_deny()
 	return -EPERM;
 }
 
+int uk_vma_op_deny_split(struct uk_vma *vma __unused,
+			 __vaddr_t vaddr __unused,
+			 struct uk_vma **new_vma __unused)
+{
+	return -EPERM;
+}
+
+int uk_vma_op_deny_merge(struct uk_vma *vma __unused,
+			 struct uk_vma *next __unused)
+{
+	return -EPERM;
+}
+
 int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len)
 {
 	UK_ASSERT(vaddr >= vma->start);
