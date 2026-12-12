@@ -371,6 +371,21 @@ no_pku:
 no_avx512:
 #endif /* !__AVX512F__ */
 
+	/* The boot page tables map supervisor pages on every CPU. */
+	xorl	%eax, %eax
+	cpuid
+	cmpl	$7, %eax
+	jb	no_smep
+	movl	$7, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	testl	$UK_ARCH_X86_64_CPUID7_EBX_SMEP, %ebx
+	jz	no_smep
+	movq	%cr4, %rax
+	orq	$UK_ARCH_X86_64_CR4_SMEP, %rax
+	movq	%rax, %cr4
+no_smep:
+
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	/* Runtime tables use architectural attributes such as NX. Initialize
 	 * this CPU before an entry function can install those tables. The

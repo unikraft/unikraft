@@ -46,6 +46,8 @@ extern "C" {
 #define UK_ARCH_X86_64_CPUID7_ECX_OSPKE			(1 << 4)
 /** 5-level paging */
 #define UK_ARCH_X86_64_CPUID7_ECX_LA57			(1 << 16)
+/** Supervisor mode execution protection */
+#define UK_ARCH_X86_64_CPUID7_EBX_SMEP			0x00000080
 /** AVX-512 Foundation feature bit */
 #define UK_ARCH_X86_64_CPUID7_EBX_AVX512F		(1 << 16)
 /** RDSEED instruction */
@@ -126,6 +128,8 @@ extern "C" {
 #define UK_ARCH_X86_64_CR4_FSGSBASE			(1 << 16)
 /** Enable XSAVE, extended states */
 #define UK_ARCH_X86_64_CR4_OSXSAVE			(1 << 18)
+/** Enable supervisor mode execution protection */
+#define UK_ARCH_X86_64_CR4_SMEP				0x00100000
 /** Enable protection keys */
 #define UK_ARCH_X86_64_CR4_PKE				(1 << 22)
 
