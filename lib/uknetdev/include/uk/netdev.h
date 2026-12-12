@@ -518,7 +518,7 @@ static inline int uk_netdev_rx_one(struct uk_netdev *dev, uint16_t queue_id,
 }
 
 /**
- * Transmit one packet
+ * Transmit one packet with optional deferred notification.
  *
  * @param dev
  *   The Unikraft Network Device.
@@ -532,6 +532,8 @@ static inline int uk_netdev_rx_one(struct uk_netdev *dev, uint16_t queue_id,
  *   Please note that some drivers may require available headroom on the netbuf
  *   for doing a transmission - inspect `nb_encap` with uk_netdev_info_get().
  *   `pkt` has never to be `NULL`.
+ * @param defer
+ *   Leave notification to uk_netdev_tx_flush() when supported.
  * @return
  *   - (>=0): Positive value with status flags
  *     - UK_NETDEV_STATUS_SUCCESS: `pkt` was successfully put to the transmit
@@ -543,9 +545,10 @@ static inline int uk_netdev_rx_one(struct uk_netdev *dev, uint16_t queue_id,
  *         This flag may only be set together with UK_NETDEV_STATUS_SUCCESS.
  *   - (<0): Negative value with error code from driver, no packet was sent.
  */
-static inline int uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
-				   struct uk_netbuf *pkt)
+static inline int _uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
+				    struct uk_netbuf *pkt, int defer)
 {
+	uk_netdev_tx_one_t tx;
 	int ret;
 
 	UK_ASSERT(dev);
@@ -556,7 +559,8 @@ static inline int uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
 		  !PTRISERR(dev->_tx_queue[queue_id]));
 	UK_ASSERT(pkt);
 
-	ret = dev->tx_one(dev, dev->_tx_queue[queue_id], pkt);
+	tx = defer && dev->tx_one_deferred ? dev->tx_one_deferred : dev->tx_one;
+	ret = tx(dev, dev->_tx_queue[queue_id], pkt);
 
 #ifdef CONFIG_LIBUKNETDEV_STATS
 	if (ret >= 0 && (ret & UK_NETDEV_STATUS_SUCCESS)) {
@@ -584,6 +588,38 @@ static inline int uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
 #endif /* CONFIG_LIBUKNETDEV_STATS */
 
 	return ret;
+}
+
+static inline int uk_netdev_tx_one(struct uk_netdev *dev, uint16_t queue_id,
+				   struct uk_netbuf *pkt)
+{
+	return _uk_netdev_tx_one(dev, queue_id, pkt, 0);
+}
+
+/**
+ * Queue a packet without notifying the device where supported.
+ *
+ * The caller must flush the queue after the last deferred packet and before
+ * waiting for descriptor space. Drivers without deferral notify immediately.
+ */
+static inline int uk_netdev_tx_one_deferred(struct uk_netdev *dev,
+					    __u16 queue_id,
+					    struct uk_netbuf *pkt)
+{
+	return _uk_netdev_tx_one(dev, queue_id, pkt, 1);
+}
+
+/** Notify the device of pending packets previously queued with deferral. */
+static inline void uk_netdev_tx_flush(struct uk_netdev *dev, uint16_t queue_id)
+{
+	UK_ASSERT(dev);
+	UK_ASSERT(queue_id < CONFIG_LIBUKNETDEV_MAXNBQUEUES);
+	UK_ASSERT(dev->_data->state == UK_NETDEV_RUNNING);
+	UK_ASSERT(dev->_tx_queue[queue_id] &&
+		  !PTRISERR(dev->_tx_queue[queue_id]));
+
+	if (dev->tx_flush)
+		dev->tx_flush(dev, dev->_tx_queue[queue_id]);
 }
 
 /**

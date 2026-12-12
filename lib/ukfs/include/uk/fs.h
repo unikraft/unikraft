@@ -463,6 +463,8 @@ struct uk_fs_ops {
 #define UKFS_MODE_NOSEEK   010
 /* Driver handles synchronization internally */
 #define UKFS_MODE_NOIOLOCK 020
+/* Implements UKFILE_CTL_FILE_PWRITE_SHARED under the shared I/O lock */
+#define UKFS_MODE_SHARED_PWRITE 0x80000000U
 
 static inline
 bool uk_fs_isfs(const struct uk_file *f)

@@ -41,6 +41,7 @@
 #include <uk/config.h>
 #include <uk/errptr.h>
 #include <uk/paging.h>
+#include <uk/plat/spinlock.h>
 #include <uk/print.h>
 #include <uk/sglist.h>
 
@@ -68,6 +69,11 @@ struct virtqueue_vring {
 	struct vring vring;
 	/* Reference to the vring */
 	void   *vring_mem;
+#if CONFIG_LIBUKVMEM
+	struct uk_vas *vring_vas;
+	__paddr_t vring_paddr;
+#endif /* CONFIG_LIBUKVMEM */
+	__spinlock lock;
 	/* Keep track of available descriptors */
 	__u16 desc_avail;
 	/* Index of the next available slot */
@@ -76,8 +82,8 @@ struct virtqueue_vring {
 	__u16 last_used_desc_idx;
 	/* EVENT_IDX notification suppression is used */
 	__u8 uses_event_idx;
-	/* EVENT_IDX last notified idx */
-	__u16 last_notified_idx;
+	/* Available entries published since the last notify decision */
+	__u32 num_added;
 	/* Cookie to identify driver buffer */
 	struct virtqueue_desc_info vq_info[];
 };
@@ -98,17 +104,13 @@ static inline int virtqueue_buffer_enqueue_segments(
 static void virtqueue_vring_init(struct virtqueue_vring *vrq, __u16 nr_desc,
 				 __u16 align);
 
-/**
- * Driver implementation
- */
-void virtqueue_intr_disable(struct virtqueue *vq)
+static inline int virtqueue_hasdata_locked(struct virtqueue_vring *vrq)
 {
-	struct virtqueue_vring *vrq;
+	return (vrq->last_used_desc_idx != UK_READ_ONCE(vrq->vring.used->idx));
+}
 
-	UK_ASSERT(vq);
-
-	vrq = to_virtqueue_vring(vq);
-
+static inline void virtqueue_intr_disable_locked(struct virtqueue_vring *vrq)
+{
 	if (vrq->uses_event_idx) {
 		vring_used_event(&vrq->vring) =
 			vrq->last_used_desc_idx - vrq->vring.num - 1;
@@ -117,16 +119,28 @@ void virtqueue_intr_disable(struct virtqueue *vq)
 	vrq->vring.avail->flags |= (VRING_AVAIL_F_NO_INTERRUPT);
 }
 
-int virtqueue_intr_enable(struct virtqueue *vq)
+/**
+ * Driver implementation
+ */
+void virtqueue_intr_disable(struct virtqueue *vq)
 {
 	struct virtqueue_vring *vrq;
-	int rc = 0;
+	unsigned long irqf;
 
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	virtqueue_intr_disable_locked(vrq);
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
+}
+
+static inline int virtqueue_intr_enable_locked(struct virtqueue_vring *vrq)
+{
+	int rc = 0;
+
 	/* Check if there are no more packets enabled */
-	if (!virtqueue_hasdata(vq)) {
+	if (!virtqueue_hasdata_locked(vrq)) {
 		if (vrq->uses_event_idx) {
 			/* TODO: This allows delaying the interrupts by a
 			 *       adjustable count of descriptors. This is could
@@ -151,8 +165,8 @@ int virtqueue_intr_enable(struct virtqueue *vq)
 		 */
 		uk_arch_mb();
 		/* Check if there are further descriptors */
-		if (virtqueue_hasdata(vq)) {
-			virtqueue_intr_disable(vq);
+		if (virtqueue_hasdata_locked(vrq)) {
+			virtqueue_intr_disable_locked(vrq);
 			rc = 1;
 		}
 	} else {
@@ -162,6 +176,21 @@ int virtqueue_intr_enable(struct virtqueue *vq)
 		 */
 		rc = 1;
 	}
+	return rc;
+}
+
+int virtqueue_intr_enable(struct virtqueue *vq)
+{
+	struct virtqueue_vring *vrq;
+	unsigned long irqf;
+	int rc;
+
+	UK_ASSERT(vq);
+
+	vrq = to_virtqueue_vring(vq);
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	rc = virtqueue_intr_enable_locked(vrq);
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
 	return rc;
 }
 
@@ -179,6 +208,7 @@ static inline void virtqueue_ring_update_avail(struct virtqueue_vring *vrq,
 	 */
 	uk_arch_wmb();
 	vrq->vring.avail->idx++;
+	vrq->num_added++;
 }
 
 static inline void virtqueue_detach_desc(struct virtqueue_vring *vrq,
@@ -205,42 +235,44 @@ static inline void virtqueue_detach_desc(struct virtqueue_vring *vrq,
 	vrq->head_free_desc = head_idx;
 }
 
-static int virtqueue_notify_enabled(struct virtqueue *vq)
+static inline int virtqueue_notify_enabled_locked(struct virtqueue_vring *vrq)
 {
-	struct virtqueue_vring *vrq;
-	__u16 old, new;
+	struct vring *ring = &vrq->vring;
+	const __u32 added = vrq->num_added;
+	const __u16 new = ring->avail->idx;
 
-	UK_ASSERT(vq);
-	vrq = to_virtqueue_vring(vq);
+	if (!added)
+		return 0;
+	vrq->num_added = 0;
+
+	/* Publish the new avail index before reading device suppression. */
+	uk_arch_mb();
 	if (vrq->uses_event_idx) {
-		new = vrq->vring.avail->idx;
-		old = vrq->last_notified_idx;
+		const __u16 event = UK_READ_ONCE(vring_avail_event(ring));
 
-		return vring_need_event(vring_avail_event(&vrq->vring),
-					new, old);
+		return added > __U16_MAX ||
+		       vring_need_event(event, new, (__u16)(new - added));
 	}
 
-	return ((vrq->vring.used->flags & VRING_USED_F_NO_NOTIFY) == 0);
+	return !(UK_READ_ONCE(ring->used->flags) & VRING_USED_F_NO_NOTIFY);
 }
 
 void virtqueue_host_notify(struct virtqueue *vq)
 {
 	struct virtqueue_vring *vrq;
+	unsigned long irqf;
+	int do_notify;
 
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
 
-	/*
-	 * Before notifying the virtio backend on the host we should make sure
-	 * that the virtqueue index update operation happened. Note that this
-	 * function is declared as inline.
-	 */
-	uk_arch_mb();
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	do_notify = vq->vq_notify_host && virtqueue_notify_enabled_locked(vrq);
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
 
-	if (vq->vq_notify_host && virtqueue_notify_enabled(vq)) {
+	if (do_notify) {
 		uk_pr_debug_isr("notify queue %d\n", vq->queue_id);
-		vrq->last_notified_idx = vrq->vring.avail->idx;
 		vq->vq_notify_host(vq->vdev, vq->queue_id);
 	}
 }
@@ -274,11 +306,16 @@ static inline int virtqueue_buffer_enqueue_segments(
 int virtqueue_hasdata(struct virtqueue *vq)
 {
 	struct virtqueue_vring *vring;
+	unsigned long irqf;
+	int rc;
 
 	UK_ASSERT(vq);
 
 	vring = to_virtqueue_vring(vq);
-	return (vring->last_used_desc_idx != vring->vring.used->idx);
+	ukplat_spin_lock_irqsave(&vring->lock, irqf);
+	rc = virtqueue_hasdata_locked(vring);
+	ukplat_spin_unlock_irqrestore(&vring->lock, irqf);
+	return rc;
 }
 
 __u64 virtqueue_feature_negotiate(__u64 feature_set)
@@ -318,7 +355,11 @@ __paddr_t virtqueue_physaddr(struct virtqueue *vq)
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
+#if CONFIG_LIBUKVMEM
+	return vrq->vring_paddr;
+#else
 	return uk_paging_virt_to_phys((__vaddr_t)vrq->vring_mem);
+#endif /* CONFIG_LIBUKVMEM */
 }
 
 __paddr_t virtqueue_get_avail_addr(struct virtqueue *vq)
@@ -353,18 +394,14 @@ unsigned int virtqueue_vring_get_num(struct virtqueue *vq)
 	return vrq->vring.num;
 }
 
-int virtqueue_buffer_dequeue(struct virtqueue *vq, void **cookie, __u32 *len)
+static int virtqueue_buffer_dequeue_locked(struct virtqueue_vring *vrq,
+					   void **cookie, __u32 *len)
 {
-	struct virtqueue_vring *vrq = NULL;
 	__u16 used_idx, head_idx;
 	struct vring_used_elem *elem;
 
-	UK_ASSERT(vq);
-	UK_ASSERT(cookie);
-	vrq = to_virtqueue_vring(vq);
-
 	/* No new descriptor since last dequeue operation */
-	if (!virtqueue_hasdata(vq))
+	if (!virtqueue_hasdata_locked(vrq))
 		return -ENOMSG;
 	used_idx = vrq->last_used_desc_idx++ & (vrq->vring.num - 1);
 	elem = &vrq->vring.used->ring[used_idx];
@@ -382,17 +419,28 @@ int virtqueue_buffer_dequeue(struct virtqueue *vq, void **cookie, __u32 *len)
 	return (vrq->vring.num - vrq->desc_avail);
 }
 
-int virtqueue_buffer_enqueue(struct virtqueue *vq, void *cookie,
-			     struct uk_sglist *sg, __u16 read_bufs,
-			     __u16 write_bufs)
+int virtqueue_buffer_dequeue(struct virtqueue *vq, void **cookie, __u32 *len)
+{
+	struct virtqueue_vring *vrq = NULL;
+	unsigned long irqf;
+	int rc;
+
+	UK_ASSERT(vq);
+	UK_ASSERT(cookie);
+	vrq = to_virtqueue_vring(vq);
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	rc = virtqueue_buffer_dequeue_locked(vrq, cookie, len);
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
+	return rc;
+}
+
+static int virtqueue_buffer_enqueue_locked(struct virtqueue_vring *vrq,
+					   void *cookie, struct uk_sglist *sg,
+					   __u16 read_bufs, __u16 write_bufs)
 {
 	__u32 total_desc = 0;
 	__u16 head_idx = 0, idx = 0;
-	struct virtqueue_vring *vrq = NULL;
 
-	UK_ASSERT(vq);
-
-	vrq = to_virtqueue_vring(vq);
 	total_desc = read_bufs + write_bufs;
 	if (unlikely(total_desc < 1 || total_desc > vrq->vring.num)) {
 		uk_pr_err_isr("%"__PRIu32" invalid number of descriptor\n",
@@ -426,6 +474,24 @@ int virtqueue_buffer_enqueue(struct virtqueue *vq, void *cookie,
 	return vrq->desc_avail;
 }
 
+int virtqueue_buffer_enqueue(struct virtqueue *vq, void *cookie,
+			     struct uk_sglist *sg, __u16 read_bufs,
+			     __u16 write_bufs)
+{
+	struct virtqueue_vring *vrq = NULL;
+	unsigned long irqf;
+	int rc;
+
+	UK_ASSERT(vq);
+
+	vrq = to_virtqueue_vring(vq);
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	rc = virtqueue_buffer_enqueue_locked(vrq, cookie, sg,
+					     read_bufs, write_bufs);
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
+	return rc;
+}
+
 static void virtqueue_vring_init(struct virtqueue_vring *vrq, __u16 nr_desc,
 				 __u16 align)
 {
@@ -447,20 +513,29 @@ static void virtqueue_vring_init(struct virtqueue_vring *vrq, __u16 nr_desc,
 
 #if CONFIG_LIBUKVMEM
 /* The heap is paged in on demand, so take contiguous frames and map them */
-static void *virtqueue_vring_alloc(struct uk_alloc *a __unused, __sz size)
+static void *virtqueue_vring_alloc(struct virtqueue_vring *vrq,
+				   struct uk_alloc *a __unused, __sz size)
 {
-	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	struct uk_vas *vas = NULL;
+	struct uk_pagetable *pt;
 	__paddr_t paddr = UK_PAGING_PADDR_ANY;
 	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
 	int rc;
 
+	/* Device interrupts can run in a different address space. */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	vas = uk_vas_get_kernel();
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+	if (!vas)
+		vas = uk_vas_get_active();
+	pt = vas->pt;
 	size = UK_PAGING_PAGE_ALIGN_UP(size);
 
 	rc = pt->fa->falloc(pt->fa, &paddr, size >> UK_PAGING_PAGE_SHIFT, 0);
 	if (unlikely(rc))
 		return NULL;
 
-	rc = uk_vma_map_dma(uk_vas_get_active(), &vaddr, size,
+	rc = uk_vma_map_dma(vas, &vaddr, size,
 			    UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
 			    "virtqueue", paddr);
 	if (unlikely(rc)) {
@@ -468,32 +543,37 @@ static void *virtqueue_vring_alloc(struct uk_alloc *a __unused, __sz size)
 		return NULL;
 	}
 
+	vrq->vring_vas = vas;
+	vrq->vring_paddr = paddr;
 	return (void *)vaddr;
 }
 
-static void virtqueue_vring_free(struct uk_alloc *a __unused, void *mem,
+static void virtqueue_vring_free(struct virtqueue_vring *vrq,
+				 struct uk_alloc *a __unused,
 				 __sz size)
 {
-	struct uk_pagetable *pt = uk_paging_pt_get_active();
-	__paddr_t paddr = uk_paging_virt_to_phys((__vaddr_t)mem);
+	struct uk_vas *vas = vrq->vring_vas;
+	struct uk_pagetable *pt = vas->pt;
 	int rc;
 
 	size = UK_PAGING_PAGE_ALIGN_UP(size);
 
-	rc = uk_vma_unmap(uk_vas_get_active(), (__vaddr_t)mem, size, 0);
+	rc = uk_vma_unmap(vas, (__vaddr_t)vrq->vring_mem, size, 0);
 	if (unlikely(rc < 0)) {
-		uk_pr_err("Failed to unmap virtio ring %p: %d\n", mem, rc);
+		uk_pr_err("Failed to unmap virtio ring %p: %d\n",
+			  vrq->vring_mem, rc);
 		return;
 	}
 
 	/* DMA mappings do not own their frames */
-	pt->fa->ffree(pt->fa, paddr, size >> UK_PAGING_PAGE_SHIFT);
+	pt->fa->ffree(pt->fa, vrq->vring_paddr, size >> UK_PAGING_PAGE_SHIFT);
 }
 #else /* !CONFIG_LIBUKVMEM */
 /* The device uses only the physical base, so find a contiguous ring.
  * Keep the blocks that fail until the end, or the allocator gives them again.
  */
-static void *virtqueue_vring_alloc(struct uk_alloc *a, __sz size)
+static void *virtqueue_vring_alloc(struct virtqueue_vring *vrq __unused,
+				   struct uk_alloc *a, __sz size)
 {
 	void *mem = NULL, *next, *rejected = NULL;
 
@@ -519,10 +599,10 @@ static void *virtqueue_vring_alloc(struct uk_alloc *a, __sz size)
 	return mem;
 }
 
-static void virtqueue_vring_free(struct uk_alloc *a, void *mem,
-				 __sz size __unused)
+static void virtqueue_vring_free(struct virtqueue_vring *vrq,
+				 struct uk_alloc *a, __sz size __unused)
 {
-	uk_free(a, mem);
+	uk_free(a, vrq->vring_mem);
 }
 #endif /* !CONFIG_LIBUKVMEM */
 
@@ -545,9 +625,10 @@ struct virtqueue *virtqueue_create(__u16 queue_id, __u16 nr_descs, __u16 align,
 		rc = -ENOMEM;
 		goto err_exit;
 	}
+	ukarch_spin_init(&vrq->lock);
 
 	ring_size = vring_size(nr_descs, align);
-	vrq->vring_mem = virtqueue_vring_alloc(a, ring_size);
+	vrq->vring_mem = virtqueue_vring_alloc(vrq, a, ring_size);
 	if (unlikely(!vrq->vring_mem)) {
 		rc = -ENOMEM;
 		goto err_freevq;
@@ -556,7 +637,7 @@ struct virtqueue *virtqueue_create(__u16 queue_id, __u16 nr_descs, __u16 align,
 	virtqueue_vring_init(vrq, nr_descs, align);
 	vrq->uses_event_idx =
 		VIRTIO_FEATURE_HAS(vdev->features, VIRTIO_F_EVENT_IDX);
-	vrq->last_notified_idx = 0;
+	vrq->num_added = 0;
 
 
 	vq = &vrq->vq;
@@ -581,7 +662,7 @@ void virtqueue_destroy(__u16 align, struct virtqueue *vq, struct uk_alloc *a)
 
 	vrq = to_virtqueue_vring(vq);
 
-	virtqueue_vring_free(a, vrq->vring_mem,
+	virtqueue_vring_free(vrq, a,
 			     vring_size(vrq->vring.num, align));
 
 	/* Free the virtqueue metadata */
@@ -591,9 +672,29 @@ void virtqueue_destroy(__u16 align, struct virtqueue *vq, struct uk_alloc *a)
 int virtqueue_is_full(struct virtqueue *vq)
 {
 	struct virtqueue_vring *vrq;
+	unsigned long irqf;
+	int full;
 
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
-	return (vrq->desc_avail == 0);
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	full = (vrq->desc_avail == 0);
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
+	return full;
+}
+
+unsigned int virtqueue_desc_avail(struct virtqueue *vq)
+{
+	struct virtqueue_vring *vrq;
+	unsigned long irqf;
+	unsigned int avail;
+
+	UK_ASSERT(vq);
+
+	vrq = to_virtqueue_vring(vq);
+	ukplat_spin_lock_irqsave(&vrq->lock, irqf);
+	avail = vrq->desc_avail;
+	ukplat_spin_unlock_irqrestore(&vrq->lock, irqf);
+	return avail;
 }
