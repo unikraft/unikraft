@@ -477,6 +477,39 @@ static ssize_t serial_write_async(const struct uk_file *f,
 	return total ? total : -EAGAIN;
 }
 
+/* Linux's struct termios2, whatever the size of the libc's struct termios */
+struct linux_termios2 {
+	tcflag_t c_iflag;
+	tcflag_t c_oflag;
+	tcflag_t c_cflag;
+	tcflag_t c_lflag;
+	cc_t c_line;
+	cc_t c_cc[KNCCS];
+	tcflag_t c_ispeed;
+	tcflag_t c_ospeed;
+};
+
+UK_CTASSERT(sizeof(struct linux_termios2) == 44);
+UK_CTASSERT(__offsetof(struct linux_termios2, c_ispeed) == 36);
+UK_CTASSERT(__offsetof(struct linux_termios2, c_ospeed) == 40);
+
+/* Linux's TCGETS2 (0x802c542a); an int, like the request it matches */
+#define UK_LINUX_TCGETS2 ((int)_IOR('T', 0x2A, struct linux_termios2))
+
+/* Fill in the fields TCGETS and TCGETS2 share, from @f's line settings */
+static void serial_tcgets(const struct uk_file *f,
+			  tcflag_t *iflag, tcflag_t *oflag,
+			  tcflag_t *cflag, tcflag_t *lflag, cc_t *cc)
+{
+	const struct termios *t = to_termios(f);
+
+	*iflag = t->c_iflag;
+	*oflag = t->c_oflag;
+	*cflag = t->c_cflag;
+	*lflag = t->c_lflag;
+	memcpy(cc, t->c_cc, KNCCS);
+}
+
 static int serial_ctl(const struct uk_file *f __maybe_unused,
 		      int fam, int req, uintptr_t arg1,
 		      uintptr_t arg2 __unused, uintptr_t arg3 __unused)
@@ -497,14 +530,22 @@ static int serial_ctl(const struct uk_file *f __maybe_unused,
 		 */
 		case TCGETS:
 		{
-			const struct termios *t = to_termios(f);
 			struct termios *tc = (struct termios *)arg1;
 
-			tc->c_iflag = t->c_iflag;
-			tc->c_oflag = t->c_oflag;
-			tc->c_cflag = t->c_cflag;
-			tc->c_lflag = t->c_lflag;
-			memcpy(tc->c_cc, t->c_cc, KNCCS);
+			serial_tcgets(f, &tc->c_iflag, &tc->c_oflag,
+				      &tc->c_cflag, &tc->c_lflag, tc->c_cc);
+			return 0;
+		}
+		case UK_LINUX_TCGETS2:
+		{
+			struct linux_termios2 *tc = (void *)arg1;
+
+			memset(tc, 0, sizeof(*tc));
+			serial_tcgets(f, &tc->c_iflag, &tc->c_oflag,
+				      &tc->c_cflag, &tc->c_lflag, tc->c_cc);
+			/* Matches B38400 in SERIAL_TERMIOS_CFLAGS */
+			tc->c_ispeed = 38400;
+			tc->c_ospeed = 38400;
 			return 0;
 		}
 		case TCSETS:
