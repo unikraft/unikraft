@@ -23,6 +23,11 @@
 struct uk_vas *uk_vmem_test_vas_init(void);
 void uk_vmem_test_vas_clean(struct uk_vas *vas);
 
+/* Base of the scratch area uk_vmem_test_vas_init() placed the suite in: no
+ * VMA in it, aligned to the largest page size, padded on both sides against
+ * the VMAs that were already there. Valid after that call. */
+__vaddr_t uk_vmem_test_area(void);
+
 /* Expected contents of VMA; checked during test */
 struct uk_vmem_test_vma {
 	__vaddr_t start;
