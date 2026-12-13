@@ -1015,10 +1015,11 @@ struct mapx_pagefault_ctx {
 };
 
 static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
-			       __vaddr_t vaddr, __vaddr_t pt_vaddr __unused,
+			       __vaddr_t vaddr, __vaddr_t pt_vaddr,
 			       unsigned int level, __pte_t *pte, void *user)
 {
 	struct mapx_pagefault_ctx *ctx = (struct mapx_pagefault_ctx *)user;
+	__pte_t opte;
 	struct uk_vm_fault fault = {
 		.vaddr = ctx->vaddr,
 		.vbase = vaddr,
@@ -1033,6 +1034,23 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 
 	UK_ASSERT(ctx->vma->ops);
 	UK_ASSERT(ctx->vma->ops->fault);
+
+	/* pg_page_mapx() also invokes the mapx callback when the leaf is
+	 * already present. Do not allocate a fresh frame over a live
+	 * mapping: skip spurious non-present faults so the access retries
+	 * against the existing PTE, and reject present-entry faults with
+	 * -EFAULT instead of retrying them indefinitely.
+	 */
+	rc = uk_paging_pte_read(pt_vaddr, level,
+				UK_PAGING_PT_Lx_IDX(vaddr, level), &opte);
+	if (unlikely(rc))
+		return rc;
+	if (UK_PAGING_PT_Lx_PTE_PRESENT(opte, level)) {
+		if (ctx->type & UK_VMA_FAULT_NONPRESENT)
+			return UK_PAGING_PAGE_MAPX_ESKIP;
+
+		return -EFAULT;
+	}
 
 	rc = ctx->vma->ops->fault(ctx->vma, &fault);
 	if (unlikely(rc)) {
