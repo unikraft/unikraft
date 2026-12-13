@@ -457,26 +457,29 @@ UK_TESTCASE(ukvmem, test_vma_anon_large)
 
 	UK_TEST_EXPECT_SNUM_EQ(lvl, UK_PAGING_PAGE_LARGE_LEVEL);
 
-	/* Make sure that we cannot split the region with an invalid address
-	 * and length
+	/* Unlike a new mapping, an attribute change is not bound to the
+	 * large page: it applies at 4 KiB granularity and splits the large
+	 * leaf it covers (leaf-level witnesses: test_vmem_hugepage.c).
 	 */
 	rc = uk_vma_set_attr(vas, va + UK_PAGING_PAGE_LARGE_SIZE,
 			     UK_PAGING_PAGE_SIZE, PROT_R, 0);
-	UK_TEST_EXPECT_SNUM_EQ(rc, -EINVAL);
+	UK_TEST_EXPECT_ZERO(rc);
 
+	/* Same for a range starting inside a large leaf ... */
 	rc = uk_vma_set_attr(vas, va + UK_PAGING_PAGE_SIZE,
 			     UK_PAGING_PAGE_LARGE_SIZE, PROT_R, 0);
-	UK_TEST_EXPECT_SNUM_EQ(rc, -EINVAL);
+	UK_TEST_EXPECT_ZERO(rc);
 
+	/* ... and for one covering the rest of one */
 	rc = uk_vma_set_attr(vas, va + UK_PAGING_PAGE_LARGE_SIZE,
 			     UK_PAGING_PAGE_LARGE_SIZE,
 			     PROT_R, 0);
-	UK_TEST_EXPECT_ZERO(0);
+	UK_TEST_EXPECT_ZERO(rc);
 
 	UK_TEST_EXPECT_ZERO(uk_vmem_test_check_vas(vas,
 		(struct uk_vmem_test_vma[]){
-			{va, va + UK_PAGING_PAGE_LARGE_SIZE, PROT_RW},
-			{va + UK_PAGING_PAGE_LARGE_SIZE,
+			{va, va + UK_PAGING_PAGE_SIZE, PROT_RW},
+			{va + UK_PAGING_PAGE_SIZE,
 			 va + 2 * UK_PAGING_PAGE_LARGE_SIZE, PROT_R},
 		}, 2));
 
