@@ -235,7 +235,7 @@ static void epoll_autodel(void *arg)
 	entp = epoll_find(epf, ent->fd, sf);
 #endif /* !CONFIG_LIBVFSCORE */
 
-	if (entp) {
+	if (*entp) {
 		uk_pr_info("Removing closed file fd:%d (@%p)\n", ent->fd, ent);
 		epoll_entry_del(epf, entp);
 	}
