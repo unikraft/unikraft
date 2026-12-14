@@ -170,7 +170,7 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 		/* A range start inside a VMA that prefers huge pages does not
 		 * need to be aligned to the huge page size: vmem_vma_split()
 		 * demotes the pieces that cannot keep huge pages, so only 4 KiB
-		 * granularity is required here. [Ticket fc70fb9e58]
+		 * granularity is required here.
 		 */
 		if (!UK_PAGING_PAGE_ALIGNED(vstart))
 			return -EINVAL;
@@ -209,7 +209,7 @@ static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 		} else if (vend < vma_end->end) {
 			/* Same as for the range start above: the end of a range
 			 * inside a huge-page VMA is only required to be
-			 * 4 KiB-granular. [Ticket fc70fb9e58]
+			 * 4 KiB-granular.
 			 */
 			if (!UK_PAGING_PAGE_ALIGNED(vend))
 				return -EINVAL;
@@ -335,7 +335,7 @@ static struct uk_vma *vmem_vma_try_merge(struct uk_vma *vma)
  * vmem_largest_level(), while the pieces that stay aligned keep using
  * huge pages. ukpaging splits the huge leaf itself on the first 4
  * KiB-granular operation.
- * [Ticket fc70fb9e58]
+ *
  */
 static inline int vmem_vma_piece_page_lvl(int page_lvl, __vaddr_t start,
 					  __vaddr_t end)
@@ -758,7 +758,7 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	 * VMAs it replaces. Those boundaries are only 4 KiB-granular, so the
 	 * requested page size may not fit the final range anymore: create
 	 * the new VMA without a page-size preference in that case.
-	 * [Ticket fc70fb9e58]
+	 *
 	 */
 	if (to_lvl > UK_PAGING_PAGE_LEVEL &&
 	    !UK_PAGING_PAGE_Lx_ALIGNED(len, to_lvl)) {

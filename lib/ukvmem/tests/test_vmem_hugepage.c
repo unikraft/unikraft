@@ -7,7 +7,7 @@
 
 /*
  * Per-VMA huge-page granularity and 2 MiB -> 512 x 4 KiB split gate
- * [Ticket fc70fb9e58, Track B.1b].
+ *
  *
  * Leaf size is observed through the page tables themselves - each table
  * slot is read through the direct map (kernel mapping, established once,
@@ -84,7 +84,7 @@ static int hp_leaf(struct uk_pagetable *pt, __vaddr_t va,
 		    (e & 0x000ffffffffff000ULL) +
 		    (__paddr_t)(((va >> (12 + 9 * lvl)) & 0x1FF) << 3));
 
-		v = *(volatile const unsigned long *)slot;
+		v = *(__u64 *)slot;
 		if (!(v & 1ULL)) /* present */
 			return -1;
 		if (lvl > 0 && (v & 0x80ULL)) { /* PS: huge page */
@@ -110,7 +110,7 @@ static int hp_leaf(struct uk_pagetable *pt __unused, __vaddr_t va __unused,
 /* Guarded one-byte content read: the only safe way to sample content of
  * a churning mapping. A plain load there races the churner's unmap and a
  * kernel-mode fault on a vanished mapping is fatal by design (unhandled
- * #PF -> die); witnessed in the B.0 gate [Ticket c856f2497b].
+ * #PF -> die); witnessed in the B.0 gate.
  */
 static int hp_read_byte(__vaddr_t vaddr, unsigned char *out)
 {
@@ -168,7 +168,7 @@ static void hp_fill(__vaddr_t va, __sz len, unsigned long pat)
 	__vaddr_t v;
 
 	for (v = va; v < va + len; v += HP_PAGE)
-		*(volatile unsigned char *)(uintptr_t)v = (unsigned char)pat;
+		*(__u8 *)(uintptr_t)v = (unsigned char)pat;
 }
 
 #ifdef CONFIG_LIBUKPAGING_STATS
