@@ -341,9 +341,10 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 		return;
 
 	pthread = uk_pthread_current();
-	UK_ASSERT(pthread);
+	if (unlikely(!pthread))
+		return;
 
-	pproc = uk_pprocess_current();
+	pproc = pthread->process;
 	UK_ASSERT(pproc);
 
 	/* If there's SIGKILL pending, kill the process right away */
@@ -392,11 +393,12 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 	uk_lcpu_sysctx_load((struct uk_lcpu_sysctx *)auxspcb->uksysctx);
 
 	/* Derive current process and thread */
-	pproc = uk_pprocess_current();
-	UK_ASSERT(pproc);
-
 	pthread = uk_pthread_current();
-	UK_ASSERT(pthread);
+	if (unlikely(!pthread))
+		goto err_panic;
+
+	pproc = pthread->process;
+	UK_ASSERT(pproc);
 
 	/* If there's a SIGKILL pending, kill the process right away */
 	if (IS_PENDING(pproc->signal->sigqueue, SIGKILL)) {

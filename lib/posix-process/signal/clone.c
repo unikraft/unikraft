@@ -26,7 +26,6 @@ int uk_posix_clone_sighand(void *arg)
 	struct posix_process *pp; /* parent process */
 	struct posix_process *cp; /* child process */
 	struct posix_thread *ct; /* child thread */
-	pid_t ppid; /* parent pid */
 	pid_t cpid; /* child pid */
 	int signum;
 	int rc;
@@ -41,12 +40,10 @@ int uk_posix_clone_sighand(void *arg)
 	cpid = ukthread2pid(event_data->child);
 	cp = pid2pprocess(cpid);
 
-	if (event_data->parent) {
-		ppid = ukthread2pid(event_data->parent);
-		pp = pid2pprocess(ppid);
-	} else {
+	if (event_data->ppid > 0)
+		pp = pid2pprocess(event_data->ppid);
+	else
 		pp = __NULL;
-	}
 
 	ct = tid2pthread(ukthread2tid(event_data->child));
 

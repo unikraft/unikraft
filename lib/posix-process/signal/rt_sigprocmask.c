@@ -29,7 +29,11 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigprocmask,
 		return -EINVAL;
 
 	pthread = uk_pthread_current();
-	UK_ASSERT(pthread);
+	if (unlikely(!pthread)) {
+		if (oldset)
+			uk_sigemptyset(oldset);
+		return -ENOTSUP;
+	}
 
 	if (oldset)
 		*oldset = pthread->signal->mask;
