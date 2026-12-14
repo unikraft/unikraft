@@ -23,7 +23,7 @@ struct uk_logbuf_msg {
 };
 
 struct uk_logbuf {
-	__u8 buf[CONFIG_LIBUKPRINT_LOGBUF_SIZE];
+	__u8 buf[CONFIG_LIBUKPRINT_LOGBUF_SIZE] __align(UK_LOGMSG_ALIGN);
 	struct uk_logbuf_msg *head;
 	struct uk_logbuf_msg *tail;
 	uk_spinlock lock;
