@@ -536,7 +536,7 @@ static int posix_process_init(struct uk_init_ctx *ictx)
 	return ret;
 }
 
-uk_late_initcall(posix_process_init, 0x0);
+uk_late_initcall_prio(posix_process_init, 0x0, UK_PRIO_EARLIEST);
 
 /* Thread release: Release TID and posix_thread */
 static void posix_thread_fini(struct uk_thread *thread)

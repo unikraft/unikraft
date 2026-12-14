@@ -127,6 +127,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	struct posix_process_clone_event_data clone_event;
 	struct posix_process *child_process __maybe_unused;
 	struct posix_process *pprocess;
+	struct posix_thread *caller_pthread;
 	struct posix_thread *pthread;
 	struct uk_thread *child = NULL;
 	struct uk_thread *t;
@@ -206,7 +207,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 #endif /* UK_DEBUG */
 
 #if !CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
-	if (unlikely(flags & !CLONE_THREAD)) {
+	if (unlikely(!(flags & CLONE_THREAD))) {
 		uk_pr_err("Multiprocess support not enabled\n");
 		return -ENOTSUP;
 	}
@@ -222,6 +223,28 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	if (unlikely(flags & CLONE_PARENT_SETTID && !cl_args->parent_tid))
 		return -EINVAL;
+
+	caller_pthread = uk_pthread_current();
+	if (likely(caller_pthread)) {
+		pprocess = caller_pthread->process;
+		UK_ASSERT(pprocess);
+	} else {
+		/* Non-POSIX threads (e.g. init running uktest with
+		 * LIBUKBOOT_MAINTHREAD) may spawn threads into PID 1.
+		 */
+		if (unlikely(!(flags & CLONE_THREAD) ||
+			     (flags & CLONE_VFORK))) {
+			uk_pr_err("Non-POSIX thread cannot create process or vfork\n");
+			return -ENOTSUP;
+		}
+
+		pprocess = pid2pprocess(UK_PID_INIT);
+		if (unlikely(!pprocess ||
+			     pprocess->state != POSIX_PROCESS_RUNNING)) {
+			uk_pr_err("No running init process to attach thread to\n");
+			return -ENOTSUP;
+		}
+	}
 
 	if (unlikely(flags & CLONE_DETACHED))
 		uk_pr_warn("Ignoring historical CLONE_DETACHED\n");
@@ -342,9 +365,6 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		    (void *) child->tlsp,
 		    (child->tlsp != child->uktlsp) ? "custom" : "Unikraft");
 
-	pprocess = uk_pprocess_current();
-	UK_ASSERT(pprocess);
-
 	if (cl_args->flags & CLONE_THREAD) {
 		pthread = pprocess_create_pthread(pprocess, child);
 		if (unlikely(PTRISERR(pthread))) {
@@ -423,9 +443,9 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	 * or exit(). Yield to schedule the child.
 	 */
 	if (flags & CLONE_VFORK) {
-		pthread = tid2pthread(ukthread2tid(t));
+		UK_ASSERT(caller_pthread);
 		uk_thread_block(t);
-		pthread->state = POSIX_THREAD_BLOCKED_VFORK;
+		caller_pthread->state = POSIX_THREAD_BLOCKED_VFORK;
 		uk_sched_yield();
 		goto out;
 	}
