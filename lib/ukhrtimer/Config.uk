@@ -1,0 +1,5 @@
+menuconfig LIBUKHRTIMER
+	bool "ukhrtimer: High Resolution Timer"
+	depends on PLAT_XEN_ARM64 && !HAVE_SMP
+	help
+		Support for high resolution timer

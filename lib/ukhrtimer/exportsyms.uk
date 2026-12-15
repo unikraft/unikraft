@@ -1,0 +1,8 @@
+uk_hrtimer_queue_init
+uk_hrtimer_init
+uk_hrtimer_start
+uk_hrtimer_stop
+uk_hrtimer_reprogram
+uk_hrtimer_run_functions
+uk_hrtimer_is_pending
+uk_hrtimer_next_expiry
