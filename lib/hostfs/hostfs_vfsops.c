@@ -101,7 +101,7 @@ void hostfs_io_release(__u8 **data)
 {
 	if (!*data)
 		return;
-	hostfs_buffer_put(__containerof(*data, struct hostfs_buffer, data));
+	hostfs_buffer_put(__containerof(*data, struct hostfs_buffer, data[0]));
 	*data = NULL;
 }
 
