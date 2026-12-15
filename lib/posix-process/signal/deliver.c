@@ -89,6 +89,26 @@ bool pprocess_signal_is_deliverable(struct posix_thread *pthread, int signum)
 	return (!IS_MASKED(pthread, signum) && !IS_IGNORED(proc, signum));
 }
 
+bool pprocess_signal_has_deliverable(struct posix_thread *pthread)
+{
+	struct posix_process *proc;
+	int signum;
+
+	UK_ASSERT(pthread);
+
+	proc = tid2pprocess(pthread->tid);
+	UK_ASSERT(proc);
+
+	pprocess_signal_foreach(signum) {
+		if (!IS_PENDING(pthread->signal->sigqueue, signum) &&
+		    !IS_PENDING(proc->signal->sigqueue, signum))
+			continue;
+		if (pprocess_signal_is_deliverable(pthread, signum))
+			return true;
+	}
+	return false;
+}
+
 static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 			struct ukarch_execenv *execenv)
 {
@@ -328,19 +348,33 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	struct ukarch_execenv *execenv;
 	struct posix_thread *pthread;
 	struct posix_process *pproc;
+	bool restore_mask = false;
+	uk_sigset_t saved_mask;
 
 	UK_ASSERT(exit_ctx);
 
 	execenv = exit_ctx->execenv;
+
+	pthread = uk_pthread_current();
+
+	/* Returning from rt_sigsuspend(): deliver with the temporary mask
+	 * still in effect (like Linux), then restore the original mask.
+	 * Take the request first, so that syscalls made by the handlers do
+	 * not restore the mask early.
+	 */
+	if (pthread && pthread->signal->sigsuspend_restore) {
+		pthread->signal->sigsuspend_restore = false;
+		restore_mask = true;
+		saved_mask = pthread->signal->sigsuspend_saved_mask;
+	}
 
 	/* FIXME: This can go away once we eliminate the last syscall made
 	 *        by kernel context and pass execenv to syscalls in native
 	 *        mode.
 	 */
 	if (!execenv)
-		return;
+		goto out;
 
-	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
 	pproc = uk_pprocess_current();
@@ -365,6 +399,10 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	if (pthread->state == POSIX_THREAD_RUNNING ||
 	    pthread->state == POSIX_THREAD_BLOCKED_SIGNAL)
 		deliver_pending_thread(pthread, execenv);
+
+out:
+	if (restore_mask)
+		pthread->signal->mask = saved_mask;
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));

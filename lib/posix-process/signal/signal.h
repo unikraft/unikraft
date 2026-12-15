@@ -199,6 +199,11 @@ struct uk_signal_pdesc {
  */
 struct uk_signal_tdesc {
 	uk_sigset_t mask;
+	/* rt_sigsuspend(): mask to restore once pending signals have been
+	 * delivered (with the temporary mask in effect) at syscall exit.
+	 */
+	uk_sigset_t sigsuspend_saved_mask;
+	bool sigsuspend_restore;
 	uk_sigset_t sigwait_set;
 	struct uk_signal_queue sigqueue;
 	struct uk_semaphore deliver_semaphore;
@@ -319,6 +324,11 @@ void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
  * Does NOT check permissions.
  */
 bool pprocess_signal_is_deliverable(struct posix_thread *pthread, int signum);
+
+/* Is any signal pending for @pthread (or its process) that @pthread would
+ * accept with its current mask?
+ */
+bool pprocess_signal_has_deliverable(struct posix_thread *pthread);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 /* Add a signal file to a process in order to track it */
