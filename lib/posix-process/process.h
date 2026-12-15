@@ -69,6 +69,7 @@ struct posix_process {
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	struct uk_semaphore wait_semaphore;
 	struct uk_semaphore exit_semaphore;
+	char *exe_path; /* absolute path of the executable, or NULL */
 	enum posix_process_state state;
 	__u64 exit_signal;
 	int exit_status;

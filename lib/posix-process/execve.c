@@ -179,6 +179,11 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	}
 	pprocess_cleanup(uk_pprocess_current());
 
+	/* For /proc/self/exe. Only absolute paths are recorded. */
+	if (pathname[0] == '/' &&
+	    unlikely(uk_posix_process_set_exe_path(pathname)))
+		uk_pr_warn("%s: Could not record executable path\n", pathname);
+
 	/* Prepare switch to the new context.
 	 *
 	 * Update this thread's ctx and stack. We then need to free the old

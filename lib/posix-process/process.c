@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <stddef.h>
 #include <errno.h>
+#include <string.h>
 #include <uk/config.h>
 #include <uk/syscall.h>
 
@@ -276,6 +277,16 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	uk_semaphore_init(&pprocess->wait_semaphore, 0);
 	uk_semaphore_init(&pprocess->exit_semaphore, 0);
 
+	/* A forked child runs the same executable (best effort) */
+	if (parent_pprocess && parent_pprocess->exe_path) {
+		__sz len = strlen(parent_pprocess->exe_path) + 1;
+
+		pprocess->exe_path = uk_malloc(a, len);
+		if (pprocess->exe_path)
+			memcpy(pprocess->exe_path, parent_pprocess->exe_path,
+			       len);
+	}
+
 	/* Check if we have a pthread structure already for this thread
 	 * or if we need to allocate one
 	 */
@@ -341,6 +352,8 @@ err_free_pprocess:
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	pprocess_signal_pdesc_free(pprocess);
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	if (pprocess->exe_path)
+		uk_free(a, pprocess->exe_path);
 	uk_free(a, pprocess);
 err_out:
 	return ERR2PTR(ret);
@@ -497,6 +510,8 @@ void pprocess_release(struct posix_process *pprocess)
 
 	pid_process[pid] = NULL;
 
+	if (pprocess->exe_path)
+		uk_free(pprocess->_a, pprocess->exe_path);
 	uk_free(pprocess->_a, pprocess);
 
 	uk_pr_debug("pid %d released\n", pid);
@@ -704,4 +719,39 @@ UK_SYSCALL_R_DEFINE(pid_t, getppid)
 UK_SYSCALL_R_DEFINE(pid_t, getpid)
 {
 	return uk_sys_getpid();
+}
+
+int uk_posix_process_set_exe_path(const char *path)
+{
+	struct posix_thread *pthread;
+	struct posix_process *pprocess;
+	char *copy;
+	__sz len;
+
+	UK_ASSERT(path);
+
+	pthread = uk_pthread_current();
+	if (unlikely(!pthread || !pthread->process))
+		return -ESRCH;
+	pprocess = pthread->process;
+
+	len = strlen(path) + 1;
+	copy = uk_malloc(pprocess->_a, len);
+	if (unlikely(!copy))
+		return -ENOMEM;
+	memcpy(copy, path, len);
+
+	if (pprocess->exe_path)
+		uk_free(pprocess->_a, pprocess->exe_path);
+	pprocess->exe_path = copy;
+	return 0;
+}
+
+const char *uk_posix_process_exe_path(void)
+{
+	struct posix_thread *pthread = uk_pthread_current();
+
+	if (!pthread || !pthread->process)
+		return NULL;
+	return pthread->process->exe_path;
 }

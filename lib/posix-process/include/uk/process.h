@@ -65,6 +65,13 @@ static inline int uk_sys_setrlimit(int resource, const struct rlimit *rlim)
 				DECONST(struct rlimit *, rlim), NULL);
 }
 
+/* Record @path (copied) as the executable of the current process, as
+ * reported by /proc/self/exe. Returns 0 or a negative errno.
+ */
+int uk_posix_process_set_exe_path(const char *path);
+/* Executable path of the current process, or NULL if unknown */
+const char *uk_posix_process_exe_path(void);
+
 pid_t uk_sys_gettid(void);
 pid_t uk_sys_getppid(void);
 pid_t uk_sys_getpid(void);
