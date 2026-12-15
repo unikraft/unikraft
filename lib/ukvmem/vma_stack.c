@@ -96,6 +96,19 @@ static int vma_op_stack_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 	return 0;
 }
 
+static int vma_op_stack_split(struct uk_vma *vma __unused,
+			      __vaddr_t vaddr __unused,
+			      struct uk_vma **new_vma __unused)
+{
+	return -EPERM;
+}
+
+static int vma_op_stack_merge(struct uk_vma *vma __unused,
+			      struct uk_vma *next __unused)
+{
+	return -EPERM;
+}
+
 /* We deny splits and merges so that the guard page is preserved */
 const struct uk_vma_ops uk_vma_stack_ops = {
 #ifdef CONFIG_LIBUKVMEM_STACK_BASE
@@ -107,8 +120,8 @@ const struct uk_vma_ops uk_vma_stack_ops = {
 	.destroy	= __NULL,
 	.fault		= vma_op_stack_fault,
 	.unmap		= uk_vma_op_unmap,	/* default */
-	.split		= uk_vma_op_deny,	/* deny */
-	.merge		= uk_vma_op_deny,	/* deny */
+	.split		= vma_op_stack_split,	/* deny */
+	.merge		= vma_op_stack_merge,	/* deny */
 	.set_attr	= uk_vma_op_set_attr,	/* default */
 	.advise		= uk_vma_op_advise,	/* default */
 };
