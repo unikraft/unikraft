@@ -884,6 +884,73 @@ out:
 	return ret;
 }
 
+#define POSIX_SOCKET_MMSG_MAX 1024 /* UIO_MAXIOV, as on Linux */
+#ifndef MSG_WAITFORONE
+#define MSG_WAITFORONE 0x10000
+#endif /* !MSG_WAITFORONE */
+
+/*
+ * sendmmsg()/recvmmsg() as loops over sendmsg()/recvmsg(). glibc's stub
+ * resolver sends its A and AAAA queries with sendmmsg() and does not fall
+ * back if it is missing, so without it every DNS lookup fails.
+ * Like Linux: an error is returned only if no message was transferred;
+ * otherwise the number of transferred messages is returned.
+ */
+UK_SYSCALL_R_DEFINE(int, sendmmsg, int, sock,
+		    struct mmsghdr *, msgvec,
+		    unsigned int, vlen, unsigned int, flags)
+{
+	unsigned int i;
+	ssize_t ret = 0;
+
+	if (unlikely(!msgvec && vlen))
+		return -EFAULT;
+	if (vlen > POSIX_SOCKET_MMSG_MAX)
+		vlen = POSIX_SOCKET_MMSG_MAX;
+
+	for (i = 0; i < vlen; i++) {
+		ret = uk_syscall_r_sendmsg((long)sock,
+					   (long)&msgvec[i].msg_hdr,
+					   (long)flags);
+		if (ret < 0)
+			break;
+		msgvec[i].msg_len = (unsigned int)ret;
+	}
+	return (i > 0) ? (int)i : (int)ret;
+}
+
+UK_SYSCALL_R_DEFINE(int, recvmmsg, int, sock,
+		    struct mmsghdr *, msgvec,
+		    unsigned int, vlen, unsigned int, flags,
+		    struct timespec *, timeout)
+{
+	unsigned int i;
+	ssize_t ret = 0;
+
+	/* NOTE: The timeout is only checked between messages on Linux as
+	 * well; we do not implement it. A blocking socket blocks only for
+	 * the first message if MSG_WAITFORONE is given.
+	 */
+	(void)timeout;
+
+	if (unlikely(!msgvec && vlen))
+		return -EFAULT;
+	if (vlen > POSIX_SOCKET_MMSG_MAX)
+		vlen = POSIX_SOCKET_MMSG_MAX;
+
+	for (i = 0; i < vlen; i++) {
+		ret = uk_syscall_r_recvmsg((long)sock,
+					   (long)&msgvec[i].msg_hdr,
+					   (long)(flags & ~MSG_WAITFORONE));
+		if (ret < 0)
+			break;
+		msgvec[i].msg_len = (unsigned int)ret;
+		if (flags & MSG_WAITFORONE)
+			flags |= MSG_DONTWAIT;
+	}
+	return (i > 0) ? (int)i : (int)ret;
+}
+
 UK_TRACEPOINT(trace_posix_socket_sendto, "%d %p %d %d %p %d",
 	      int, const void *, size_t, int,
 	      const struct sockaddr *, socklen_t);
