@@ -8,6 +8,17 @@
 #ifndef __PROCESS_H_INTERNAL__
 #define __PROCESS_H_INTERNAL__
 
+#include <uk/config.h>
+#include <uk/arch/limits.h>
+
+/* Stack size used for program images started by execve() */
+#if CONFIG_LIBPOSIX_PROCESS_APP_STACK_PAGE_ORDER
+#define PPROCESS_APP_STACK_SIZE \
+	(__PAGE_SIZE * (1UL << CONFIG_LIBPOSIX_PROCESS_APP_STACK_PAGE_ORDER))
+#else
+#define PPROCESS_APP_STACK_SIZE __STACK_SIZE
+#endif
+
 #include <sys/types.h>
 #include <uk/config.h>
 

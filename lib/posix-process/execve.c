@@ -123,13 +123,13 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	 * corrupting it or wasting space. Use the threads's
 	 * stack allocator for the new stack.
 	 */
-	stack_new = uk_malloc(this_thread->_mem.stack_a, STACK_SIZE);
+	stack_new = uk_malloc(this_thread->_mem.stack_a, PPROCESS_APP_STACK_SIZE);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
 		return -ENOMEM;
 	}
 
-	loader_args.stack_size = STACK_SIZE;
+	loader_args.stack_size = PPROCESS_APP_STACK_SIZE;
 	loader_args.ctx.sp = ukarch_gen_sp((__uptr)stack_new,
 					   loader_args.stack_size);
 

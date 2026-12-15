@@ -43,6 +43,8 @@
 #include <uk/syscall.h>
 #include <uk/arch/limits.h>
 
+#include "process.h"
+
 #define UNIKRAFT_SID      0
 #define UNIKRAFT_PGID     0
 #define UNIKRAFT_PROCESS_PRIO 0
@@ -349,8 +351,8 @@ int uk_sys_prlimit64(int pid, unsigned int resource,
 		return 0;
 	switch (resource) {
 	case RLIMIT_STACK:
-		old_limit->rlim_cur = __STACK_SIZE;
-		old_limit->rlim_max = __STACK_SIZE;
+		old_limit->rlim_cur = PPROCESS_APP_STACK_SIZE;
+		old_limit->rlim_max = PPROCESS_APP_STACK_SIZE;
 		break;
 	case RLIMIT_AS:
 		old_limit->rlim_cur = RLIM_INFINITY;
