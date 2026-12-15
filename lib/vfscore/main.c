@@ -55,6 +55,9 @@
 #include <uk/trace.h>
 #include <uk/syscall.h>
 #include <uk/essentials.h>
+#if CONFIG_LIBPOSIX_PROCESS
+#include <uk/process.h>
+#endif /* CONFIG_LIBPOSIX_PROCESS */
 
 #ifdef DEBUG_VFS
 int	vfs_debug = VFSDB_FLAGS;
@@ -1985,6 +1988,97 @@ UK_SYSCALL_R_DEFINE(int, truncate, const char*, pathname, off_t, length)
 
 LFS64(truncate);
 
+/* Copy @src (without NUL) into @buf like readlink(2) */
+static ssize_t readlink_copy(const char *src, char *buf, size_t bufsize)
+{
+	size_t len = strlen(src);
+
+	if (len > bufsize)
+		len = bufsize;
+	memcpy(buf, src, len);
+	return (ssize_t)len;
+}
+
+/* Collapse duplicate '/' and drop a trailing '/' (except for "/") */
+static void path_normalize_slashes(char *p)
+{
+	char *r = p, *w = p;
+
+	while (*r) {
+		*w = *r;
+		if (*r == '/')
+			while (*(r + 1) == '/')
+				r++;
+		r++;
+		w++;
+	}
+	*w = '\0';
+	if (w - p > 1 && *(w - 1) == '/')
+		*(w - 1) = '\0';
+}
+
+/*
+ * Minimal emulation of the /proc/self magic links that runtimes use
+ * without a procfs: /proc/self/fd/<n> (e.g., realpath() implemented as
+ * open(O_PATH) + readlink(), as done by Bun) and /proc/self/exe.
+ * Returns false if @pathname is not such a link; otherwise true, with the
+ * link length or a negative errno in @size.
+ */
+static bool proc_self_readlink(const char *pathname, char *buf,
+			       size_t bufsize, ssize_t *size)
+{
+	static const char *const prefixes[] = {
+		"/proc/self/fd/", "/proc/thread-self/fd/"
+	};
+	char p[PATH_MAX];
+	struct vfscore_file *fp;
+	const char *num = NULL;
+	char *end;
+	long fd;
+	size_t i;
+
+	if (strncmp(pathname, "/proc/", 6))
+		return false;
+
+	if (!strcmp(pathname, "/proc/self/exe")) {
+#if CONFIG_LIBPOSIX_PROCESS
+		const char *exe = uk_posix_process_exe_path();
+
+		if (exe && exe[0] == '/') {
+			*size = readlink_copy(exe, buf, bufsize);
+			return true;
+		}
+#endif /* CONFIG_LIBPOSIX_PROCESS */
+		*size = -ENOENT;
+		return true;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
+		if (!strncmp(pathname, prefixes[i], strlen(prefixes[i]))) {
+			num = pathname + strlen(prefixes[i]);
+			break;
+		}
+	}
+	if (!num)
+		return false;
+
+	*size = -ENOENT;
+	fd = strtol(num, &end, 10);
+	if (end == num || *end != '\0' || fd < 0 || fd > INT_MAX)
+		return true;
+
+	fp = vfscore_get_file((int)fd);
+	if (!fp)
+		return true; /* not open, or not a VFS file */
+	strlcpy(p, fp->f_dentry->d_mount->m_path, PATH_MAX);
+	strlcat(p, "/", PATH_MAX);
+	strlcat(p, fp->f_dentry->d_path, PATH_MAX);
+	fdrop(fp);
+	path_normalize_slashes(p);
+	*size = readlink_copy(p, buf, bufsize);
+	return true;
+}
+
 UK_SYSCALL_R_DEFINE(ssize_t, readlinkat, int, dirfd, const char *, pathname,
 		    char *, buf, size_t, bufsize)
 {
@@ -2000,6 +2094,10 @@ UK_SYSCALL_R_DEFINE(ssize_t, readlinkat, int, dirfd, const char *, pathname,
 	error = ENOENT;
 	if (pathname == NULL)
 		goto out_err;
+
+	if (pathname[0] == '/' &&
+	    proc_self_readlink(pathname, buf, bufsize, &size))
+		return size;
 	error = taskat_conv(t, dirfd, pathname, path);
 	if (error)
 		goto out_err;

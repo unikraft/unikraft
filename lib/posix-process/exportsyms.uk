@@ -58,3 +58,5 @@ tgkill
 signalfd
 uk_posix_process_create_pthread
 uk_posix_process_run
+uk_posix_process_set_exe_path
+uk_posix_process_exe_path
