@@ -65,6 +65,18 @@ config LIBPOSIX_PROCESS_EXECVE
 	depends on HAVE_VFS
 	select LIBUKBINFMT
 
+config LIBPOSIX_PROCESS_APP_STACK_PAGE_ORDER
+	int "Stack size page order of execve()'d applications"
+	depends on LIBPOSIX_PROCESS_EXECVE
+	default STACK_SIZE_PAGE_ORDER
+	help
+	  Size (as a power-of-two number of pages) of the stack allocated
+	  by execve() for the new program image. Also reported as
+	  RLIMIT_STACK. Language runtimes such as JavaScriptCore (Bun,
+	  Node) or the JVM expect a Linux-like main stack (8 MiB, order 11)
+	  while Unikraft's own threads are fine with the much smaller
+	  global STACK_SIZE_PAGE_ORDER.
+
 endif
 
 config LIBPOSIX_PROCESS_MULTIPROCESS
