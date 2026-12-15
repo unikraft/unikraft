@@ -9,6 +9,7 @@
 #endif
 
 #include <errno.h>
+#include <signal.h>
 
 #include <uk/atomic.h>
 #include <uk/assert.h>
@@ -554,23 +555,12 @@ int uk_sys_epoll_ctl(const struct uk_file *epf, int op, int fd,
 	return ret;
 }
 
-int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
-			int maxevents, const struct timespec *timeout,
-			const sigset_t *sigmask, size_t sigsetsize __unused)
+static int epoll_wait_events(const struct uk_file *epf,
+			     struct epoll_event *events, int maxevents,
+			     const struct timespec *timeout)
 {
 	struct epoll_entry **list;
 	__nsec deadline;
-
-	if (unlikely(epf->vol != EPOLL_VOLID))
-		return -EINVAL;
-	if (unlikely(!events))
-		return -EFAULT;
-	if (unlikely(maxevents <= 0))
-		return -EINVAL;
-	if (unlikely(sigmask)) {
-		uk_pr_warn_once("STUB: epoll_pwait no sigmask support\n");
-		return -ENOSYS;
-	}
 
 	list = (struct epoll_entry **)epf->node;
 
@@ -649,6 +639,50 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	}
 	/* Timeout */
 	return 0;
+}
+
+int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
+			int maxevents, const struct timespec *timeout,
+			const sigset_t *sigmask, size_t sigsetsize)
+{
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	unsigned long oldmask;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	int ret;
+
+	if (unlikely(epf->vol != EPOLL_VOLID))
+		return -EINVAL;
+	if (unlikely(!events))
+		return -EFAULT;
+	if (unlikely(maxevents <= 0))
+		return -EINVAL;
+
+	if (!sigmask)
+		return epoll_wait_events(epf, events, maxevents, timeout);
+
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	/* Install the caller's signal mask for the duration of the wait and
+	 * restore it afterwards. NOTE: Unlike Linux, swapping the mask and
+	 * starting the wait is not atomic; this is the same trade-off libc
+	 * pselect()/ppoll() emulations make. Event loops such as Bun's/libuv
+	 * pass a mask on every call, so failing with -ENOSYS (the previous
+	 * behaviour) turns them into a busy loop.
+	 */
+	ret = uk_syscall_r_rt_sigprocmask(SIG_SETMASK, (long)sigmask,
+					  (long)&oldmask, (long)sigsetsize);
+	if (unlikely(ret < 0))
+		return ret;
+	ret = epoll_wait_events(epf, events, maxevents, timeout);
+	uk_syscall_r_rt_sigprocmask(SIG_SETMASK, (long)&oldmask, 0,
+				    (long)sizeof(oldmask));
+#else /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	/* Without signal support no signal can be delivered during the wait,
+	 * so the mask has no observable effect.
+	 */
+	(void)sigsetsize;
+	ret = epoll_wait_events(epf, events, maxevents, timeout);
+#endif /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	return ret;
 }
 
 /* Userspace Syscalls */
