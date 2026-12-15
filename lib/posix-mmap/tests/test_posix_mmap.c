@@ -69,4 +69,77 @@ UK_TESTCASE(posix_mmap, test_mmap)
 	vas_clean(vas);
 }
 
+#if CONFIG_LIBPOSIX_MMAP_TEST_OOM
+#include <stdlib.h>
+#include <uk/falloc.h>
+#include <uk/nofault.h>
+#include <uk/print.h>
+
+/* Same block size as the reproducer in issue #1989 */
+#define OOM_TEST_BLOCK		((1UL << 20) - UK_PAGING_PAGE_SIZE)
+
+/**
+ * Case 2 of https://github.com/unikraft/unikraft/issues/1989: once a touched
+ * anonymous mapping has taken physical memory, malloc() must not hand out
+ * memory that cannot be backed. It has to return NULL instead.
+ */
+UK_TESTCASE(posix_mmap, test_mmap_then_heap_oom)
+{
+	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	void **blocks = __NULL, **b;
+	__sz map_len, probed, heap_len = 0;
+	int unbacked = 0;
+	void *map;
+	int rc;
+
+	pm_bug_on(!pt || !pt->fa);
+
+	map_len = UK_PAGING_PAGE_ALIGN_DOWN(pt->fa->free_memory / 2);
+	map = mmap(NULL, map_len, PROT_READ | PROT_WRITE,
+		   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	UK_TEST_EXPECT(map != MAP_FAILED);
+	if (map == MAP_FAILED)
+		return;
+
+	probed = uk_nofault_probe_rw((__vaddr_t)map, map_len, 0);
+	UK_TEST_EXPECT_SNUM_EQ(probed, map_len);
+
+	/* Fill the heap. Probe each block instead of writing it directly, so
+	 * that an unbacked block makes the test fail instead of crashing.
+	 */
+	for (;;) {
+		b = malloc(OOM_TEST_BLOCK);
+		if (!b)
+			break;
+
+		probed = uk_nofault_probe_rw((__vaddr_t)b, OOM_TEST_BLOCK, 0);
+		if (probed != OOM_TEST_BLOCK) {
+			unbacked = 1;
+			free(b);
+			break;
+		}
+
+		/* Chain the blocks through their (backed) first word */
+		*b = blocks;
+		blocks = b;
+		heap_len += OOM_TEST_BLOCK;
+	}
+
+	/* Give memory back before reporting, printing may need some */
+	while (blocks) {
+		b = blocks;
+		blocks = *b;
+		free(b);
+	}
+	rc = munmap(map, map_len);
+
+	uk_pr_info("Touched %" __PRIsz " MiB of mmap(), then got %" __PRIsz
+		" MiB of backed heap%s\n", map_len >> 20, heap_len >> 20,
+		unbacked ? " before malloc() returned unbacked memory" : "");
+
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_ZERO(unbacked);
+}
+#endif /* CONFIG_LIBPOSIX_MMAP_TEST_OOM */
+
 uk_testsuite_register(posix_mmap, NULL);

@@ -17,6 +17,9 @@ endif
 LIBUKBOOT_SRCS-$(CONFIG_LIBUKBOOT_MAINTHREAD) += $(LIBUKBOOT_BASE)/shutdown_req.c
 LIBUKBOOT_SRCS-$(CONFIG_LIBUKBOOT_MAINTHREAD) += $(LIBUKBOOT_BASE)/shutdown_req.c|isr
 
+# Fills the heap, so not part of LIBUKTEST_ALL
+LIBUKBOOT_SRCS-$(CONFIG_LIBUKBOOT_TEST_HEAP_GROW) += $(LIBUKBOOT_BASE)/tests/test_heap.c
+
 # The main() is in the separate library to fool the LTO. Which is
 # trying to resolve the main() function call to whatever is available
 # during liking the library object file. And this will be the weak
