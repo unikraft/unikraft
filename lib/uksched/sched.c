@@ -306,10 +306,24 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
-	/* remove from scheduling queue */
-	uk_sched_thread_remove(thread);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
+
+	if (thread == uk_thread_current()) {
+		/* Termination callbacks may block (e.g., closing the last
+		 * reference to a file on a remote filesystem waits for the
+		 * server's reply). A thread can only block while it is
+		 * attached to a scheduler, so call the termination table
+		 * before removing ourselves from the scheduling queue.
+		 */
+		uk_thread_set_exited(thread);
+		uk_sched_thread_remove(thread);
+	} else {
+		/* remove from scheduling queue */
+		uk_sched_thread_remove(thread);
+		/* causes calling termination table (on the caller's context,
+		 * which is attached to a scheduler and can thus block)
+		 */
+		uk_thread_set_exited(thread);
+	}
 
 	if (thread == uk_thread_current()) {
 		/* enqueue thread for garbage collecting */
