@@ -50,6 +50,7 @@ static void uk_sigact_term(int __unused sig)
 
 	uk_pr_info("pid: %d terminated by signal\n", pprocess->pid);
 
+	pprocess_check_exit_mainthread(pprocess);
 	pprocess_exit(pprocess, POSIX_PROCESS_KILLED, sig);
 	uk_sched_thread_exit(); /* noreturn */
 }

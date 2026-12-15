@@ -228,6 +228,16 @@ void pprocess_exit(struct posix_process *pprocess,
 	}
 }
 
+void pprocess_check_exit_mainthread(struct posix_process *pprocess)
+{
+	UK_ASSERT(pprocess);
+
+	if (unlikely(!pprocess_thread_main && pprocess->pid == UK_PID_INIT))
+		UK_CRASH("Invalid system configuration:\n"
+			 "Process exit or fatal signals on PID 1 require a separate main thread\n"
+			 "Select LIBUKBOOT_MAINTHREAD\n");
+}
+
 /* NOTE: The man pages of _exit(2) say:
  *       "In glibc up to version 2.3, the _exit() wrapper function invoked
  *        the kernel system call of the same name.  Since glibc 2.3, the
@@ -251,10 +261,15 @@ UK_LLSYSCALL_R_DEFINE(int, exit, int, status)
 
 	/* Last thread, exit the process */
 	if (uk_list_is_singular(&this_pthread->process->threads)) {
+		pprocess_check_exit_mainthread(this_pthread->process);
 		pprocess_exit(this_pthread->process, POSIX_PROCESS_EXITED,
 			      status);
 		uk_sched_thread_exit();
 	}
+
+	/* Exiting the boot thread directly also prevents shutdown */
+	if (unlikely(this_pthread->tid == UK_PID_INIT))
+		pprocess_check_exit_mainthread(this_pthread->process);
 
 	pprocess_exit_pthread(this_pthread, POSIX_THREAD_EXITED, status);
 	uk_sched_thread_exit();
@@ -267,6 +282,7 @@ UK_LLSYSCALL_R_DEFINE(int, exit_group, int, status)
 	pprocess = uk_pprocess_current();
 	UK_ASSERT(pprocess);
 
+	pprocess_check_exit_mainthread(pprocess);
 	pprocess_exit(pprocess, POSIX_PROCESS_EXITED, status);
 	uk_sched_thread_exit();
 }

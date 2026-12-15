@@ -37,15 +37,15 @@ A summary of the syscalls provided by libposix-process and their behavior on eac
 | *clone()*                  | No (`ENOSYS`)     | Yes (`ENOTSUP` on `CLONE_VFORK`) | Yes          |
 | *vfork()*                  | No (`ENOSYS`)     | No (`ENOSYS`)                    | Yes          |
 | *execve()*                 | No (`ENOSYS`)     | Conditional [^2]                 | Yes          |
-| *_exit()* / *exit_group()* | Conditional [^1]  | Yes                              | Yes          |
+| *_exit()* / *exit_group()* | Conditional [^1]  | Conditional [^1]                 | Conditional [^1] |
 | *wait4()* / *waitid()*     | No (`ECHILD`)     | No (`ECHILD`)                    | Yes          |
 
 [^1]: When `CONFIG_LIBUKBOOT_MAINTHREAD` is selected, the application is executed on a dedicated `uk_thread`.
-In that case, single process single thread configurations can emulate `_exit()` and `exit_group()`, as any of these syscalls will result in cleanly terminating the underlying `uk_thread`.
-If `CONFIG_LIBUKBOOT_MAINTHREAD` is not selected, the application executes on Unikraft's boot thread, which cannot be terminated.
-Similarly if `CONFIG_LIBUKSCHED` is not selected, the application executes without being backed by an underlying `uk_thread`.
-For these reasons `_exit()` / `exit_group()` cannot be meaningfully implemented under such configurations.
-Since these syscalls never return, and thus cannot signal failure to their caller, calling them is an unrecoverable runtime error, on which Unikraft will panic with an appropriate error message.
+In that case, single-thread configurations can emulate `_exit()` and `exit_group()`, and multithreaded or multiprocess configurations can terminate PID 1 via `_exit()`, `exit_group()`, or fatal signals.
+If `CONFIG_LIBUKBOOT_MAINTHREAD` is not selected, PID 1 runs on Unikraft's boot thread, which cannot be terminated; returning from `main()` still shuts down cleanly, and secondary threads or child processes can still exit normally.
+Similarly, if `CONFIG_LIBUKSCHED` is not selected, the application executes without an underlying `uk_thread`.
+For these reasons, terminating PID 1 via `_exit()`, `exit_group()`, or fatal signals is not supported without `CONFIG_LIBUKBOOT_MAINTHREAD`.
+Since these paths never return and cannot report an error to the caller, hitting them is an unrecoverable runtime error that causes Unikraft to panic with a diagnostic message.
 
 [^2]: Calling `execve()` without multiprocessing support is possible, and results into the calling process' context being replaced with that of the executed program.
 Because `execve()` is passed a filesystem path, `CONFIG_LIBPOSIX_PROCESS_EXECVE` depends on VFS.
