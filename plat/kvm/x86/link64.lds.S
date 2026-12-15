@@ -26,7 +26,11 @@
 #include <uk/arch/limits.h> /* for __PAGE_SIZE */
 #include <uk/plat/common/common.lds.h>
 
+#if CONFIG_KVM_X86_IMAGE_BASE
+#define BASE_ADDR CONFIG_KVM_X86_IMAGE_BASE
+#else
 #define BASE_ADDR 0x100000
+#endif
 
 PHDRS
 {

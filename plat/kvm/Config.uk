@@ -137,6 +137,20 @@ config KVM_VMM_FIRECRACKER
 endchoice
 endif
 
+config KVM_X86_IMAGE_BASE
+	hex "Physical/virtual load address of the kernel image"
+	depends on ARCH_X86_64 && KVM_BOOT_PROTO_MULTIBOOT
+	default 0x100000
+	help
+	  Address at which the x86_64 KVM kernel image is linked and loaded
+	  (identity mapped). The default of 1 MiB collides with non-PIE
+	  (ET_EXEC) Linux binaries, which are linked at fixed low addresses
+	  (e.g. 0x400000 or 0x200000). Raising it keeps the low part of the
+	  address space free so such binaries can be mapped at their link
+	  addresses. Must be 2 MiB aligned and below 4 GiB, and the guest
+	  needs more memory than this address (e.g., 0x20000000 needs a VM
+	  with well over 512 MiB of RAM).
+
 config KVM_VMM_QEMU_ISA_DEBUG_EXIT
 	bool "Use QEMU isa-debug-exit device for shutdown"
 	depends on LIBUKPM
