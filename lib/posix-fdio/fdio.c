@@ -160,12 +160,15 @@ ssize_t uk_sys_preadv2(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 	int use_pos;
 	int iolock;
 
-	if (unlikely(flags & RWF_NOWAIT)) {
-		uk_pr_warn_once("STUB: preadv2 flag RWF_NOWAIT not supported");
-		return -EINVAL; /* Not supported */
-	}
-
 	mode = of->mode;
+
+	/* RWF_NOWAIT: a single attempt that fails with -EAGAIN instead of
+	 * blocking when no data is available, like on O_NONBLOCK files.
+	 * (Bun reads stdin this way and only falls back to read() on
+	 * EOPNOTSUPP/ENOSYS, so rejecting the flag broke terminal input.)
+	 */
+	if (flags & RWF_NOWAIT)
+		mode |= O_NONBLOCK;
 
 	if (unlikely(!_CAN_READ(mode)))
 		return -EINVAL;
@@ -173,7 +176,8 @@ ssize_t uk_sys_preadv2(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 		return -EINVAL;
 	if (unlikely(!iov && iovcnt))
 		return -EFAULT;
-	if (unlikely(offset < 0))
+	/* -1 means "use and update the file position", like readv() */
+	if (unlikely(offset < -1))
 		return -EINVAL;
 
 	seekable = _IS_SEEKABLE(mode);
@@ -338,8 +342,11 @@ ssize_t uk_sys_pwritev2(struct uk_ofile *of, const struct iovec *iov,
 		return -EINVAL;
 	if (unlikely(!iov && iovcnt))
 		return -EFAULT;
-	if (unlikely(offset < 0))
+	/* -1 means "use and update the file position", like writev() */
+	if (unlikely(offset < -1))
 		return -EINVAL;
+	if (flags & RWF_NOWAIT)
+		mode |= O_NONBLOCK;
 
 	seekable = _IS_SEEKABLE(mode);
 	use_pos = seekable && offset == -1;
