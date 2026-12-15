@@ -446,6 +446,15 @@ static __ssz vtcons_out(struct uk_console *con, const char *buf, __sz len)
 				      &sg, sg.sg_nseg, 0);
 	if (unlikely(rc < 0)) {
 		uk_free(vtcons_a, txbuf);
+		if (rc == -ENOSPC) {
+			/* TX ring is full: nothing was queued. Kick the host
+			 * so it drains the ring and report 0 bytes written;
+			 * callers retry (blocking path) or wait for the TX
+			 * completion event (async path).
+			 */
+			virtqueue_host_notify(port->txq.vq);
+			return 0;
+		}
 		return rc;
 	}
 

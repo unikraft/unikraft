@@ -102,11 +102,33 @@ static inline struct consolefd_alloc *to_consf(const struct uk_file *f)
 	return __containerof(f, struct consolefd_alloc, f);
 }
 
+/* Write all of @buf[@len] to @cons, retrying while the driver reports a
+ * full TX queue (0 bytes written). Returns @len or a negative error.
+ */
+static __ssz _console_out_full(struct uk_console *cons,
+			       const char *buf, __sz len)
+{
+	__sz done = 0;
+	__ssz rc;
+
+	while (done < len) {
+		rc = uk_console_out_direct(cons, buf + done, len - done);
+		if (unlikely(rc < 0))
+			return rc;
+		if (rc == 0) {
+			uk_sched_yield();
+			continue;
+		}
+		done += (__sz)rc;
+	}
+	return (__ssz)len;
+}
+
 #if CONFIG_LIBUKFILE_CONSOLE_OUT_NOCARRIAGERETURN
 static inline __ssz _console_out(struct uk_console *cons,
 				 const char *buf, __sz len)
 {
-	return uk_console_out_direct(cons, buf, len);
+	return _console_out_full(cons, buf, len);
 }
 #else /* !CONFIG_LIBUKFILE_CONSOLE_OUT_NOCARRIAGERETURN */
 /* TODO: Some consoles require both a newline and a carriage return to
@@ -132,14 +154,14 @@ static inline __ssz _console_out(struct uk_console *cons,
 		if (next_nl) {
 			off = next_nl - buf;
 
-			if ((rc = uk_console_out_direct(cons, buf, off)) < 0)
+			if ((rc = _console_out_full(cons, buf, off)) < 0)
 				return rc;
-			if ((rc = uk_console_out_direct(cons, "\r\n", 2)) < 0)
+			if ((rc = _console_out_full(cons, "\r\n", 2)) < 0)
 				return rc;
 			buf = next_nl + 1;
 			l -= off + 1;
 		} else {
-			if ((rc = uk_console_out_direct(cons, buf, l)) < 0)
+			if ((rc = _console_out_full(cons, buf, l)) < 0)
 				return rc;
 			break;
 		}
@@ -416,12 +438,16 @@ static ssize_t serial_write_async(const struct uk_file *f,
 		char *buf = iov[i].iov_base;
 		size_t len = iov[i].iov_len;
 
-		if (unlikely(!buf && len))
-			return -EFAULT;
+		if (unlikely(!buf && len)) {
+			uk_mutex_unlock(&consf->mtx);
+			return total ? total : -EFAULT;
+		}
 
 		rc = _console_out_nb(cons, buf, len);
-		if (unlikely(rc < 0))
-			return (ssize_t)rc;
+		if (unlikely(rc < 0)) {
+			uk_mutex_unlock(&consf->mtx);
+			return total ? total : (ssize_t)rc;
+		}
 
 		total += rc;
 		if (!rc || (__sz)rc < len) {
