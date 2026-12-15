@@ -8,6 +8,10 @@
 #include <uk/refcount.h>
 #include <uk/semaphore.h>
 
+#if CONFIG_LIBPOSIX_FUTEX
+#include <uk/futex.h>
+#endif /* CONFIG_LIBPOSIX_FUTEX */
+
 #include "process.h"
 #include "sigset.h"
 #include "siginfo.h"
@@ -203,10 +207,42 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	return 0;
 }
 
+/* Make @thread notice a signal it does not block: wake it from
+ * pause()/rt_sigsuspend(), or interrupt a futex wait (-EINTR) so that the
+ * signal is delivered when that syscall returns, as on Linux. Without the
+ * latter, a handshake like JavaScriptCore's thread suspension for GC
+ * (signal the thread, then wait for its handler) deadlocks whenever the
+ * target thread is blocked on a futex.
+ */
+static void pthread_signal_notify(struct posix_thread *thread, int signum)
+{
+	if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL) {
+		uk_semaphore_up(&thread->signal->deliver_semaphore);
+		return;
+	}
+#if CONFIG_LIBPOSIX_FUTEX
+	if (signum && !IS_MASKED(thread, signum) && thread->thread &&
+	    thread->thread != uk_thread_current())
+		uk_futex_interrupt(thread->thread);
+#endif /* CONFIG_LIBPOSIX_FUTEX */
+}
+
+static void pprocess_signal_wake_paused(struct posix_process *pproc,
+					int signum)
+{
+	struct posix_thread *thread, *threadn;
+
+	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
+		if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL ||
+		    (signum && !IS_MASKED(thread, signum))) {
+			pthread_signal_notify(thread, signum);
+		}
+	}
+}
+
 int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 {
 	struct posix_process *pproc = NULL;
-	struct posix_thread *thread, *threadn;
 	int rc;
 
 	if (unlikely(signum != 0 && !IS_VALID(signum)))
@@ -266,10 +302,7 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 		return rc;
 
 	/* Wake up any threads that may be paused */
-	uk_pprocess_foreach_pthread(pproc, thread, threadn) {
-		if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-			uk_semaphore_up(&thread->signal->deliver_semaphore);
-	}
+	pprocess_signal_wake_paused(pproc, signum);
 
 	return 0;
 }
@@ -307,8 +340,7 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 		return rc;
 	}
 
-	if (pthread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-		uk_semaphore_up(&pthread->signal->deliver_semaphore);
+	pthread_signal_notify(pthread, signum);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 	pthread_signal_files_notify(pproc, pthread, signum);
@@ -390,6 +422,8 @@ int pprocess_signal_tdesc_init(struct posix_thread *thread)
 	td = thread->signal;
 
 	uk_sigemptyset(&td->mask);
+	uk_sigemptyset(&td->sigsuspend_saved_mask);
+	td->sigsuspend_restore = false;
 	uk_sigemptyset(&td->sigqueue.pending);
 
 	pprocess_signal_foreach(signum)

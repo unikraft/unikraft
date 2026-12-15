@@ -61,6 +61,7 @@
 #include <uk/spinlock.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
+#include <uk/futex.h>
 
 /** @struct uk_futex
  *  @brief Futex structure.
@@ -68,6 +69,7 @@
 struct uk_futex {
 	uint32_t *uaddr; /** The futex address. */
 	struct uk_thread *thread; /** The thread waiting on the futex. */
+	int interrupted; /** Woken by uk_futex_interrupt() (signal) */
 	struct uk_list_head list_node; /** The list containing all the futexes
 					 * on which the threads are waiting.
 					 */
@@ -145,6 +147,10 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 			uk_spin_unlock(&futex_list_lock);
 			uk_lcpu_restore_irqf(irqf);
 
+			if (f_tmp->interrupted) {
+				uk_pr_debug("FUTEX_WAIT: Interrupted\n");
+				return -EINTR;
+			}
 			uk_pr_debug("FUTEX_WAIT: Woke up because of timeout\n");
 			return -ETIMEDOUT;
 		}
@@ -153,6 +159,33 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 	uk_lcpu_restore_irqf(irqf);
 
 	return 0;
+}
+
+int uk_futex_interrupt(struct uk_thread *thread)
+{
+	struct uk_futex *f;
+	unsigned long irqf;
+	int woken = 0;
+
+	UK_ASSERT(thread);
+
+	irqf = uk_lcpu_save_irqf();
+	uk_spin_lock(&futex_list_lock);
+	uk_list_for_each_entry(f, &futex_list, list_node) {
+		if (f->thread == thread) {
+			/* Leave the entry in the list: futex_wait() removes
+			 * it and reports -EINTR.
+			 */
+			f->interrupted = 1;
+			uk_thread_wake(thread);
+			woken = 1;
+			break;
+		}
+	}
+	uk_spin_unlock(&futex_list_lock);
+	uk_lcpu_restore_irqf(irqf);
+
+	return woken;
 }
 
 /**
