@@ -274,13 +274,13 @@ static int uk_9pfs_lookup(struct vnode *dvp, const char *name,
 			rc = PTR2ERR(stat_req);
 			goto out_fid;
 		}
+		uk_9pdev_req_remove(dev, stat_req);
+
 		if (!(stat.valid & UK_9P_GETATTR_MODE)
 		    || !(stat.valid & UK_9P_GETATTR_SIZE)) {
 			rc = -EIO;
-			goto out;
+			goto out_fid;
 		}
-
-		uk_9pdev_req_remove(dev, stat_req);
 
 		if (vfscore_vget(dvp->v_mount, stat.qid.path, &vp)) {
 			/* Already in cache. */
@@ -377,6 +377,8 @@ static int uk_9pfs_create_generic(struct vnode *dvp, const char *name,
 
 	/* Clone parent fid. */
 	fid = uk_9p_walk(dev, UK_9PFS_VFID(dvp), NULL);
+	if (PTRISERR(fid))
+		return -PTR2ERR(fid);
 
 	rc = uk_9p_create(dev, fid, name, uk_9pfs_perm_from_posix_mode(mode),
 			UK_9P_OTRUNC | UK_9P_OWRITE, NULL);
@@ -393,10 +395,25 @@ static int uk_9pfs_create(struct vnode *dvp, const char *name, mode_t mode)
 		return EINVAL;
 
 	if (md->proto == UK_9P_PROTO_2000L) {
-		struct uk_9pfid *fid =
-		    uk_9p_walk(md->dev, UK_9PFS_VFID(dvp), NULL);
-		return -uk_9p_lcreate(md->dev, fid, name,
-				UK_9P_DOTL_WRONLY | UK_9P_DOTL_APPEND, mode, 0);
+		struct uk_9pfid *fid;
+		int rc;
+
+		if (strlen(name) > NAME_MAX)
+			return ENAMETOOLONG;
+
+		/* Clone parent fid. On success, TLCREATE turns it into an open
+		 * fid for the new file, which we do not need: the file is
+		 * opened separately via lookup + open. Release it again.
+		 */
+		fid = uk_9p_walk(md->dev, UK_9PFS_VFID(dvp), NULL);
+		if (PTRISERR(fid))
+			return -PTR2ERR(fid);
+
+		rc = uk_9p_lcreate(md->dev, fid, name,
+				   UK_9P_DOTL_WRONLY | UK_9P_DOTL_APPEND,
+				   mode, 0);
+		uk_9pfid_put(fid);
+		return -rc;
 
 	} else if (md->proto == UK_9P_PROTO_2000U) {
 		return uk_9pfs_create_generic(dvp, name, mode);
