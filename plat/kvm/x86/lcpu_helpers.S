@@ -78,7 +78,7 @@ ldmxcsr_rval_addr:
  * Enable the XSAVE feature. Jump to the fail label if not successful.
  *
  * @in: ECX according to uk_arch_x86_64_cpuid(eax=0x1)
- * @clobbers: RDI
+ * @clobbers: RAX, RDX, RDI
  */
 .macro LCPU_ENABLE_XSAVE fail_label
 	testl	$(UK_ARCH_X86_64_CPUID1_ECX_XSAVE), %ecx
@@ -87,6 +87,13 @@ ldmxcsr_rval_addr:
 	movq	%cr4, %rdi
 	orl	$(UK_ARCH_X86_64_CR4_OSXSAVE), %edi
 	movq	%rdi, %cr4
+
+	movq	%rcx, %rdi
+	xorl	%ecx, %ecx
+	xgetbv
+	orl	$(UK_ARCH_X86_64_XCR0_SSE), %eax
+	xsetbv
+	movq	%rdi, %rcx
 .endm
 
 /**
