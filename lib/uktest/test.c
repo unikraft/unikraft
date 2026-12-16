@@ -50,6 +50,7 @@ struct uk_test_stats {
 	unsigned int total;
 	unsigned int fail;
 	unsigned int success;
+	unsigned int skip;
 };
 
 static struct uk_test_stats testsuite_stats = {0};
@@ -97,6 +98,8 @@ uk_test_print_stats(struct uk_init_ctx *ictx __unused)
 			   "%d failed"
 			   UK_ANSI_MOD_RESET
 			   ", ", failed);
+	if (testcase_stats.skip > 0)
+		uk_pr_info("%u skipped, ", testcase_stats.skip);
 	uk_pr_info("%d total\n", testcase_stats.total);
 
 	/*
@@ -204,6 +207,8 @@ uk_testsuite_run(struct uk_testsuite *suite)
 			testcase_stats.success++;
 			testassert_stats.success += stats.success;
 		}
+		if (esac->skipped)
+			testcase_stats.skip++;
 #endif /* CONFIG_LIBUKTEST_LOG_STATS */
 	}
 
