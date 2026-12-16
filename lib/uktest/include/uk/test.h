@@ -182,6 +182,9 @@
 #define UKT_CLR_FAILED		UK_ANSI_MOD_BOLD			\
 				UK_ANSI_MOD_COLORFG(UK_ANSI_COLOR_WHITE)\
 				UK_ANSI_MOD_COLORBG(UK_ANSI_COLOR_RED)
+#define UKT_CLR_SKIPPED		UK_ANSI_MOD_BOLD			\
+				UK_ANSI_MOD_COLORFG(UK_ANSI_COLOR_BLACK)\
+				UK_ANSI_MOD_COLORBG(UK_ANSI_COLOR_YELLOW)
 #define UKT_CLR_FILE		UK_ANSI_MOD_COLORFG(UK_ANSI_COLOR_CYAN)
 #define UKT_CLR_LINE		UK_ANSI_MOD_COLORFG(UK_ANSI_COLOR_MAGENTA)
 #define LVLC_TESTNAME		UK_ANSI_MOD_COLORFG(UK_ANSI_COLOR_CYAN)
@@ -190,6 +193,7 @@
 #define UKT_CLR_RESET		"]"
 #define UKT_CLR_PASSED		"["
 #define UKT_CLR_FAILED		"["
+#define UKT_CLR_SKIPPED		"["
 #define UKT_CLR_FILE
 #define UKT_CLR_LINE
 #define LVLC_TESTNAME
@@ -197,6 +201,7 @@
 
 #define UKT_PASSED		UKT_CLR_PASSED " PASSED " UKT_CLR_RESET
 #define UKT_FAILED		UKT_CLR_FAILED " FAILED " UKT_CLR_RESET
+#define UKT_SKIPPED		UKT_CLR_SKIPPED " SKIPPED " UKT_CLR_RESET
 
 /* Custom print method. */
 #define uk_test_printf(fmt, ...)					\
@@ -253,6 +258,8 @@ struct uk_testcase {
 	struct uk_assert *asserts;
 	/* Name of the file where the test case exists. */
 	const char *file;
+	/* Set to non-zero when the test case has been skipped. */
+	unsigned int skipped;
 } __packed;
 
 
@@ -376,7 +383,8 @@ struct uk_testsuite {
 		.desc = dsc,						\
 		.func = _UK_TESTCASE_NAME(suite, fn),			\
 		.asserts = _UK_TESTCASE_ASSERTTAB_START(suite, fn),	\
-		.file = __FILE__					\
+		.file = __FILE__,					\
+		.skipped = 0						\
 	};								\
 	void _UK_TESTCASE_NAME(suite, fn)(				\
 		struct uk_testcase *esac __maybe_unused)
@@ -610,6 +618,39 @@ _uk_test_find_assert(struct uk_testcase *esac, unsigned short line)
 }
 
 
+#ifdef CONFIG_LIBUKTEST_LOG_TESTS
+/**
+ * Log a message together with its result, aligned to the result column.
+ *
+ * @param result
+ *   The result to print (one of UKT_PASSED, UKT_FAILED, UKT_SKIPPED).
+ * @param fmt
+ *   The formatted string to print in front of the result.
+ * @param ap
+ *   The arguments of the formatted string.
+ */
+static void __maybe_unused
+_uk_test_log_result(const char *result, const char *fmt, va_list ap)
+{
+	int pad_len;
+	char msg[UKT_COLWIDTH];
+
+	/* Save formatted message to buffer. */
+	vsnprintf(msg, sizeof(msg), fmt, ap);
+
+	/* Output the result. */
+	pad_len = UKT_COLWIDTH - strlen(msg);
+	UK_ASSERT(pad_len >= 0);
+
+	uk_test_printf("%s %*.*s %s\n",
+		       msg,
+		       pad_len, pad_len,
+		       UKT_PADDING,
+		       result);
+}
+#endif /* CONFIG_LIBUKTEST_LOG_TESTS */
+
+
 /**
  * Perform an assertion; saving and logging its result.
  *
@@ -629,23 +670,10 @@ _uk_test_do_assert(struct uk_testcase *esac, unsigned short line, int cond,
 	struct uk_assert *assert;
 #ifdef CONFIG_LIBUKTEST_LOG_TESTS
 	va_list ap;
-	int pad_len;
-	char msg[UKT_COLWIDTH];
 
-	/* Save formatted message to buffer. */
 	va_start(ap, fmt);
-	vsnprintf(msg, sizeof(msg), fmt, ap);
+	_uk_test_log_result(cond ? UKT_PASSED : UKT_FAILED, fmt, ap);
 	va_end(ap);
-
-	/* Output the result. */
-	pad_len = UKT_COLWIDTH - strlen(msg);
-	UK_ASSERT(pad_len >= 0);
-
-	uk_test_printf("%s %*.*s %s\n",
-		       msg,
-		       pad_len, pad_len,
-		       UKT_PADDING,
-		       cond ? UKT_PASSED : UKT_FAILED);
 #endif
 	assert = _uk_test_find_assert(esac, line);
 
@@ -698,6 +726,68 @@ _uk_test_do_assert(struct uk_testcase *esac, unsigned short line, int cond,
 	)
 
 #define UK_TEST_ASSERT(cond) UK_TEST_EXPECT(cond)
+
+
+/**
+ * Mark a case as skipped; logging the reason.
+ *
+ * @param esac
+ *   The case to skip.
+ * @param fmt...
+ *   The formatted string to print as the reason for skipping the case.
+ */
+static void __maybe_unused
+_uk_test_do_skip(struct uk_testcase *esac, const char *fmt __maybe_unused, ...)
+{
+#ifdef CONFIG_LIBUKTEST_LOG_TESTS
+	va_list ap;
+
+	va_start(ap, fmt);
+	_uk_test_log_result(UKT_SKIPPED, fmt, ap);
+	va_end(ap);
+#endif /* CONFIG_LIBUKTEST_LOG_TESTS */
+
+	UK_ASSERT(esac);
+
+	esac->skipped = 1;
+}
+
+
+/**
+ * Skip the remainder of a test case, e.g. because a requirement of the case
+ * turns out to be missing at runtime.  The macro returns from the case, so it
+ * must be used directly in the body of `UK_TESTCASE`.
+ *
+ * @param fmt
+ *   Formatted string to print as the reason for skipping the case.
+ */
+#define UK_TEST_SKIP(fmt, ...)						\
+	do {								\
+		_uk_test_do_skip(esac, fmt, ##__VA_ARGS__);		\
+		return;							\
+	} while (0)
+
+
+/**
+ * Create a test case that is always skipped.  This is used in place of
+ * `UK_TESTCASE` when the case cannot be built, e.g. because it depends on a
+ * library that is not selected.  This way, the case is still reported.
+ *
+ * @param suite
+ *   The test suite of the case.
+ * @param fn
+ *   The name of the skipped case.
+ * @param reason
+ *   The reason for skipping the case.
+ */
+#define UK_TESTCASE_SKIP(suite, fn, reason)				\
+	UK_TESTCASE(suite, fn)						\
+	{								\
+		UK_TEST_SKIP("%s", reason);				\
+	}								\
+	/* Repeat the declaration to consume the trailing semicolon. */	\
+	void _UK_TESTCASE_NAME(suite, fn)(				\
+		struct uk_testcase *esac __maybe_unused)
 
 
 /**

@@ -85,6 +85,42 @@ In order to achieve consistency in the use of `uktest` across the Unikraft code 
 1. Every library implementing one or more suites of tests must have a new menuconfig housing all test suite options under the name `LIBNAME_TEST`.
    This menuconfig option must invoke all the suites if `LIBUKTEST_ALL` is set to true.
 
+## Skipping Tests
+
+Often, a test case cannot run in every configuration of Unikraft: it may depend on a library which is not part of the build, or on something which is only known at runtime.
+Rather than leaving such a case out, where it would silently go missing from the results, we mark it as skipped.
+A skipped case neither passes nor fails: it is reported as `SKIPPED` along with the reason, and it is counted separately in the test statistics.
+This way, the requirements are expressed per test case and the test suite remains organized around the functionality under test.
+
+To skip a case at runtime, invoke the `UK_TEST_SKIP` macro with the reason, for example:
+
+```c
+UK_TESTCASE(uktest_mycase_testsuite, uktest_test_case)
+{
+        if (!uk_sched_current())
+                UK_TEST_SKIP("requires a scheduler");
+
+        /* ... */
+}
+```
+
+The macro returns from the case, so it must be used directly in the body of the case, and the assertions which follow are not evaluated.
+
+When the case cannot even be built, e.g. because it uses a library which is not selected, we simply replace it with `UK_TESTCASE_SKIP`.
+It has three input parameters: the suite, the canonical name for the case, and the reason:
+
+```c
+#if CONFIG_LIBUKRANDOM
+UK_TESTCASE(uktest_mycase_testsuite, uktest_test_random)
+{
+        /* ... */
+}
+#else /* !CONFIG_LIBUKRANDOM */
+UK_TESTCASE_SKIP(uktest_mycase_testsuite, uktest_test_random,
+                 "requires CONFIG_LIBUKRANDOM");
+#endif /* !CONFIG_LIBUKRANDOM */
+```
+
 ## Key Functions and Data Structures
 
 The key structure used is `uk_testcase` defined as:
@@ -101,6 +137,8 @@ struct uk_testcase {
 	struct uk_assert *asserts;
 	/* Name of the file where the test case exists. */
 	const char *file;
+	/* Set to non-zero when the test case has been skipped. */
+	unsigned int skipped;
 };
 ```
 
