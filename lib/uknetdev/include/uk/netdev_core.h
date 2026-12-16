@@ -136,9 +136,7 @@ struct uk_hwaddr {
 #define UK_NETDEV_F_TXQ_INTR_BIT	1
 #define UK_NETDEV_F_TXQ_INTR		(1UL << UK_NETDEV_F_TXQ_INTR_BIT)
 
-/* Indicates that UK_NETBUF_F_PARTIAL_CSUM and UK_NETBUF_F_DATA_VALID is
- * supported by the device
- */
+/* The device can complete checksums in transmitted netbufs. */
 #define UK_NETDEV_F_PARTIAL_CSUM_BIT	2
 #define UK_NETDEV_F_PARTIAL_CSUM	(1UL << UK_NETDEV_F_PARTIAL_CSUM_BIT)
 
@@ -150,6 +148,9 @@ struct uk_hwaddr {
 /* Indicates that the network device supports receiving packets with LRO. */
 #define UK_NETDEV_F_LRO_BIT		4
 #define UK_NETDEV_F_LRO			(1UL << UK_NETDEV_F_LRO_BIT)
+
+/* Received netbufs can carry validated or partial checksum metadata. */
+#define UK_NETDEV_F_RX_CSUM		0x20UL
 
 #define uk_netdev_rxintr_supported(feature)	\
 	(feature & (UK_NETDEV_F_RXQ_INTR))
@@ -539,6 +540,12 @@ struct uk_netdev {
 	struct uk_netdev_stats _stats;
 	__spinlock _stats_lock;
 #endif /* CONFIG_LIBUKNETDEV_STATS */
+
+	/** Optional transmit path that leaves notification to tx_flush. */
+	uk_netdev_tx_one_t tx_one_deferred;
+	/** Notify the device of pending packets on a transmit queue. */
+	void (*tx_flush)(struct uk_netdev *dev,
+			 struct uk_netdev_tx_queue *queue);
 };
 
 #ifdef __cplusplus

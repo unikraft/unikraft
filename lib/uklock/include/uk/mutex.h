@@ -76,7 +76,7 @@ static inline int uk_mutex_is_recursive(const struct uk_mutex *m)
 #define _UK_MUTEX_CONTESTED	0x2
 #define _UK_MUTEX_STATE_MASK	(_UK_MUTEX_UNOWNED | _UK_MUTEX_CONTESTED)
 
-#if CONFIG_LIBUKLOCK_MUTEX_ATOMIC
+#if CONFIG_LIBUKLOCK_MUTEX_ATOMIC || CONFIG_HAVE_SMP
 #define _uk_mutex_lock_fetch(m, v, tid)					\
 	__atomic_compare_exchange_n(&(m)->lock,				\
 		v, tid, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)
@@ -209,6 +209,15 @@ static inline int uk_mutex_trylock(struct uk_mutex *m)
 		return 1;
 	}
 	return _uk_mutex_trylock_wait(m, tid, v);
+}
+
+/* The returned owner may change immediately. Use it for identity checks. */
+static inline const struct uk_thread *
+uk_mutex_owner_snapshot(struct uk_mutex *m)
+{
+	__uptr owner = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
+
+	return (const struct uk_thread *)(owner & ~_UK_MUTEX_STATE_MASK);
 }
 
 static inline int uk_mutex_is_locked(struct uk_mutex *m)

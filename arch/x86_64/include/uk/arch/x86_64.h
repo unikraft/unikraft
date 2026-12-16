@@ -18,6 +18,8 @@ extern "C" {
 /* CPUID feature bits in ECX and EDX when EAX=1 */
 /** x2APIC feature */
 #define UK_ARCH_X86_64_CPUID1_ECX_X2APIC		(1 << 21)
+/** Local APIC TSC-deadline timer feature */
+#define UK_ARCH_X86_64_CPUID1_ECX_TSC_DEADLINE		0x01000000
 /** XSAVE feature */
 #define UK_ARCH_X86_64_CPUID1_ECX_XSAVE			(1 << 26)
 /** OS XSAVE enabled */
@@ -44,6 +46,8 @@ extern "C" {
 #define UK_ARCH_X86_64_CPUID7_ECX_OSPKE			(1 << 4)
 /** 5-level paging */
 #define UK_ARCH_X86_64_CPUID7_ECX_LA57			(1 << 16)
+/** Supervisor mode execution protection */
+#define UK_ARCH_X86_64_CPUID7_EBX_SMEP			0x00000080
 /** AVX-512 Foundation feature bit */
 #define UK_ARCH_X86_64_CPUID7_EBX_AVX512F		(1 << 16)
 /** RDSEED instruction */
@@ -124,6 +128,8 @@ extern "C" {
 #define UK_ARCH_X86_64_CR4_FSGSBASE			(1 << 16)
 /** Enable XSAVE, extended states */
 #define UK_ARCH_X86_64_CR4_OSXSAVE			(1 << 18)
+/** Enable supervisor mode execution protection */
+#define UK_ARCH_X86_64_CR4_SMEP				0x00100000
 /** Enable protection keys */
 #define UK_ARCH_X86_64_CR4_PKE				(1 << 22)
 
@@ -144,6 +150,8 @@ extern "C" {
 #define UK_ARCH_X86_64_XCR0_PKRU			(1 << 9)
 
 /* Model-specific register addresses */
+/** Local APIC TSC deadline */
+#define UK_ARCH_X86_64_MSR_TSC_DEADLINE			0x6e0
 /** FS base register in 64-bit mode */
 #define UK_ARCH_X86_64_MSR_FS_BASE			0xc0000100
 /** GS base register in 64-bit mode */
@@ -436,6 +444,9 @@ extern "C" {
 #define UK_ARCH_X86_64_APIC_MSR_TIMER_DCR		0x83e
 /** Self IPI register */
 #define UK_ARCH_X86_64_APIC_MSR_SELF_IPI		0x83f
+
+/* APIC LVT Timer register */
+#define UK_ARCH_X86_64_APIC_LVT_TIMER_TSC_DEADLINE	(2 << 17)
 
 /* APIC BASE register */
 /** Bootstrap Processor flag */

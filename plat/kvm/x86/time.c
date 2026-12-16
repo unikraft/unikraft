@@ -62,6 +62,8 @@ __nsec ukplat_wall_clock(void)
  */
 static int timer_handler(void *arg __unused)
 {
+	tscclock_timer_irq();
+
 	/* Yes, we handled the irq. */
 	return 1;
 }
@@ -71,13 +73,13 @@ void ukplat_time_init(void)
 {
 	int rc;
 
-	rc = uk_intctlr_irq_register(0, timer_handler, NULL);
-	if (rc < 0)
-		UK_CRASH("Failed to register timer interrupt handler\n");
-
 	rc = tscclock_init();
 	if (rc < 0)
 		UK_CRASH("Failed to initialize TSCCLOCK\n");
+
+	rc = uk_intctlr_irq_register(tscclock_irq(), timer_handler, NULL);
+	if (rc < 0)
+		UK_CRASH("Failed to register timer interrupt handler\n");
 }
 
 void ukplat_time_fini(void)
@@ -86,5 +88,5 @@ void ukplat_time_fini(void)
 
 __u32 ukplat_time_get_irq(void)
 {
-	return 0;
+	return tscclock_irq();
 }

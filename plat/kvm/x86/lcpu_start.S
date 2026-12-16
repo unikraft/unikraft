@@ -371,6 +371,55 @@ no_pku:
 no_avx512:
 #endif /* !__AVX512F__ */
 
+	/* The boot page tables map supervisor pages on every CPU. */
+	xorl	%eax, %eax
+	cpuid
+	cmpl	$7, %eax
+	jb	no_smep
+	movl	$7, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	testl	$UK_ARCH_X86_64_CPUID7_EBX_SMEP, %ebx
+	jz	no_smep
+	movq	%cr4, %rax
+	orq	$UK_ARCH_X86_64_CR4_SMEP, %rax
+	movq	%rax, %cr4
+no_smep:
+
+#if CONFIG_LIBUKPLAT_NATIVE_PAGING
+	/* Runtime tables use architectural attributes such as NX. Initialize
+	 * this CPU before an entry function can install those tables. The
+	 * shared BSP geometry is already published; NULL keeps it untouched.
+	 * Use the caller-owned startup stack and preserve the boot argument.
+	 */
+	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
+	andq	$~0xf, %rsp
+	pushq	%rsi
+	subq	$0x8, %rsp
+	xorl	%edi, %edi
+	call	uk_plat_native_paging_init_cpu
+	addq	$0x8, %rsp
+	popq	%rsi
+	testl	%eax, %eax
+	jnz	fail
+#endif /* CONFIG_LIBUKPLAT_NATIVE_PAGING */
+
+#if CONFIG_HAVE_SYSCALL
+	/* Program this CPU's SYSCALL/SYSRET MSRs before entering the runtime
+	 * entry point. Keep the caller-owned startup stack aligned and preserve
+	 * the boot argument in %rsi.
+	 */
+	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
+	andq	$~0xf, %rsp
+	pushq	%rsi
+	subq	$0x8, %rsp
+	call	ukplat_x86_64_syscall_init_cpu
+	addq	$0x8, %rsp
+	popq	%rsi
+	testl	%eax, %eax
+	jnz	fail
+#endif /* CONFIG_HAVE_SYSCALL */
+
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SARG_SYM), %rdi
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SENTRY_SYM), %rax
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp

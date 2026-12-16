@@ -7,6 +7,7 @@
 #ifndef __UK_VIRTIO_FS_H__
 #define __UK_VIRTIO_FS_H__
 
+#include <uk/arch/time.h>
 #include <uk/arch/types.h>
 
 struct uk_virtiofs_iovec {
@@ -40,6 +41,14 @@ __ssz uk_virtiofs_request(struct uk_virtiofs_dev *dev,
 __ssz uk_virtiofs_request_vec(struct uk_virtiofs_dev *dev,
 			      const struct uk_virtiofs_iovecs *iovecs,
 			      __sz num_iovec, __sz in_iovcnt, __sz out_iovcnt);
+
+/* Mount-only request with an absolute monotonic deadline. The caller must
+ * serialize requests and device lifecycle operations during mount.
+ */
+__ssz uk_virtiofs_mount_request(struct uk_virtiofs_dev *dev,
+				const struct uk_virtiofs_iovec *iov,
+				__sz in_iovcnt, __sz out_iovcnt,
+				__snsec deadline);
 
 /* TODO: export request queueing to enable async I/O */
 

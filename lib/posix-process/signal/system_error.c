@@ -5,8 +5,10 @@
  */
 
 #include <uk/arch/ctx.h>
+#include <uk/arch/tls.h>
 #include <uk/essentials.h>
 #include <uk/event.h>
+#include <uk/plat/common/sections.h>
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
 
@@ -14,7 +16,12 @@
 
 void sys_error_handler(struct ukarch_execenv *ee __unused, long arg);
 
-/* Jumps away from exeption context to the actual handler.
+static int has_posix_process(void *arg __unused)
+{
+	return pthread_self && pthread_self->process;
+}
+
+/* Jumps away from exception context to the actual handler.
  *
  * Notice: isr-safe calls here only
  */
@@ -22,28 +29,42 @@ static
 int sys_error_handler_except(int signum,
 			     struct uk_lcpu_except_err_ctx *trap_ctx)
 {
-	__uptr auxsp, handler_sp, curr_sp;
+	__uptr auxsp, handler_sp, pc, sp;
 	struct sys_error_desc *handler_desc;
 	struct ukarch_auxspcb *auxspcb;
+	struct uk_lcpu_regs *regs;
+	struct uk_thread *thread;
 	struct ukarch_ctx ctx;
+	__u64 cpu;
 
 	UK_ASSERT(trap_ctx);
 
-	auxsp = uk_pcpuvar_lval(uk_lcpu_get_current_idx_in_except(),
-				UK_LCPU_AUXSP_SYM);
-	curr_sp = uk_lcpu_regs_get(uk_lcpu_except_err_ctx_get_regs(trap_ctx),
-				   SP);
+	regs = uk_lcpu_except_err_ctx_get_regs(trap_ctx);
+	pc = uk_lcpu_regs_get(regs, PC);
+	sp = uk_lcpu_regs_get(regs, SP);
+	cpu = uk_lcpu_get_current_idx_in_except();
+	auxsp = uk_pcpuvar_lval(cpu, UK_LCPU_AUXSP_SYM);
 
-	/* If there is no auxsp, the fault happened during boot before
-	 * an aux stack is set up. If, however, we are executing in auxsp
-	 * then we know fore sure we are in uk context (not application).
+	/* Kernel code and system calls can run in a POSIX thread's context.
+	 * Leave their exceptions to the crash handler with the original
+	 * register frame.
 	 */
-	if (!auxsp || SP_IN_AUXSP(curr_sp, auxsp))
+	if (!auxsp || SP_IN_AUXSP(sp, auxsp) ||
+	    (pc >= __TEXT && pc < __ETEXT))
 		return UK_EVENT_NOT_HANDLED;
 
-	/* Prepare execution stack. Use the aux stack, as it's
-	 * the stack handle_self() expects to be opreating on.
+	thread = uk_pcpuvar_lval(cpu, __uk_sched_thread_current);
+	if (!thread || thread->auxsp != auxsp ||
+	    !(thread->flags & UK_THREADF_UKTLS))
+		return UK_EVENT_NOT_HANDLED;
+
+	/* Read pthread_self with kernel TLS, then restore the interrupted
+	 * TLS before saving the application context.
 	 */
+	if (!ukarch_tlsp_exec(thread->uktlsp, has_posix_process, NULL))
+		return UK_EVENT_NOT_HANDLED;
+
+	/* The signal trampoline runs on the auxiliary stack. */
 	auxspcb = ukarch_auxsp_get_cb(auxsp);
 	handler_sp = ukarch_auxspcb_get_curr_fp(auxspcb);
 	handler_sp = ALIGN_DOWN(handler_sp - sizeof(*handler_desc),
@@ -55,11 +76,8 @@ int sys_error_handler_except(int signum,
 	handler_desc->vaddr = uk_lcpu_except_err_ctx_get_fault_addr(trap_ctx);
 
 	/* Jump away from the exception context */
-	ukarch_ctx_init_ehtrampo(&ctx,
-				 (struct uk_lcpu_regs *)
-				 uk_lcpu_except_err_ctx_get_regs(trap_ctx),
-				 handler_sp,
-				 sys_error_handler, (long)handler_desc);
+	ukarch_ctx_init_ehtrampo(&ctx, regs, handler_sp, sys_error_handler,
+				 (long)handler_desc);
 	ukarch_ctx_jump(&ctx);
 	UK_BUG(); /* noreturn */
 

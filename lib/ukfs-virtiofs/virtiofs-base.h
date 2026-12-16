@@ -35,7 +35,12 @@ struct viofs_node {
 	unsigned int flags;
 	struct uk_file_state fstate;
 	struct uk_mutex openlk;
-	/* attr cache */
+	/* attr cache, shared by all open files of the node; guarded by attrlk.
+	 * attr_seq is the ticket of the reply or local update that was cached
+	 * last, so that an older reply cannot replace a newer cached state.
+	 */
+	struct uk_mutex attrlk;
+	uint64_t attr_seq;
 	struct fuse_attr attr;
 };
 
@@ -49,6 +54,8 @@ void virtiofs_init_node(struct viofs_node *n, struct viofs_dev *dev,
 	n->flags = 0;
 	n->fstate = UK_FILE_STATE_INIT_VALUE(n->fstate);
 	uk_mutex_init(&n->openlk);
+	uk_mutex_init(&n->attrlk);
+	n->attr_seq = 0;
 	uk_refcount_init(&n->refcnt, 1);
 }
 
@@ -73,6 +80,8 @@ struct viofs_dev {
 	/* inode mapping */
 	struct virtiofs_nodemap nodemap;
 	struct uk_mutex maplk;
+	/* Orders requests that return attributes; see virtiofs_attr_ticket */
+	uint64_t attr_clock;
 	/* Root node */
 	struct viofs_node rootnode;
 };
@@ -82,8 +91,10 @@ void virtiofs_init_dev(struct viofs_dev *d, struct uk_virtiofs_dev *vd)
 {
 	d->fdev.dev = vd;
 	d->fdev.unique = 0;
+	d->fdev.max_write = 0;
 	UK_RB_INIT(&d->nodemap);
 	uk_mutex_init(&d->maplk);
+	d->attr_clock = 0;
 }
 
 static
@@ -105,7 +116,7 @@ ssize_t virtiofs_file_read(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_read_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, (size_t)UINT32_MAX),
 		.flags = flags
 	};
 
@@ -120,12 +131,13 @@ ssize_t virtiofs_file_write(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_write_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, (size_t)UINT32_MAX),
 		.flags = flags
 	};
 
 	UK_ASSERT(n->flags & VIRTIOFS_NODE_OPEN);
-	return virtiofs_fuse_write(&n->dev->fdev, n->inode, &in, iov, iovcnt);
+	return virtiofs_fuse_write(&n->dev->fdev, n->inode, &in, iov, iovcnt,
+				   false);
 }
 
 #endif /* __UK_VIRTIOFS_BASE_H__ */
