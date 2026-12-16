@@ -66,12 +66,12 @@ static inline pid_t find_free_tid(void)
 	if (found == TIDMAP_SIZE) {
 		/* search again starting from the beginning */
 		found = uk_find_first_zero_bit(tid_map, TIDMAP_SIZE);
-	}
-	if (found == TIDMAP_SIZE) {
-		/* no free PID */
-		uk_pr_err("Could not allocate TID: Out of TIDs (configured max: %d)\n",
-			  CONFIG_LIBPOSIX_PROCESS_MAX_PID);
-		return -1;
+		if (unlikely(found == TIDMAP_SIZE)) {
+			/* no free PID */
+			uk_pr_err("Could not allocate TID: Out of TIDs (configured max: %d)\n",
+				  CONFIG_LIBPOSIX_PROCESS_MAX_PID);
+			return -1;
+		}
 	}
 
 	prev = found;
