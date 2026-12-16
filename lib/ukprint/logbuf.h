@@ -12,6 +12,9 @@
 
 #include "print.h"
 
+#define UK_LOGMSG_ALIGN		16
+#define UK_LOGMSG_SIZE(_len)	(sizeof(struct uk_logbuf_msg) + (_len))
+
 extern struct uk_logbuf uk_logbuf_default;
 
 struct uk_logbuf_msg {
@@ -20,7 +23,7 @@ struct uk_logbuf_msg {
 };
 
 struct uk_logbuf {
-	__u8 buf[CONFIG_LIBUKPRINT_LOGBUF_SIZE];
+	__u8 buf[CONFIG_LIBUKPRINT_LOGBUF_SIZE] __align(UK_LOGMSG_ALIGN);
 	struct uk_logbuf_msg *head;
 	struct uk_logbuf_msg *tail;
 	uk_spinlock lock;
