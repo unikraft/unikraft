@@ -57,11 +57,11 @@ int fdrop(struct vfscore_file *fp)
 		eventpoll_notify_close(fp);
 
 		/*
-		 * we free the file even in case of an error
-		 * so release the dentry too
+		 * The file is freed even if closing it failed, so always
+		 * release its dentry
 		 */
-		if (vfs_close(fp) != 0)
-			drele(fp->f_dentry);
+		vfs_close(fp);
+		drele(fp->f_dentry);
 
 		free(fp);
 
