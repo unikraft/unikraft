@@ -416,8 +416,10 @@ UK_SYSCALL_R_DEFINE(ssize_t, getdents64, int, fd, void *, dirp, size_t, count)
 
 	if (unlikely(!of))
 		return -EBADF;
-	if (unlikely(!uk_fs_isdir(of->file)))
+	if (unlikely(!uk_fs_isdir(of->file))) {
+		uk_ofile_release(of);
 		return -ENOTDIR;
+	}
 	/* Directories may not have the NOSEEK flag set */
 	UK_ASSERT(!(of->mode & UKFD_O_NOSEEK));
 
