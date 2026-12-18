@@ -936,10 +936,13 @@ int unix_sock_shutdown(posix_sock *file, int how, int notify)
 		}
 		uk_file_release(data->wpipe);
 		data->wpipe = NULL;
-		if (notify)
-			/* Signal events; reuse pipe callback */
-			unix_sock_wdown(EPOLLERR, UK_POLL_CHAINOP_SET,
-					&data->werr);
+		/* Signal events directly: werr is not set up for DGRAM sockets,
+		 * whose bpipe shares its storage.
+		 */
+		if (notify &&
+		    (!data->rpipe ||
+		     uk_file_poll_immediate(data->rpipe, EPOLLHUP)))
+			posix_sock_event_set(file, EPOLLHUP);
 	}
 	if ((how == SHUT_RD || how == SHUT_RDWR) && data->rpipe) {
 		uk_pollq_unregister(&data->rpipe->state->pollq, &data->rio);
