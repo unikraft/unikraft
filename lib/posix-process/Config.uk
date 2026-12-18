@@ -8,6 +8,7 @@ if LIBPOSIX_PROCESS
 menuconfig LIBPOSIX_PROCESS_MULTITHREADING
 	bool "Multithreading support"
 	select LIBUKBITOPS
+	imply LIBUKBOOT_MAINTHREAD
 
 if LIBPOSIX_PROCESS_MULTITHREADING
 config LIBPOSIX_PROCESS_MAX_PID
@@ -93,5 +94,11 @@ config LIBPOSIX_PROCESS_SIGNALFD
 
 config LIBPOSIX_PROCESS_DEBUG
 	bool "Enable debug messages"
+
+config LIBPOSIX_PROCESS_TEST
+	bool "Enable unit tests"
+	depends on LIBPOSIX_PROCESS_MULTITHREADING
+	select LIBUKTEST
+	select LIBSYSCALL_SHIM
 
 endif

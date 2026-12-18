@@ -22,6 +22,7 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 		      struct kern_sigaction *, oldact,
 		      size_t, sigsetsize)
 {
+	struct posix_thread *pthread;
 	struct posix_process *proc;
 
 	if (unlikely(!IS_VALID(signum)))
@@ -33,7 +34,11 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 	if (unlikely(sigsetsize != sizeof(uk_sigset_t)))
 		return -EINVAL;
 
-	proc = uk_pprocess_current();
+	pthread = uk_pthread_current();
+	if (unlikely(!pthread))
+		return -ENOTSUP;
+
+	proc = pthread->process;
 	UK_ASSERT(proc);
 
 	if (oldact)
