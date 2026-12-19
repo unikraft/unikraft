@@ -52,6 +52,10 @@ static int init_tty_cons(struct uk_init_ctx *ictx __unused)
 	if (!tty_cons_arg) {
 		/* If no argument provided, assume the first registered one */
 		tty_cons = uk_console_get(0);
+		if (unlikely(!tty_cons)) {
+			uk_pr_err("No console registered\n");
+			return -ENOENT;
+		}
 
 		switch (tty_cons->dclass) {
 		case UK_CONSOLE_CLASS_HVC:
@@ -102,6 +106,10 @@ static int init_tty_cons(struct uk_init_ctx *ictx __unused)
 	/* If no argument provided, assume the first registered one */
 	if (!tty_cons_arg) {
 		tty_cons = uk_console_get(0);
+		if (unlikely(!tty_cons)) {
+			uk_pr_err("No console registered\n");
+			return -ENOENT;
+		}
 		goto setup_tty_globals;
 	}
 
