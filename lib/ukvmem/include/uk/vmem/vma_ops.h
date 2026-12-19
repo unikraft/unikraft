@@ -21,6 +21,19 @@
 int uk_vma_op_deny();
 
 /**
+ * Always fail, denying a split. Typed variant of uk_vma_op_deny() for the
+ * split callback, since an empty parameter list means (void) in C23.
+ */
+int uk_vma_op_deny_split(struct uk_vma *vma, __vaddr_t vaddr,
+			 struct uk_vma **new_vma);
+
+/**
+ * Always fail, denying a merge. Typed variant of uk_vma_op_deny() for the
+ * merge callback, since an empty parameter list means (void) in C23.
+ */
+int uk_vma_op_deny_merge(struct uk_vma *vma, struct uk_vma *next);
+
+/**
  * Unconditionally unmap pages and free their page frames.
  */
 int uk_vma_op_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
