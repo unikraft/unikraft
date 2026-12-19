@@ -21,4 +21,6 @@ CINCLUDES-y   += -I$(LIBUKVMEM_BASE)/tests/include
 CXXINCLUDES-y += -I$(LIBUKVMEM_BASE)/tests/include
 
 LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem.c
+# Per-VMA huge-page granularity and the 2 MiB -> 512 x 4 KiB split path
+LIBUKVMEM_SRCS-y += $(LIBUKVMEM_BASE)/tests/test_vmem_hugepage.c
 endif
