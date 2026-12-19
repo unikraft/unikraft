@@ -43,7 +43,11 @@
 extern "C" {
 #endif
 
+#ifdef CONFIG_LIBUKSP_VALUE_RANDOM
+extern unsigned long __stack_chk_guard;
+#else
 extern const unsigned long __stack_chk_guard;
+#endif
 
 /*
  * Note: This function must always be inlined and may only be called from
@@ -65,7 +69,7 @@ static inline void uk_stack_chk_guard_setup(void)
 
 	guard &= ~0xFFul; /* Use least significant byte as null terminator */
 
-	(*DECONST(unsigned long *, &__stack_chk_guard)) = guard;
+	__stack_chk_guard = guard;
 #endif
 }
 
