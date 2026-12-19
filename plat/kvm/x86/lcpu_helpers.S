@@ -77,56 +77,62 @@ ldmxcsr_rval_addr:
 /**
  * Enable the XSAVE feature. Jump to the fail label if not successful.
  *
+ * This starts the computation of the XCR0 value in R10D. The other macros add
+ * the state components of the features they enable, and LCPU_SET_XCR0 writes
+ * the final value. R10D is 0 if XSAVE is not available.
+ *
  * @in: ECX according to uk_arch_x86_64_cpuid(eax=0x1)
+ * @out: R10D XCR0 value with the x87 and SSE state components
  * @clobbers: RDI
  */
 .macro LCPU_ENABLE_XSAVE fail_label
+	xorl	%r10d, %r10d
 	testl	$(UK_ARCH_X86_64_CPUID1_ECX_XSAVE), %ecx
 	jz	\fail_label
 
 	movq	%cr4, %rdi
 	orl	$(UK_ARCH_X86_64_CR4_OSXSAVE), %edi
 	movq	%rdi, %cr4
+
+	movl	$(UK_ARCH_X86_64_XCR0_X87 | UK_ARCH_X86_64_XCR0_SSE), %r10d
 .endm
 
 /**
  * Enable Advanced Vector Extensions (AVX). Jump to the fail label if not
- * successful.
+ * successful. AVX is usable once LCPU_SET_XCR0 has run.
  *
  * @in: ECX according to uk_arch_x86_64_cpuid(eax=0x1)
- * @clobbers: RAX, RDI
+ * @inout: R10D XCR0 value, see LCPU_ENABLE_XSAVE
  */
 .macro LCPU_ENABLE_AVX fail_label
 	testl	$(UK_ARCH_X86_64_CPUID1_ECX_AVX), %ecx
 	jz	\fail_label
 
-	movq	%rcx, %rdi
-	xorl	%ecx, %ecx
-	xgetbv
-	orl	$(UK_ARCH_X86_64_XCR0_SSE | UK_ARCH_X86_64_XCR0_AVX), %eax
-	xsetbv
-	movq	%rdi, %rcx
+	/* Only enable if we have XSAVE */
+	testl	%r10d, %r10d
+	jz	\fail_label
+
+	orl	$(UK_ARCH_X86_64_XCR0_AVX), %r10d
 .endm
 
 /**
  * Enable Advanced Vector Extensions 512 (AVX512). Jump to the fail label if not
- * successful.
+ * successful. AVX512 is usable once LCPU_SET_XCR0 has run.
  *
  * @in: EBX according to cpuid(eax=0x7, ecx=0)
- * @clobbers: RAX, RDI
+ * @inout: R10D XCR0 value, see LCPU_ENABLE_XSAVE
  */
 .macro LCPU_ENABLE_AVX512 fail_label
 	testl	$(UK_ARCH_X86_64_CPUID7_EBX_AVX512F), %ebx
 	jz	\fail_label
 
-	movq	%rcx, %rdi
-	xorl	%ecx, %ecx
-	xgetbv
+	/* XCR0 does not accept the AVX512 components without AVX */
+	testl	$(UK_ARCH_X86_64_XCR0_AVX), %r10d
+	jz	\fail_label
+
 	orl	$(UK_ARCH_X86_64_XCR0_AVX512_OPMASK |			\
 		  UK_ARCH_X86_64_XCR0_AVX512_ZMM_HI256 |		\
-		  UK_ARCH_X86_64_XCR0_AVX512_HI16_ZMM), %eax
-	xsetbv
-	movq	%rdi, %rcx
+		  UK_ARCH_X86_64_XCR0_AVX512_HI16_ZMM), %r10d
 .endm
 
 /**
@@ -149,28 +155,41 @@ ldmxcsr_rval_addr:
  * successful.
  *
  * @in: ECX according to uk_arch_x86_64_cpuid(eax=7, ecx=0)
- * @clobbers: RAX, RDI
+ * @inout: R10D XCR0 value, see LCPU_ENABLE_XSAVE
+ * @clobbers: RDI
  */
 .macro LCPU_ENABLE_PKU fail_label
 	testl	$(UK_ARCH_X86_64_CPUID7_ECX_PKU), %ecx
 	jz	\fail_label
 
-	movq	%cr4, %rdi
-
 	/* Only enable if we have XSAVE */
-	testl	$(UK_ARCH_X86_64_CR4_OSXSAVE), %edi
+	testl	%r10d, %r10d
 	jz	\fail_label
 
+	movq	%cr4, %rdi
 	orl	$(UK_ARCH_X86_64_CR4_PKE), %edi
 	movq	%rdi, %cr4
 
 	/* Also enable XSAVE for the PKRU */
-	movq	%rcx, %rdi
+	orl	$(UK_ARCH_X86_64_XCR0_PKRU), %r10d
+.endm
+
+/**
+ * Write the XCR0 value computed by the macros above. Must run before any code
+ * which may use AVX or XSAVE. Jump to the skip label if XSAVE is not enabled,
+ * as XSETBV would raise #UD.
+ *
+ * @in: R10D XCR0 value, see LCPU_ENABLE_XSAVE
+ * @clobbers: RAX, RCX, RDX
+ */
+.macro LCPU_SET_XCR0 skip_label
+	testl	%r10d, %r10d
+	jz	\skip_label
+
 	xorl	%ecx, %ecx
-	xgetbv
-	orl	$(UK_ARCH_X86_64_XCR0_PKRU), %eax
+	movl	%r10d, %eax
+	xorl	%edx, %edx
 	xsetbv
-	movq	%rdi, %rcx
 .endm
 
 /**

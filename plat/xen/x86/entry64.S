@@ -77,7 +77,8 @@ _libxenplat_start:
 	movq %rsi, %r8 /* esi contains pointer to start_info page */
 	/* We will work on cr0 and cr4 multiple times.
 	 * We put cr0 into rsi and cr4 into rdi, because cpuid and
-	 * xgetbv/xsetbv work on eax/ebx/ecx/edx. */
+	 * xsetbv work on eax/ebx/ecx/edx. The final value of xcr0 is
+	 * computed in r10 and written once at the end. */
 	movq %cr0, %rsi
 	movq %cr4, %rdi
 	/* FPU and SSE are part of base x86-64, so no need to check for their
@@ -98,6 +99,7 @@ _libxenplat_start:
 	 * First, start off with "standard features" */
 	movl $0x1, %eax
 	cpuid
+	xorl %r10d, %r10d
 	/* ecx and edx now contain capability information, so we can now
 	 * enable capabilities based on the indicated features */
 	/* note: OSXSAVE needs to be enabled before AVX and PKU */
@@ -105,15 +107,12 @@ _libxenplat_start:
 	jz noxsave
 	orl $(UK_ARCH_X86_64_CR4_OSXSAVE), %edi
 	movq %rdi, %cr4
+	movl $(UK_ARCH_X86_64_XCR0_X87 | UK_ARCH_X86_64_XCR0_SSE), %r10d
 #if __AVX__
-	/* now enable AVX. This needs to be last checking cpuid features from
-	 * the eax=1 cpuid call, because it clobbers ecx */
+	/* now enable AVX */
 	testl $(UK_ARCH_X86_64_CPUID1_ECX_AVX), %ecx
 	jz noavx
-	xorl %ecx, %ecx
-	xgetbv
-	orl $(UK_ARCH_X86_64_XCR0_SSE | UK_ARCH_X86_64_XCR0_AVX), %eax
-	xsetbv
+	orl $(UK_ARCH_X86_64_XCR0_AVX), %r10d
 noavx:
 #endif /* __AVX__ */
 /* Do not enable AVX without XSAVE, otherwise we'll get #UD */
@@ -141,27 +140,32 @@ nofsgsbase:
 	orl $(UK_ARCH_X86_64_CR4_PKE), %edi
 	movq %rdi, %cr4
 	/* also enable XSAVE for the PKRU */
-	xorl %ecx, %ecx
-	xgetbv
-	orl $(UK_ARCH_X86_64_XCR0_PKRU), %eax
-	xsetbv
+	orl $(UK_ARCH_X86_64_XCR0_PKRU), %r10d
 nopku:
 #endif /* CONFIG_HAVE_X86PKU */
 #if __AVX512F__
 	/* check for and enable AVX-512 Foundation */
 	testl $(UK_ARCH_X86_64_CPUID7_EBX_AVX512F), %ebx
 	jz noavx512
-	/* AVX-512 requires XSAVE/OSXSAVE; skip if not active */
-	testl $(UK_ARCH_X86_64_CR4_OSXSAVE), %edi
+	/* xcr0 does not accept the AVX-512 components without AVX */
+	testl $(UK_ARCH_X86_64_XCR0_AVX), %r10d
 	jz noavx512
-	xorl %ecx, %ecx
-	xgetbv
 	orl $(UK_ARCH_X86_64_XCR0_AVX512_OPMASK |			\
 	      UK_ARCH_X86_64_XCR0_AVX512_ZMM_HI256 |			\
-	      UK_ARCH_X86_64_XCR0_AVX512_HI16_ZMM), %eax
-	xsetbv
+	      UK_ARCH_X86_64_XCR0_AVX512_HI16_ZMM), %r10d
 noavx512:
 #endif /* __AVX512F__ */
+#if (__AVX__ || CONFIG_HAVE_X86PKU)
+	/* Write xcr0 before any C code may use AVX. Without XSAVE, r10 is 0
+	 * and xsetbv would raise #UD */
+	testl %r10d, %r10d
+	jz noxcr0
+	xorl %ecx, %ecx
+	movl %r10d, %eax
+	xorl %edx, %edx
+	xsetbv
+noxcr0:
+#endif /* __AVX__ || CONFIG_HAVE_X86PKU */
 	/* Done setting up CPU capabilities, hand over to C entry point. */
 	movq %r8, %rdi /* pass pointer to start_info page to C entry */
 	call _libxenplat_x86entry /* should not return */
