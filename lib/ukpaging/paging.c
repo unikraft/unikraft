@@ -433,7 +433,8 @@ static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 	return 0;
 
 EXIT_FREE:
-	pg_ffree(pt, new_pt_paddr, level);
+	/* The page-table allocation above is always one frame. */
+	pg_ffree(pt, new_pt_paddr, UK_PAL_PAGE_LEVEL);
 	return -ENOMEM;
 }
 
