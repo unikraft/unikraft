@@ -59,6 +59,21 @@ static int uk_boot_early_init_parse_cmdl(struct ukplat_bootinfo *bi)
 	boot_argc = uk_argnparse(cmdline, cmdline_len, boot_argv,
 				 CONFIG_LIBUKBOOT_MAXNBARGS);
 
+	/* A non-empty cmdline can still contain no words at all, e.g., an
+	 * empty "bootargs" property (a single NUL) or only whitespace. Fall
+	 * back to the program name in that case too, as boot expects at least
+	 * argv[0]. uk_argnparse() tokenized `cmdline` in place, so copy the
+	 * name again before parsing.
+	 */
+	if (!boot_argc) {
+		cmdline_len = sizeof(CONFIG_UK_NAME);
+		strncpy(cmdline, CONFIG_UK_NAME, ARRAY_SIZE(cmdline));
+		cmdline[cmdline_len] = '\0';
+
+		boot_argc = uk_argnparse(cmdline, cmdline_len, boot_argv,
+					 CONFIG_LIBUKBOOT_MAXNBARGS);
+	}
+
 #if CONFIG_LIBUKLIBPARAM
 	/*
 	 * First, we scan if we can find the stop sequence in the kernel
