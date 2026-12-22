@@ -293,14 +293,41 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 
 	switch (advice) {
 	case MADV_DONTNEED:
+	case MADV_FREE:
+		/* MADV_FREE leaves it to the kernel when to free the pages.
+		 * Unikraft has no lazy freeing, so do it right away.
+		 */
 		vadvice |= UK_VMA_ADV_DONTNEED;
 		break;
-	default:
-		/* Just ignore unsupported advices for now. The call to
-		 * uk_vma_advise() does not have an effect but will validate
-		 * parameters nevertheless and return errors if needed.
+
+	case MADV_NORMAL:
+	case MADV_RANDOM:
+	case MADV_SEQUENTIAL:
+	case MADV_WILLNEED:
+	case MADV_HUGEPAGE:
+	case MADV_NOHUGEPAGE:
+	case MADV_MERGEABLE:
+	case MADV_UNMERGEABLE:
+	case MADV_DONTDUMP:
+	case MADV_DODUMP:
+	case MADV_DOFORK:
+	case MADV_DONTFORK:
+	case MADV_KEEPONFORK:
+		/* Hints only: ignoring them does not change what the
+		 * application sees in memory. uk_vma_advise() still
+		 * validates the range.
 		 */
 		break;
+
+	case MADV_REMOVE:
+	case MADV_WIPEONFORK:
+	case MADV_HWPOISON:
+	case MADV_SOFT_OFFLINE:
+	default:
+		/* Fail instead of reporting success for something that did
+		 * not happen: the application may rely on the answer.
+		 */
+		return -EINVAL;
 	}
 
 	rc = uk_vma_advise(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vadvice,
