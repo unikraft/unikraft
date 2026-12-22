@@ -69,4 +69,78 @@ UK_TESTCASE(posix_mmap, test_mmap)
 	vas_clean(vas);
 }
 
+UK_TESTCASE(posix_mmap, test_madvise_unknown)
+{
+	struct uk_vas *vas = vas_init();
+	void *addr;
+	int rc;
+
+	addr = mmap(NULL, UK_PAGING_PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	UK_TEST_EXPECT(addr != MAP_FAILED);
+
+	errno = 0;
+	rc = madvise(addr, UK_PAGING_PAGE_SIZE, 12345);
+	UK_TEST_EXPECT_SNUM_EQ(rc, -1);
+	UK_TEST_EXPECT_SNUM_EQ(errno, EINVAL);
+
+	vas_clean(vas);
+}
+
+UK_TESTCASE(posix_mmap, test_madvise_hint)
+{
+	struct uk_vas *vas = vas_init();
+	char *addr;
+	int rc;
+
+	addr = mmap(NULL, UK_PAGING_PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	UK_TEST_EXPECT(addr != MAP_FAILED);
+
+	addr[0] = 'A';
+	rc = madvise(addr, UK_PAGING_PAGE_SIZE, MADV_NORMAL);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_SNUM_EQ(addr[0], 'A');
+
+	vas_clean(vas);
+}
+
+UK_TESTCASE(posix_mmap, test_madvise_unsupported)
+{
+	struct uk_vas *vas = vas_init();
+	char *addr;
+	int rc;
+
+	addr = mmap(NULL, UK_PAGING_PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	UK_TEST_EXPECT(addr != MAP_FAILED);
+
+	errno = 0;
+	addr[0] = 'A';
+	rc = madvise(addr, UK_PAGING_PAGE_SIZE, MADV_REMOVE);
+	UK_TEST_EXPECT_SNUM_EQ(rc, -1);
+	UK_TEST_EXPECT_SNUM_EQ(errno, EINVAL);
+	UK_TEST_EXPECT_SNUM_EQ(addr[0], 'A');
+
+	vas_clean(vas);
+}
+
+UK_TESTCASE(posix_mmap, test_madvise_free)
+{
+	struct uk_vas *vas = vas_init();
+	char *addr;
+	int rc;
+
+	addr = mmap(NULL, UK_PAGING_PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	UK_TEST_EXPECT(addr != MAP_FAILED);
+
+	addr[0] = 'A';
+	rc = madvise(addr, UK_PAGING_PAGE_SIZE, MADV_FREE);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_SNUM_EQ(addr[0], 0);
+
+	vas_clean(vas);
+}
+
 uk_testsuite_register(posix_mmap, NULL);
