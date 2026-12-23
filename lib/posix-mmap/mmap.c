@@ -15,6 +15,7 @@
 #include <uk/arch/limits.h>
 #include <uk/lcpu.h>
 #include <uk/vmem.h>
+#include <uk/falloc.h>
 
 #if CONFIG_LIBPOSIX_FDTAB
 #include <uk/posix-fdtab.h>
@@ -323,8 +324,114 @@ UK_SYSCALL_R_DEFINE(int, msync, void*, addr, size_t, length, int, flags)
 	return 0;
 }
 
+static __sz missing_bytes(struct uk_vas *vas, __vaddr_t vaddr_start,
+			  __vaddr_t vaddr_end)
+{
+	/* Calculate how many pages are not faulted in the page table between
+	 * two addresses. Return in bytes.
+	 */
+	__sz missing_bytes_sum = 0;
+	__vaddr_t pg;
+	int rc;
+	unsigned int level;
+	__pte_t pte;
+
+	for (pg = vaddr_start; pg < vaddr_end; pg += UK_PAGING_PAGE_SIZE) {
+		/* We initialize the level every time because after the function
+		 * it will remain on the last level it stopped when checking if
+		 * the page table entry is present, so we will need to
+		 * reinitialize.
+		 */
+		level = UK_PAGING_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(vas->pt, pg, &level, __NULL, &pte);
+
+		if (unlikely(rc) || !UK_PAGING_PT_Lx_PTE_PRESENT(pte, level))
+			missing_bytes_sum += UK_PAGING_PAGE_SIZE;
+	}
+
+	return missing_bytes_sum;
+}
+
+static int do_mlock(const void *addr, size_t len, unsigned long advice)
+{
+	/* Based on the advice it gets, faults a certain zone into RAM or checks
+	 * if the zone is mapped.
+	 */
+	struct uk_vas *vas = uk_vas_get_active();
+	__vaddr_t vaddr_start = (__vaddr_t)addr;
+	__vaddr_t vaddr_end;
+	int rc;
+
+	if (unlikely(len == 0))
+		return 0;
+
+	vaddr_end = UK_PAGING_PAGE_ALIGN_UP(vaddr_start + len);
+	vaddr_start = UK_PAGING_PAGE_ALIGN_DOWN(vaddr_start);
+
+	if (unlikely(vaddr_end < vaddr_start))
+		return -EINVAL;
+
+	/* If the range doesn't fit in the free RAM, faulting it in would use up
+	 * all of it, and the next page fault would crash the system. So refuse
+	 * before bringing in any page. Without advice nothing is faulted in, so
+	 * there is no need to check.
+	 */
+	if (advice && missing_bytes(vas, vaddr_start, vaddr_end) >
+		vas->pt->fa->free_memory)
+		return -EAGAIN;
+
+	rc = uk_vma_advise(vas, vaddr_start, vaddr_end - vaddr_start, advice,
+			   UK_VMA_FLAG_STRICT_VMA_CHECK);
+
+	if (unlikely(rc)) {
+		/* Transform the errors (if there are any) from internal
+		 * function uk_vma_advise() into errors that mlock() returns in
+		 * Linux.
+		 * If -ENOENT is returned, it means the zone isn't mapped.
+		 * If -ENOMEM is returned, it means we exceeded the boundaries
+		 * of RAM.
+		 */
+		if (rc == -ENOENT)
+			return -ENOMEM;
+
+		if (rc == -ENOMEM)
+			return -EAGAIN;
+
+		return rc;
+	}
+	return 0;
+}
+
 UK_SYSCALL_R_DEFINE(int, mlock, const void*, addr, size_t, len)
 {
-	/* Since swap memory is not supported, this doesn't make sense */
-	return 0;
+	/* Although we don't have swap, pages are only allocated on first
+	 * access. mlock() promises that they are in RAM, so
+	 * we fault them all in now.
+	 */
+	return do_mlock(addr, len, UK_VMA_ADV_WILLNEED);
+}
+
+UK_SYSCALL_R_DEFINE(int, munlock, const void*, addr, size_t, len)
+{
+	/* Programs that use mlock() also call munlock(), so provide it even
+	 * though there is nothing to unlock without swap. Only check that the
+	 * range is mapped.
+	 */
+	return do_mlock(addr, len, 0);
+}
+
+UK_SYSCALL_R_DEFINE(int, mlock2, const void*, addr, size_t, len,
+		    unsigned int, flags)
+{
+	if (unlikely(flags & ~MLOCK_ONFAULT))
+		return -EINVAL;
+
+	/* MLOCK_ONFAULT locks pages only when they are first touched. We
+	 * don't have swap, so a touched page stays in RAM anyway. Only check
+	 * that the range is mapped.
+	 */
+	if (flags & MLOCK_ONFAULT)
+		return do_mlock(addr, len, 0);
+
+	return do_mlock(addr, len, UK_VMA_ADV_WILLNEED);
 }

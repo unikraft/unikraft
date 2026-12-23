@@ -3,4 +3,6 @@ munmap
 mprotect
 madvise
 mlock
+munlock
+mlock2
 msync
