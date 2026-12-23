@@ -8,6 +8,7 @@
 #include <sys/types.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <string.h>
 
 #include <uk/config.h>
 #include <uk/syscall.h>
@@ -55,6 +56,8 @@ static inline unsigned long prot_to_attr(int prot)
 	return attr;
 }
 
+/* Set by mlockall(MCL_FUTURE): mmap() faults new mappings into RAM */
+static int mlock_future;
 static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		   off_t offset)
 {
@@ -200,7 +203,10 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* Linux will always align len to the selected page size */
 	len = UK_PAGING_PAGE_Lx_ALIGN_UP(len, lvl);
 
-	if (flags & MAP_POPULATE)
+	/* We won't put directly in RAM zones that can't be accessed, there is
+	 * no point in doing that
+	 */
+	if (flags & MAP_POPULATE || (mlock_future && prot != PROT_NONE))
 		vflags |= UK_VMA_MAP_POPULATE;
 
 	/* MAP_LOCKED: Ignored for now */
@@ -434,4 +440,63 @@ UK_SYSCALL_R_DEFINE(int, mlock2, const void*, addr, size_t, len,
 		return do_mlock(addr, len, 0);
 
 	return do_mlock(addr, len, UK_VMA_ADV_WILLNEED);
+}
+
+static int do_mlockall(int flags)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	struct uk_vma *vma;
+	int rc;
+	__sz len;
+
+	if ((flags & MCL_CURRENT) && !(flags & MCL_ONFAULT)) {
+		uk_list_for_each_entry(vma, &vas->vma_list, vma_list) {
+			/* Skip the kernel's heap: it covers almost all the RAM,
+			 * so faulting it in would leave nothing for the rest.
+			 * Also skip zones that can't be accessed (PROT_NONE).
+			 */
+			if ((vma->name && strcmp("heap", vma->name) == 0) ||
+			    vma->attr == UK_PAGING_PAGE_ATTR_PROT_NONE)
+				continue;
+
+			len = vma->end - vma->start;
+			rc = do_mlock((const void *)vma->start, len,
+				      UK_VMA_ADV_WILLNEED);
+
+			if (unlikely(rc != 0))
+				return rc;
+		}
+	}
+
+	/* mlock_future changes at every call because it decides whether we will
+	 * map the areas straight in RAM in mmap function, so in case these
+	 * flags are not present, we won't add it straight into RAM
+	 */
+	mlock_future = ((flags & MCL_FUTURE) && !(flags & MCL_ONFAULT));
+
+	return 0;
+}
+
+UK_SYSCALL_R_DEFINE(int, mlockall, int, flags)
+{
+	/* mlockall() in Unikraft works only as mapping the whole area of the
+	 * process into RAM. Because we don't have swap area, MCL_ONFAULT only
+	 * says when pages are brought into RAM, for MCL_CURRENT or MCL_FUTURE.
+	 * Alone it means nothing.
+	 */
+	if (unlikely(flags == 0) ||
+	    unlikely(flags == MCL_ONFAULT) ||
+	    unlikely(flags & ~(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT)))
+		return -EINVAL;
+
+	return do_mlockall(flags);
+}
+
+UK_SYSCALL_R_DEFINE(int, munlockall)
+{
+	/* Function comes only to stop the faulting in RAM if MCL_FUTURE flag
+	 * has been raised.
+	 */
+	mlock_future = 0;
+	return 0;
 }
