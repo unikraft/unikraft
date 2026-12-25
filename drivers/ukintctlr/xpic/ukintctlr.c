@@ -15,6 +15,11 @@
 #include <uk/lcpu.h>
 
 #if CONFIG_LIBUKINTCTLR_APIC
+#include <uk/intctlr/msi.h>
+
+#define APIC_MSI_BASE			0xfee00000U
+#define APIC_MSI_DEST_SHIFT		12U
+
 static bool apic_ready;
 
 static inline int x2apic_enable(void)
@@ -50,6 +55,28 @@ static inline int x2apic_enable(void)
 static inline void x2apic_ack_interrupt(void)
 {
 	uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_EOI, 0, 0);
+}
+
+int uk_intctlr_xpic_msi_message(unsigned int irq, __u32 *address, __u32 *data)
+{
+	const __u32 x2apic = UK_ARCH_X86_64_APIC_BASE_EN |
+			    UK_ARCH_X86_64_APIC_BASE_EXTD;
+	__u32 local_id, base, high;
+
+	if (!address || !data || irq < UK_INTCTLR_FIRST_ALLOCABLE_IRQ ||
+	    irq > UK_INTCTLR_LAST_ALLOCABLE_IRQ)
+		return -EINVAL;
+	if (!apic_ready)
+		return -ENOTSUP;
+	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_BASE, &base, &high);
+	if ((base & x2apic) != x2apic)
+		return -ENOTSUP;
+	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_ID, &local_id, &high);
+	if (local_id > 0xff)
+		return -ENOTSUP;
+	*address = APIC_MSI_BASE | (local_id << APIC_MSI_DEST_SHIFT);
+	*data = irq + UK_INTCTLR_XPIC_VECTOR_BASE;
+	return 0;
 }
 
 #define apic_ack_interrupt	x2apic_ack_interrupt
