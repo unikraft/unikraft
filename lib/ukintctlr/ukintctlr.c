@@ -67,7 +67,7 @@ struct irq_handler {
 	void *arg;
 };
 
-static struct irq_handler irq_handlers[MAX_IRQ][MAX_HANDLERS_PER_IRQ];
+static struct irq_handler irq_handlers[MAX_IRQ + 1][MAX_HANDLERS_PER_IRQ];
 
 static inline struct irq_handler *allocate_handler(unsigned long irq)
 {
@@ -86,7 +86,8 @@ int uk_intctlr_irq_register(unsigned int irq,
 	unsigned long flags;
 
 	UK_ASSERT(func);
-	UK_ASSERT(irq <= MAX_IRQ);
+	if (unlikely(irq > MAX_IRQ))
+		return -EINVAL;
 
 	flags = uk_lcpu_save_irqf();
 	h = allocate_handler(irq);
@@ -114,7 +115,8 @@ int uk_intctlr_irq_unregister(unsigned int irq,
 	int i;
 
 	UK_ASSERT(func);
-	UK_ASSERT(irq <= MAX_IRQ);
+	if (unlikely(irq > MAX_IRQ))
+		return -EINVAL;
 
 	flags = uk_lcpu_save_irqf();
 
@@ -156,7 +158,8 @@ void uk_intctlr_irq_handle(struct uk_lcpu_except_irq_ctx *ctx)
 	int i;
 
 	irq = uk_lcpu_except_irq_ctx_get_irq(ctx);
-	UK_ASSERT(irq <= MAX_IRQ);
+	if (unlikely(irq > MAX_IRQ))
+		return;
 
 	for (i = 0; i < MAX_HANDLERS_PER_IRQ; i++) {
 		if (irq_handlers[irq][i].func == NULL)
