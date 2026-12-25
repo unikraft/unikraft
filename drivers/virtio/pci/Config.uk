@@ -14,3 +14,11 @@ config LIBVIRTIO_PCI_MODERN
 		Discover the modern PCI capability regions, negotiate 64-bit
 		features and operate split virtqueues through MMIO. Transitional
 		devices without modern regions use the legacy transport.
+
+config LIBVIRTIO_PCI_MSIX
+	bool "MSI-X for modern Virtio PCI"
+	depends on LIBVIRTIO_PCI_MODERN && HAVE_INTCTLR && HAVE_APIC
+	select LIBUKINTCTLR_APIC
+	help
+		Use local APIC messages for queue and configuration interrupts
+		when the device supports MSI-X. Use INTx when MSI-X is unavailable.
