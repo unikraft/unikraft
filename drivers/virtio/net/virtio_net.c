@@ -1259,10 +1259,14 @@ exit:
 	return rc;
 
 err_free_txrx:
-	if (!vndev->rxqs)
+	if (vndev->rxqs) {
 		uk_free(a, vndev->rxqs);
-	if (!vndev->txqs)
+		vndev->rxqs = NULL;
+	}
+	if (vndev->txqs) {
 		uk_free(a, vndev->txqs);
+		vndev->txqs = NULL;
+	}
 	goto exit;
 }
 
