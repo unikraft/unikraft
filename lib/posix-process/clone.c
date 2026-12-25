@@ -313,13 +313,11 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		 */
 		child->tlsp = child->uktlsp;
 
-		/* Since we didn't specify a stack to
-		 * uk_thread_create_container2() above,
-		 * we need to assign the stack manually.
+		/* The child borrows its stack from the caller. Do not assign
+		 * it to the child, otherwise it is freed with the child. Only
+		 * inherit the parent's stack allocator because execve() needs
+		 * it to allocate a new stack.
 		 */
-		child->_mem.stack = (void *)stack;
-
-		/* Also inherit the parent's stack allocator */
 		child->_mem.stack_a = t->_mem.stack_a;
 #else /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 		ret = -ENOTSUP;
