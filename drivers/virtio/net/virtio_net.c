@@ -584,7 +584,7 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 	int ret;
 	int rc __maybe_unused = 0;
 	struct uk_netbuf *buf = NULL, *chain;
-	struct virtio_net_hdr *vhdr;
+	const struct virtio_net_hdr *vhdr;
 	__u32 num_buffers = 1;
 	__u32 len;
 
@@ -607,24 +607,8 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 		return -EINVAL;
 	}
 
-	/**
-	 * Copy virtio header flags to netbuf
-	 */
-	vhdr = (struct virtio_net_hdr *) buf->data;
-	buf->flags  = ((vhdr->flags & VIRTIO_NET_HDR_F_DATA_VALID)
-		       ? UK_NETBUF_F_DATA_VALID   : 0x0);
-	if (vhdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
-		buf->flags |= UK_NETBUF_F_PARTIAL_CSUM;
-		buf->csum_offset = vhdr->csum_offset;
-		buf->csum_start = vhdr->csum_start;
-		/* NOTE: csum_start is without virtio header
-		 *       (uk_netbuf_header() will remove it again)
-		 */
-		if (vndev->buf_descr_count == VIRTIO_NET_BUF_DESCR_COUNT_INLINE)
-			buf->csum_start += virtio_net_hdr_size(vndev);
-		else
-			buf->csum_start += VTNET_HDR_SIZE_PADDED(vndev);
-	}
+	vhdr = buf->data;
+	buf->flags = 0;
 	if (vndev->vdev->features & (1ULL << VIRTIO_NET_F_MRG_RXBUF))
 		num_buffers = vhdr->num_buffers;
 
@@ -647,6 +631,18 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 				      -((__s16)VTNET_HDR_SIZE_PADDED(vndev)));
 	}
 	UK_ASSERT(rc == 1);
+
+	/* Virtio checksum offsets are relative to the Ethernet frame. */
+	if (VIRTIO_FEATURE_HAS(vndev->vdev->features,
+			       VIRTIO_NET_F_GUEST_CSUM)) {
+		if (vhdr->flags & VIRTIO_NET_HDR_F_DATA_VALID)
+			buf->flags |= UK_NETBUF_F_DATA_VALID;
+		if (vhdr->flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
+			buf->flags |= UK_NETBUF_F_PARTIAL_CSUM;
+			buf->csum_start = vhdr->csum_start;
+			buf->csum_offset = vhdr->csum_offset;
+		}
+	}
 
 	while (num_buffers > 1) {
 		ret = virtqueue_buffer_dequeue(rxq->vq, (void **)&chain, &len);
@@ -1025,24 +1021,11 @@ static int virtio_netdev_probe(struct uk_netdev *n)
 	if (VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_STATUS))
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_STATUS);
 
-	/**
-	 * Gratuitous ARP
-	 * NOTE: We tell that we will do gratuitous ARPs ourselves.
-	 */
-	VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_GUEST_ANNOUNCE);
-
-	/**
-	 * Partial checksumming
-	 * NOTE: This enables sending and receiving of packets marked with
-	 *       VIRTIO_NET_HDR_F_DATA_VALID and VIRTIO_NET_HDR_F_NEEDS_CSUM
-	 */
-	if (!VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_CSUM)) {
-		uk_pr_debug("%p: Host does not offer partial checksumming feature: Checksum offloading disabled.\n",
-			    n);
-	} else {
+	/* Transmit and receive checksum offload are independent. */
+	if (VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_CSUM))
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_CSUM);
+	if (VIRTIO_FEATURE_HAS(host_features, VIRTIO_NET_F_GUEST_CSUM))
 		VIRTIO_FEATURE_SET(drv_features, VIRTIO_NET_F_GUEST_CSUM);
-	}
 
 	/* VirtIO modern */
 	if (VIRTIO_FEATURE_HAS(host_features, VIRTIO_F_VERSION_1))
