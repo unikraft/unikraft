@@ -6,3 +6,8 @@ config LIBVIRTIO_NET
 	select LIBUKBITOPS
 	help
 		Virtual network driver.
+
+config LIBVIRTIO_NET_TEST
+	bool "Enable Virtio network checksum tests"
+	depends on LIBVIRTIO_NET && LIBVIRTIO_RING && LIBUKPAGING && LIBUKTEST
+	default LIBUKTEST_ALL

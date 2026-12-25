@@ -42,6 +42,12 @@
 #include <virtio/virtqueue.h>
 #include <virtio/virtio_net.h>
 
+#if CONFIG_LIBVIRTIO_NET_TEST
+#include <stdbool.h>
+#include <uk/paging.h>
+#include <uk/test.h>
+#endif
+
 #define DRIVER_NAME	"virtio-net"
 
 /* VIRTIO_PKT_BUFFER_LEN = VIRTIO_NET_HDR + ETH_HDR + ETH_PKT_PAYLOAD_LEN */
@@ -1470,3 +1476,170 @@ static struct virtio_driver vnet_drv = {
 	.add_dev = virtio_net_add_dev
 };
 VIRTIO_BUS_REGISTER_DRIVER(&vnet_drv);
+
+#if CONFIG_LIBVIRTIO_NET_TEST
+#define CSUM_TEST_BASE	UK_BIT(VIRTIO_NET_F_MAC)
+#define CSUM_TEST_RX	UK_BIT(VIRTIO_NET_F_GUEST_CSUM)
+#define CSUM_TEST_TX	UK_BIT(VIRTIO_NET_F_CSUM)
+#define CSUM_TEST_RING_SIZE	2
+#define CSUM_TEST_RING_ALIGN	16
+#define CSUM_TEST_FRAME_LEN	64
+#define CSUM_TEST_START		34
+#define CSUM_TEST_OFFSET	6
+
+struct csum_test_features {
+	__u64 offered;
+	__u64 written;
+};
+
+static __u64 csum_test_features_get(struct virtio_dev *vdev)
+{
+	struct csum_test_features *features = vdev->priv;
+
+	return features->offered;
+}
+
+static void csum_test_features_set(struct virtio_dev *vdev)
+{
+	struct csum_test_features *features = vdev->priv;
+
+	features->written = vdev->features;
+}
+
+static struct virtio_config_ops csum_test_ops = {
+	.features_get = csum_test_features_get,
+	.features_set = csum_test_features_set,
+};
+
+static __u64 csum_test_negotiated(__u64 offered)
+{
+	struct csum_test_features features = { .offered = offered };
+	struct virtio_dev vdev = { .priv = &features, .cops = &csum_test_ops };
+	struct virtio_net_device net = { .vdev = &vdev };
+	struct uk_netdev_conf conf = { 0 };
+
+	if (virtio_netdev_probe(&net.netdev) ||
+	    virtio_netdev_feature_negotiate(&net.netdev, &conf))
+		return 0;
+
+	return features.written;
+}
+
+static int csum_test_rx(bool rx_csum, bool inline_header, __u8 header_flags)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	struct virtio_dev vdev = { 0 };
+	struct virtio_net_device net = { .vdev = &vdev };
+	struct uk_netdev_rx_queue rxq = { 0 };
+	__u8 frame[128] __align(128) = { 0 };
+	struct virtio_net_hdr *hdr = (struct virtio_net_hdr *)frame;
+	struct uk_netbuf buf, *received = NULL;
+	struct vring ring;
+	__vaddr_t mapping;
+	__u16 headroom;
+	__u8 expected_flags = 0;
+	int rc;
+
+	if (rx_csum)
+		VIRTIO_FEATURE_SET(vdev.features, VIRTIO_NET_F_GUEST_CSUM);
+	if (inline_header) {
+		VIRTIO_FEATURE_SET(vdev.features, VIRTIO_F_VERSION_1);
+		net.buf_descr_count = VIRTIO_NET_BUF_DESCR_COUNT_INLINE;
+		headroom = virtio_net_hdr_size(&net);
+	} else {
+		net.buf_descr_count = VIRTIO_NET_BUF_DESCR_COUNT_SEPARATE;
+		headroom = VTNET_HDR_SIZE_PADDED(&net);
+	}
+
+	rxq.vq = virtqueue_create(0, CSUM_TEST_RING_SIZE, CSUM_TEST_RING_ALIGN,
+				  NULL, NULL, &vdev, a);
+	if (PTRISERR(rxq.vq))
+		return PTR2ERR(rxq.vq);
+	mapping = uk_paging_page_kmap(pt, virtqueue_physaddr(rxq.vq), 1, 0);
+	if (mapping == UK_PAL_VADDR_INV) {
+		rc = -ENOMEM;
+		goto out_destroy;
+	}
+	vring_init(&ring, CSUM_TEST_RING_SIZE, (__u8 *)mapping,
+		   CSUM_TEST_RING_ALIGN);
+
+	uk_netbuf_init_indir(&buf, frame, sizeof(frame), headroom, NULL, NULL);
+	buf.len = CSUM_TEST_FRAME_LEN;
+	uk_sglist_init(&rxq.sg, CSUM_TEST_RING_SIZE, rxq.sgsegs);
+	rc = virtio_netdev_rxq_enqueue(&net, &rxq, &buf);
+	if (rc < 0)
+		goto out_unmap;
+
+	/* Complete the buffer with a frame and device-supplied metadata. */
+	hdr->flags = header_flags;
+	hdr->csum_start = CSUM_TEST_START;
+	hdr->csum_offset = CSUM_TEST_OFFSET;
+	if (inline_header)
+		hdr->num_buffers = 1;
+	ring.used->ring[0].id = ring.avail->ring[0];
+	ring.used->ring[0].len = virtio_net_hdr_size(&net) +
+				CSUM_TEST_FRAME_LEN;
+	ring.used->idx = 1;
+
+	rc = virtio_netdev_rxq_dequeue(&net, &rxq, &received);
+	if (rc < 0)
+		goto out_unmap;
+	if (rx_csum && header_flags == VIRTIO_NET_HDR_F_NEEDS_CSUM)
+		expected_flags = UK_NETBUF_F_PARTIAL_CSUM;
+	if (rx_csum && header_flags == VIRTIO_NET_HDR_F_DATA_VALID)
+		expected_flags = UK_NETBUF_F_DATA_VALID;
+	rc = 0;
+	if (received != &buf || buf.flags != expected_flags ||
+	    buf.data != frame + headroom || buf.len != CSUM_TEST_FRAME_LEN ||
+	    (expected_flags == UK_NETBUF_F_PARTIAL_CSUM &&
+	     (buf.csum_start != CSUM_TEST_START ||
+	      buf.csum_offset != CSUM_TEST_OFFSET)))
+		rc = -EIO;
+
+out_unmap:
+	uk_paging_page_kunmap(pt, mapping, 1, 0);
+out_destroy:
+	virtqueue_destroy(CSUM_TEST_RING_ALIGN, rxq.vq, a);
+	return rc;
+}
+
+UK_TESTCASE(virtio_net_csum, receive_only)
+{
+	const __u64 offered = CSUM_TEST_BASE | CSUM_TEST_RX;
+
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_negotiated(offered), offered);
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_rx(true, true,
+					    VIRTIO_NET_HDR_F_NEEDS_CSUM), 0);
+}
+
+UK_TESTCASE(virtio_net_csum, transmit_only)
+{
+	const __u64 offered = CSUM_TEST_BASE | CSUM_TEST_TX;
+
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_negotiated(offered), offered);
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_rx(false, true,
+					    VIRTIO_NET_HDR_F_NEEDS_CSUM), 0);
+}
+
+UK_TESTCASE(virtio_net_csum, both_directions)
+{
+	const __u64 offered = CSUM_TEST_BASE | CSUM_TEST_RX | CSUM_TEST_TX;
+
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_negotiated(offered), offered);
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_rx(true, false,
+					    VIRTIO_NET_HDR_F_NEEDS_CSUM), 0);
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_rx(true, false,
+					    VIRTIO_NET_HDR_F_DATA_VALID), 0);
+}
+
+UK_TESTCASE(virtio_net_csum, neither_direction)
+{
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_negotiated(CSUM_TEST_BASE),
+			       CSUM_TEST_BASE);
+	UK_TEST_EXPECT_SNUM_EQ(csum_test_rx(false, false,
+					    VIRTIO_NET_HDR_F_DATA_VALID), 0);
+}
+
+uk_testsuite_register(virtio_net_csum, NULL);
+#endif /* CONFIG_LIBVIRTIO_NET_TEST */
