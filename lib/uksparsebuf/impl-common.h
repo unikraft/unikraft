@@ -166,7 +166,9 @@ static int sparsebuf_separate(struct uk_sparsebuf_blk **headp,
  *
  * @param ctx Caller context
  * @param headp Sparse buffer to operate on
- * @param cur Sparse buffer cursor pointing to first slice to free
+ * @param[in,out] cur Sparse buffer cursor pointing to first slice to free;
+ *   updated to point to the first slice after the region, or to the end of
+ *   buffer if there is none
  * @param pgend Upper limit (non-inclusive) of region to free
  */
 static void sparsebuf_freerange(const struct uk_sparsebuf_ctx *ctx,
@@ -290,7 +292,8 @@ int uk_sparsebuf_collapse(const struct uk_sparsebuf_ctx *ctx,
 	/* This loop assumes the data structure is stable w.r.t. changes in
 	 * indexes that maintain relative order; all implementations must comply
 	 */
-	UK_ASSERT(sparsebuf_start_or_before(pgend,
+	UK_ASSERT(uk_sparsebuf_finished(&cur) ||
+		  sparsebuf_start_or_before(pgend,
 					    uk_sparsebuf_slice_at(&cur)));
 	while (!uk_sparsebuf_finished(&cur)) {
 		uk_sparsebuf_slice_at(&cur)->pgoff -= npages;

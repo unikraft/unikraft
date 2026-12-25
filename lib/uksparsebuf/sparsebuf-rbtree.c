@@ -180,6 +180,7 @@ void sparsebuf_freerange(const struct uk_sparsebuf_ctx *ctx,
 		UK_RB_REMOVE(sparsebuf_map, map, blk);
 		uk_free(ctx->alloc, blk);
 	}
+	cur->p = blk;
 }
 
 static
