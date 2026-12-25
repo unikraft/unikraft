@@ -694,6 +694,9 @@ MD5SUM		:= md5sum -b
 DTC		:= dtc
 # Time requires the full path so that subarguments are handled correctly
 TIME		:= $(shell which time)
+ifeq ($(CONFIG_RECORD_BUILDTIME_TIME)$(TIME),y)
+$(warning Cannot find 'time': Building without recording build times)
+endif
 LIFTOFF		:= liftoff -e -s
 override ARFLAGS:= rcs
 
