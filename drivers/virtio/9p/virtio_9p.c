@@ -321,6 +321,7 @@ static int virtio_9p_vq_alloc(struct virtio_9p_device *d)
 		uk_pr_err(DRIVER_NAME": Failed to set up virtqueue %"PRIu16"\n",
 			  d->hwvq_id);
 		rc = PTR2ERR(d->vq);
+		goto exit;
 	}
 
 	d->vq->priv = d;
