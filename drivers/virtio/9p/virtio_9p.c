@@ -345,7 +345,7 @@ static int virtio_9p_feature_negotiate(struct virtio_9p_device *d)
 
 	if (virtio_config_get(d->vdev,
 			  __offsetof(struct virtio_9p_config, tag_len),
-			  &tag_len, sizeof(tag_len), 1) < 0)
+			  &tag_len, sizeof(tag_len), sizeof(tag_len)) < 0)
 	{
 		rc = -EAGAIN;
 		goto out;
@@ -373,6 +373,9 @@ static int virtio_9p_feature_negotiate(struct virtio_9p_device *d)
 
 	d->vdev->features &= host_features;
 	virtio_feature_set(d->vdev);
+	if (VIRTIO_FEATURE_HAS(d->vdev->features, VIRTIO_F_VERSION_1))
+		virtio_dev_status_update(d->vdev,
+					 VIRTIO_CONFIG_STATUS_FEATURES_OK);
 
 	return 0;
 
@@ -386,6 +389,7 @@ static inline void virtio_9p_feature_set(struct virtio_9p_device *d)
 {
 	d->vdev->features = 0;
 	VIRTIO_FEATURE_SET(d->vdev->features, VIRTIO_9P_F_MOUNT_TAG);
+	VIRTIO_FEATURE_SET(d->vdev->features, VIRTIO_F_VERSION_1);
 }
 
 static int virtio_9p_configure(struct virtio_9p_device *d)
