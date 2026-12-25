@@ -385,9 +385,10 @@ void uk_sparsebuf_clear(const struct uk_sparsebuf_ctx *ctx,
 
 		UK_ASSERT(sparsebuf_can_release(sl));
 		sparsebuf_slice_buffree(ctx, sl);
+		UK_RB_REMOVE(sparsebuf_map, map, blk);
 		uk_free(ctx->alloc, blk);
 	}
-	UK_RB_ROOT(map) = __NULL;
+	UK_ASSERT(UK_RB_EMPTY(map));
 }
 
 int uk_sparsebuf_assign(const struct uk_sparsebuf_ctx *ctx,
