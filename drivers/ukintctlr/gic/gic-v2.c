@@ -354,6 +354,10 @@ static int gicv2_handle_irq(void *data)
 	ctx = data;
 	UK_ASSERT(ctx);
 
+	/* Both drivers can be built in, but only one of them has a device. */
+	if (!gicv2_drv.is_present)
+		return UK_EVENT_NOT_HANDLED;
+
 	do {
 		stat = gicv2_ack_irq();
 		irq = stat & GICC_IAR_INTID_MASK;
