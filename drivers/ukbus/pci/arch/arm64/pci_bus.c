@@ -129,6 +129,7 @@ static int arch_pci_driver_add_device(struct pci_driver *drv,
 	base = uk_bus_pf_devmap(base, __PAGE_SIZE);
 	if (unlikely(PTRISERR(base))) {
 		uk_pr_err("Could not map device (%d)\n", PTR2ERR(base));
+		uk_free(pha, dev);
 		return PTR2ERR(base);
 	}
 #endif /* CONFIG_LIBUKPAGING */
