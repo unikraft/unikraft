@@ -87,7 +87,7 @@ uk_ring_enqueue(struct uk_ring *br, void *buf)
 					buf, i, br->br_prod_tail, br->br_cons_tail);
 #endif
 	critical_enter();
-	do {
+	for (;;) {
 		prod_head = br->br_prod_head;
 		prod_next = (prod_head + 1) & br->br_prod_mask;
 		cons_tail = br->br_cons_tail;
@@ -101,8 +101,10 @@ uk_ring_enqueue(struct uk_ring *br, void *buf)
 			}
 			continue;
 		}
-	} while (!uk_compare_exchange_sync((uint32_t *) &br->br_prod_head,
-			prod_head, prod_next));
+		if (uk_compare_exchange_n(&br->br_prod_head, &prod_head,
+					  prod_next))
+			break;
+	}
 
 #ifdef DEBUG_BUFRING
 	if (br->br_ring[prod_head] != NULL)
@@ -141,8 +143,8 @@ uk_ring_dequeue_mc(struct uk_ring *br)
 			critical_exit();
 			return NULL;
 		}
-	} while (!uk_compare_exchange_sync((uint32_t *) &br->br_cons_head,
-			cons_head, cons_next));
+	} while (!uk_compare_exchange_n(&br->br_cons_head, &cons_head,
+					cons_next));
 
 	buf = br->br_ring[cons_head];
 #ifdef DEBUG_BUFRING
