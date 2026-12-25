@@ -102,11 +102,10 @@ UK_TAILQ_HEAD(pf_device_list, struct pf_device);
  * (Re)map device memory
  *
  * Maps a region with attributes suitable for device memory access.
- * If the region is already mapped, it will be remapped unconditionally.
  *
  * @param base Base address of the region to map.
- * @param size Region size. Must be page-aligned.
- * @return virtual address
+ * @param size Region size in bytes.
+ * @return The virtual base or an encoded negative errno.
  */
 __vaddr_t uk_bus_pf_devmap(__u64 base, __sz size);
 #endif /* CONFIG_LIBUKPAGING */

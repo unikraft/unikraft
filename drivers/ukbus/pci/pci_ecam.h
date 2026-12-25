@@ -98,6 +98,7 @@ int pci_generic_config_read(__u8 bus, __u8 devfn,
 
 int pci_generic_config_write(__u8 bus, __u8 devfn,
 			     int where, int size, __u32 val);
+int pci_ecam_translate_mem(__u64 base, __u64 size, __paddr_t *paddr);
 
 extern struct pf_driver gen_pci_driver;
 

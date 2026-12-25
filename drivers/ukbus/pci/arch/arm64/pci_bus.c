@@ -50,6 +50,7 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <errno.h>
 #include <string.h>
 #include <uk/errptr.h>
 #include <uk/print.h>
@@ -58,9 +59,41 @@
 #include <uk/intctlr/gic.h>
 
 #include "../../pci_ecam.h"
+#include "../../pci_internal.h"
 
 #define DEVFN(dev, fn)   ((dev << PCI_FN_BIT_NBR) | fn)
 #define SIZE_PER_PCI_DEV 0x20	/* legacy pci device size, no msi */
+
+int arch_pci_cfg_read(const struct pci_address *addr, __u16 offset, __u8 width,
+		      __u32 *value)
+{
+	__u8 devfn = DEVFN(addr->devid, addr->function);
+	union {
+		__u32 word;
+		__u16 half;
+		__u8 byte;
+	} data;
+
+	if (pci_generic_config_read(addr->bus, devfn, offset, width, &data))
+		return -ENODEV;
+	if (width == 1)
+		*value = data.byte;
+	else if (width == 2)
+		*value = data.half;
+	else
+		*value = data.word;
+	return 0;
+}
+
+int arch_pci_cfg_write(const struct pci_address *addr, __u16 offset, __u8 width,
+		       __u32 value)
+{
+	__u8 devfn = DEVFN(addr->devid, addr->function);
+
+	if (pci_generic_config_write(addr->bus, devfn, offset, width, value))
+		return -ENODEV;
+	return 0;
+}
 
 static int arch_pci_driver_add_device(struct pci_driver *drv,
 					struct pci_address *addr,
@@ -96,6 +129,7 @@ static int arch_pci_driver_add_device(struct pci_driver *drv,
 	base = uk_bus_pf_devmap(base, __PAGE_SIZE);
 	if (unlikely(PTRISERR(base))) {
 		uk_pr_err("Could not map device (%d)\n", PTR2ERR(base));
+		uk_free(pha, dev);
 		return PTR2ERR(base);
 	}
 #endif /* CONFIG_LIBUKPAGING */
