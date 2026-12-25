@@ -539,6 +539,11 @@ struct uk_netdev {
 	struct uk_netdev_stats _stats;
 	__spinlock _stats_lock;
 #endif /* CONFIG_LIBUKNETDEV_STATS */
+
+	/** Optional deferred TX and flush callbacks, both set or both NULL. */
+	uk_netdev_tx_one_t tx_one_deferred;
+	void (*tx_flush)(struct uk_netdev *dev,
+			 struct uk_netdev_tx_queue *queue);
 };
 
 #ifdef __cplusplus
