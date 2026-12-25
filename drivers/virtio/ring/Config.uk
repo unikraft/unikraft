@@ -1,2 +1,7 @@
 config LIBVIRTIO_RING
 	bool
+
+config LIBVIRTIO_RING_TEST
+	bool "Enable split-ring unit tests"
+	depends on LIBVIRTIO_RING && LIBUKPAGING && LIBUKTEST
+	default LIBUKTEST_ALL
