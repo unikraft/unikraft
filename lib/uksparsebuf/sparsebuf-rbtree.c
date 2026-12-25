@@ -142,6 +142,9 @@ int sparsebuf_separate(struct uk_sparsebuf_blk **headp,
 		if (unlikely(r))
 			return r;
 		uk_sparsebuf_advance(cur);
+	} else if (uk_sparsebuf_pg_after(pgoff, sl)) {
+		/* `pgoff` is sparse and `cur` precedes the region */
+		uk_sparsebuf_advance(cur);
 	}
 	r = uk_sparsebuf_lookup(headp, epgoff, &ecur);
 	if (unlikely(!r)) {
