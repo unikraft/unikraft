@@ -513,6 +513,11 @@ struct uk_netdev {
 	/** Packet reception. */
 	uk_netdev_rx_one_t          rx_one; /* by driver */
 
+	/** Optional deferred TX and flush callbacks, both set or both NULL. */
+	uk_netdev_tx_one_t          tx_one_deferred; /* by driver */
+	void                        (*tx_flush)(struct uk_netdev *dev,
+						struct uk_netdev_tx_queue *q);
+
 	/** Pointer to API-internal state data. */
 	struct uk_netdev_data       *_data;
 
