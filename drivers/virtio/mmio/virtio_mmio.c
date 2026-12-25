@@ -472,17 +472,18 @@ static int virtio_mmio_probe(struct pf_device __maybe_unused *pfdev)
 int virtio_mmio_add_dev(struct pf_device *pfdev)
 {
 	struct virtio_mmio_device *vm_dev;
+	__vaddr_t base;
 	unsigned int magic;
 	int rc;
 
 	UK_ASSERT(pfdev != NULL);
 
+	base = pfdev->base;
 #if CONFIG_LIBUKPAGING
-	pfdev->base = uk_bus_pf_devmap(pfdev->base, pfdev->size);
-	if (unlikely(PTRISERR(pfdev->base))) {
-		uk_pr_err("Could not map the device (%d)\n",
-			  PTR2ERR(pfdev->base));
-		return PTR2ERR(pfdev->base);
+	base = uk_bus_pf_devmap(pfdev->base, pfdev->size);
+	if (unlikely(PTRISERR(base))) {
+		uk_pr_err("Could not map the device (%d)\n", PTR2ERR(base));
+		return PTR2ERR(base);
 	}
 #endif /* CONFIG_LIBUKPAGING */
 
@@ -495,7 +496,7 @@ int virtio_mmio_add_dev(struct pf_device *pfdev)
 
 	/* Fetch Pf Device information */
 	vm_dev->pfdev = pfdev;
-	vm_dev->base = (void *)pfdev->base;
+	vm_dev->base = (void *)base;
 	vm_dev->vdev.cops = &virtio_mmio_config_ops;
 	vm_dev->name = "virtio_mmio";
 

@@ -1,4 +1,5 @@
 uk_bus_count
+uk_bus_devmap
 _uk_bus_register
 _uk_bus_unregister
 uk_bus_list

@@ -80,6 +80,7 @@ struct pl011_device {
 
 #if CONFIG_LIBPL011_EARLY_CONSOLE
 static struct pl011_device earlycon;
+static __paddr_t earlycon_paddr;
 
 UK_LIBPARAM_PARAM_ALIAS(base, &earlycon.base, __u64, "pl011 base");
 #endif /* CONFIG_LIBPL011_EARLY_CONSOLE */
@@ -238,6 +239,7 @@ static int early_init(struct ukplat_bootinfo *bi)
 			UK_CONSOLE_FLAG_STDOUT | UK_CONSOLE_FLAG_STDIN,
 			UK_CONSOLE_CLASS_UART);
 	uk_console_register(&earlycon.dev);
+	earlycon_paddr = earlycon.base;
 
 	/* Add an mrd to keep the device mapped past init */
 	mrd.pbase = earlycon.base;
@@ -337,6 +339,10 @@ static int init(struct uk_init_ctx *ictx __unused)
 	uk_pr_debug("Probing pl011\n");
 
 	while (1) {
+#if CONFIG_LIBPL011_EARLY_CONSOLE
+		__paddr_t paddr;
+#endif
+
 		rc = fdt_get_device(&dev, dtb, &offset);
 		if (unlikely(offset == -FDT_ERR_NOTFOUND))
 			break; /* No more devices */
@@ -345,7 +351,9 @@ static int init(struct uk_init_ctx *ictx __unused)
 			uk_pr_err("Could not get pl011 device\n");
 			return rc;
 		}
-
+#if CONFIG_LIBPL011_EARLY_CONSOLE
+		paddr = dev.base;
+#endif
 #if CONFIG_LIBUKPAGING
 		/* Map device region */
 		dev.base = uk_bus_pf_devmap(dev.base, dev.size);
@@ -359,7 +367,8 @@ static int init(struct uk_init_ctx *ictx __unused)
 		/* `ukconsole` mandates that there is only a single
 		 * `struct uk_console` registered per device.
 		 */
-		if (dev.base == earlycon.base) {
+		if (earlycon_paddr && paddr == earlycon_paddr) {
+			earlycon.base = dev.base;
 			uk_pr_info("Skipping pl011 device\n");
 			continue;
 		}
