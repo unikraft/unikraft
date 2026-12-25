@@ -4,17 +4,18 @@
  */
 
 #include <errno.h>
+#include <stdbool.h>
 #include <uk/arch/util.h>
 #include <uk/arch/x86_64.h>
 #include <uk/assert.h>
 #include <uk/event.h>
 #include <uk/config.h>
 #include <uk/intctlr.h>
+#include <uk/intctlr/limits.h>
 #include <uk/lcpu.h>
 
 #if CONFIG_LIBUKINTCTLR_APIC
-#include <uk/arch/x86_64.h>
-#include <uk/arch/util.h>
+static bool apic_ready;
 
 static inline int x2apic_enable(void)
 {
@@ -36,20 +37,12 @@ static inline int x2apic_enable(void)
 	uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_BASE,
 					    eax, edx);
 
-	/* Set APIC software enable flag if necessary */
+	/* The native exception table provides an entry for this vector. */
 	uk_arch_x86_64_rdmsr(UK_ARCH_X86_64_APIC_MSR_SVR,
 					    &eax, &edx);
-	if ((eax & UK_ARCH_X86_64_APIC_SVR_EN) == 0) {
-		eax |= UK_ARCH_X86_64_APIC_SVR_EN;
-		uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_SVR,
-						    eax, edx);
-	}
-
-	/*
-	 * TODO: Configure spurious interrupt vector number
-	 * After power-up or reset this is 0xff, which might not be
-	 * configured in the trap table
-	 */
+	eax &= ~UK_ARCH_X86_64_APIC_SVR_VECTOR_MASK;
+	eax |= UK_ARCH_X86_64_APIC_SVR_EN | UK_INTCTLR_XPIC_SPURIOUS_VECTOR;
+	uk_arch_x86_64_wrmsr(UK_ARCH_X86_64_APIC_MSR_SVR, eax, edx);
 
 	return 0;
 }
@@ -78,23 +71,19 @@ static int uk_intctlr_xpic_handle_irq(void *data)
 	__u32 irq;
 
 	ctx = data;
+	irq = uk_lcpu_except_irq_ctx_get_irq(ctx);
+#if CONFIG_LIBUKINTCTLR_APIC
+	if (apic_ready && irq == UK_INTCTLR_XPIC_SPURIOUS_IRQ)
+		return UK_EVENT_HANDLED;
+#endif
 	uk_intctlr_irq_handle(ctx);
 
-	irq = uk_lcpu_except_irq_ctx_get_irq(ctx);
-
 #if CONFIG_LIBUKINTCTLR_APIC
-	apic_ack_interrupt();
-
-	/* FIXME This is here because right now we only use
-	 * APIC for IPIs on SMP. This should be removed as
-	 * soon as we fully implement APIC and get rid of
-	 * PIC
-	 */
-	if (irq <= 16)
-		pic_ack_irq(irq);
-#else   /* !CONFIG_LIBUKINTCTLR_APIC */
-	pic_ack_irq(irq);
+	if (apic_ready)
+		apic_ack_interrupt();
 #endif /* !CONFIG_LIBUKINTCTLR_APIC */
+	if (irq < UK_INTCTLR_XPIC_LEGACY_IRQ_COUNT)
+		pic_ack_irq(irq);
 
 	return UK_EVENT_HANDLED;
 }
@@ -111,8 +100,8 @@ int uk_intctlr_probe(void)
 		return rc;
 
 #if CONFIG_LIBUKINTCTLR_APIC
-	apic_enable();
-	intctlr.name = "APIC";
+	apic_ready = apic_enable() == 0;
+	intctlr.name = apic_ready ? "APIC" : "PIC";
 #else /* ! CONFIG_LIBUKINTCTLR_APIC */
 	intctlr.name = "PIC";
 #endif /* CONFIG_LIBUKINTCTLR_APIC */
