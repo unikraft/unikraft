@@ -609,11 +609,13 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 			return 0;
 		__fallthrough;
 	case UKFILE_MEM_ACQUIRE:
-	case UKFILE_MEM_RELEASE:
 		if (unlikely(off >= n->attr.size))
 			return 0;
 		if (off + len > n->attr.size)
 			len = n->attr.size - off;
+		break;
+	case UKFILE_MEM_RELEASE:
+		/* The file may have shrunk since the range was acquired */
 		break;
 	case UKFILE_MEM_GIFT:
 		return -ENODEV;
