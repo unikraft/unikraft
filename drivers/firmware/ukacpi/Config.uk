@@ -6,6 +6,15 @@ menuconfig LIBUKACPI
 
 if LIBUKACPI
 
+config LIBUKACPI_POWER_BUTTON
+	bool "ACPI fixed-hardware power button"
+	depends on LIBUKINTCTLR_XPIC && LIBUKPM
+	select HAVE_SHUTDOWN_DISPATCHER
+	help
+	  Receive the fixed power-button event over the legacy PIC SCI
+	  and request system shutdown through ukpm. This requires legacy
+	  PM1 I/O registers in the FADT and a shutdown event handler.
+
 config LIBUKACPI_CHECKSUM
 	bool "Verify ACPI structures' checksum"
 
