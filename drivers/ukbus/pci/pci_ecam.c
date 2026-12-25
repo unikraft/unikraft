@@ -146,15 +146,15 @@ static unsigned int pci_get_flags(const fdt32_t *addr)
 	unsigned int flags = 0;
 	__u32 w = fdt32_to_cpu(*addr);
 
-	/* only IORESOURCE_IO is supported currently */
 	switch ((w >> 24) & 0x03) {
 	case 0x01:
 		flags |= IORESOURCE_IO;
 		break;
 	case 0x02: /* 32 bits */
 	case 0x03: /* 64 bits */
+		flags |= IORESOURCE_MEM;
+		break;
 	default:
-		uk_pr_err("only supported pci ioresource flags\n");
 		break;
 	}
 
@@ -164,13 +164,20 @@ static unsigned int pci_get_flags(const fdt32_t *addr)
 static int gen_pci_parser_range(struct pci_range_parser *parser, int offset)
 {
 	const int na = 3, ns = 2;
+	int parent = fdt_parent_offset(dtb, offset);
 	int rlen;
 
-	parser->pna = fdt_address_cells(dtb, offset);
+	if (parent < 0)
+		return -EINVAL;
+	parser->pna = fdt_address_cells(dtb, parent);
+	if (parser->pna < 1 || parser->pna > 2)
+		return -EINVAL;
 	parser->np = parser->pna + na + ns;
 	parser->range = fdt_getprop(dtb, offset, "ranges", &rlen);
 	if (parser->range == NULL)
 		return -ENOENT;
+	if (rlen % (parser->np * sizeof(fdt32_t)))
+		return -EINVAL;
 
 	parser->end = parser->range + rlen / sizeof(fdt32_t);
 
@@ -185,7 +192,7 @@ struct pci_range *pci_range_parser_one(struct pci_range_parser *parser,
 	if (!range)
 		return NULL;
 
-	if (!parser->range || parser->range + parser->np > parser->end)
+	if (!parser->range || parser->end - parser->range < parser->np)
 		return NULL;
 
 	range->pci_space = fdt32_to_cpu(*parser->range);
@@ -198,6 +205,35 @@ struct pci_range *pci_range_parser_one(struct pci_range_parser *parser,
 	parser->range += parser->np;
 
 	return range;
+}
+
+int pci_ecam_translate_mem(__u64 base, __u64 size, __paddr_t *paddr)
+{
+	struct pci_range_parser parser;
+	struct pci_range range;
+	__u64 offset;
+	int rc;
+
+	if (!dtb || gen_pci_fdt < 0)
+		return -ENODEV;
+	rc = gen_pci_parser_range(&parser, gen_pci_fdt);
+	if (rc)
+		return rc;
+	while (pci_range_parser_one(&parser, &range, gen_pci_fdt)) {
+		if (range.flags != IORESOURCE_MEM ||
+		    range.cpu_addr == FDT_BAD_ADDR ||
+		    base < range.pci_addr)
+			continue;
+		offset = base - range.pci_addr;
+		if (offset >= range.size || size > range.size - offset)
+			continue;
+		if (offset > __PADDR_MAX - range.cpu_addr ||
+		    size - 1 > __PADDR_MAX - range.cpu_addr - offset)
+			return -ERANGE;
+		*paddr = range.cpu_addr + offset;
+		return 0;
+	}
+	return -ERANGE;
 }
 
 static int irq_find_parent(const void *fdt, int child)
@@ -474,15 +510,13 @@ static int gen_pci_probe(struct pf_device *pfdev __unused)
 		goto error_exit;
 	}
 
-	do {
-		pci_range_parser_one(&parser, &range, gen_pci_fdt);
+	while (pci_range_parser_one(&parser, &range, gen_pci_fdt)) {
 		if (range.flags == IORESOURCE_IO) {
 			pcw.pci_device_base = range.cpu_addr;
 			pcw.pci_device_limit = range.size;
 			break;
 		}
-		parser.range += parser.np;
-	} while (parser.range + parser.np <= parser.end);
+	}
 	uk_pr_info("generic pci range base(0x%lx),size(0x%lx)\n",
 				pcw.pci_device_base, pcw.pci_device_limit);
 

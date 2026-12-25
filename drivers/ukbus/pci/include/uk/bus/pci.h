@@ -65,6 +65,7 @@
 #define __UK_BUS_PCI_H__
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <uk/bus.h>
 #include <uk/alloc.h>
 #include <uk/ctors.h>
@@ -307,6 +308,18 @@ int pci_cfg_read(const struct pci_address *addr, __u16 offset, __u8 width,
 /** Write an aligned 1-, 2- or 4-byte value in PCI configuration space. */
 int pci_cfg_write(const struct pci_address *addr, __u16 offset, __u8 width,
 		  __u32 value);
+
+struct pci_bar_region {
+	__u64 base;	/* PCI bus address */
+	__u64 size;
+	bool io;
+};
+
+/** Probe an assigned BAR before enabling I/O on the device. */
+int pci_bar_get(struct pci_device *dev, __u8 index, struct pci_bar_region *bar);
+
+/** Map a memory BAR and return the virtual address in @p vaddr. */
+int pci_bar_map(const struct pci_bar_region *bar, __vaddr_t *vaddr);
 
 #ifdef __cplusplus
 }
