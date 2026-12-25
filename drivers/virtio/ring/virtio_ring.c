@@ -76,8 +76,8 @@ struct virtqueue_vring {
 	__u16 last_used_desc_idx;
 	/* EVENT_IDX notification suppression is used */
 	__u8 uses_event_idx;
-	/* EVENT_IDX last notified idx */
-	__u16 last_notified_idx;
+	/* Available entries published since the last kick decision */
+	__u32 num_added;
 	/* Cookie to identify driver buffer */
 	struct virtqueue_desc_info vq_info[];
 };
@@ -179,6 +179,9 @@ static inline void virtqueue_ring_update_avail(struct virtqueue_vring *vrq,
 	 */
 	uk_arch_wmb();
 	vrq->vring.avail->idx++;
+	/* One full index cycle already covers every possible event. */
+	if (vrq->num_added <= __U16_MAX)
+		vrq->num_added++;
 }
 
 static inline void virtqueue_detach_desc(struct virtqueue_vring *vrq,
@@ -205,22 +208,21 @@ static inline void virtqueue_detach_desc(struct virtqueue_vring *vrq,
 	vrq->head_free_desc = head_idx;
 }
 
-static int virtqueue_notify_enabled(struct virtqueue *vq)
+static int virtqueue_notify_enabled(struct virtqueue_vring *vrq)
 {
-	struct virtqueue_vring *vrq;
-	__u16 old, new;
+	struct vring *ring = &vrq->vring;
 
-	UK_ASSERT(vq);
-	vrq = to_virtqueue_vring(vq);
 	if (vrq->uses_event_idx) {
-		new = vrq->vring.avail->idx;
-		old = vrq->last_notified_idx;
+		const __u32 added = vrq->num_added;
+		const __u16 new = ring->avail->idx;
 
-		return vring_need_event(vring_avail_event(&vrq->vring),
-					new, old);
+		vrq->num_added = 0;
+		return added > __U16_MAX ||
+		       vring_need_event(UK_READ_ONCE(vring_avail_event(ring)),
+					new, (__u16)(new - added));
 	}
 
-	return ((vrq->vring.used->flags & VRING_USED_F_NO_NOTIFY) == 0);
+	return !(UK_READ_ONCE(ring->used->flags) & VRING_USED_F_NO_NOTIFY);
 }
 
 void virtqueue_host_notify(struct virtqueue *vq)
@@ -238,9 +240,8 @@ void virtqueue_host_notify(struct virtqueue *vq)
 	 */
 	uk_arch_mb();
 
-	if (vq->vq_notify_host && virtqueue_notify_enabled(vq)) {
+	if (vq->vq_notify_host && virtqueue_notify_enabled(vrq)) {
 		uk_pr_debug_isr("notify queue %d\n", vq->queue_id);
-		vrq->last_notified_idx = vrq->vring.avail->idx;
 		vq->vq_notify_host(vq->vdev, vq->queue_id);
 	}
 }
@@ -556,7 +557,7 @@ struct virtqueue *virtqueue_create(__u16 queue_id, __u16 nr_descs, __u16 align,
 	virtqueue_vring_init(vrq, nr_descs, align);
 	vrq->uses_event_idx =
 		VIRTIO_FEATURE_HAS(vdev->features, VIRTIO_F_EVENT_IDX);
-	vrq->last_notified_idx = 0;
+	vrq->num_added = 0;
 
 
 	vq = &vrq->vq;
