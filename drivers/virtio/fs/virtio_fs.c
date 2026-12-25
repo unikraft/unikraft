@@ -238,9 +238,23 @@ __u16 virtiofs_maxsegs(const struct uk_virtiofs_iovec *iov,
 {
 	__sz segs = 0;
 
-	for (int i = 0; i < iovlen; i++)
-		segs += iov[i].iov_len / UK_PAGING_PAGE_SIZE + 1;
-	return (segs > max) ? max : (__u16)segs;
+	for (int i = 0; i < iovlen; i++) {
+		const __sz len = iov[i].iov_len;
+		const __sz offset = (__uptr)iov[i].iov_base &
+				    (UK_PAGING_PAGE_SIZE - 1);
+		__sz pages;
+
+		if (!len)
+			continue;
+		/* Divide before adding the offset to avoid overflow. */
+		pages = len / UK_PAGING_PAGE_SIZE;
+		pages += (offset + len % UK_PAGING_PAGE_SIZE +
+			  UK_PAGING_PAGE_SIZE - 1) / UK_PAGING_PAGE_SIZE;
+		if (pages >= max - segs)
+			return max;
+		segs += pages;
+	}
+	return (__u16)segs;
 }
 
 /**
