@@ -34,6 +34,8 @@
 #define __UK_BUS__
 
 #include <stddef.h>
+#include <uk/arch/types.h>
+#include <uk/config.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
 #include <uk/ctors.h>
@@ -60,6 +62,18 @@ struct uk_bus {
 
 /* Returns the number of registered buses */
 unsigned int uk_bus_count(void);
+
+#if CONFIG_LIBUKPAGING
+/**
+ * Map a physical device range for MMIO access.
+ *
+ * @param base Physical base, which may be unaligned.
+ * @param size Mapping length in bytes.
+ * @return The virtual base of the range or an encoded negative errno.
+ *         Use the returned address for register access.
+ */
+__vaddr_t uk_bus_devmap(__paddr_t base, __sz size);
+#endif
 
 /* Do not use this function directly: */
 void _uk_bus_register(struct uk_bus *b);

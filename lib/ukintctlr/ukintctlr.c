@@ -25,6 +25,7 @@
  */
 /* Taken from solo5 intr.c */
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <uk/alloc.h>
 #include <uk/atomic.h>
@@ -34,9 +35,11 @@
 #include <uk/intctlr.h>
 #include <uk/intctlr/limits.h>
 #include <uk/assert.h>
+#include <uk/essentials.h>
 #include <uk/event.h>
 #include <uk/trace.h>
 #include <uk/print.h>
+#include <uk/plat/spinlock.h>
 #include <errno.h>
 #include <uk/bitops.h>
 
@@ -60,6 +63,7 @@ UK_TRACEPOINT(trace_uk_intctlr_unhandled_irq, "Unhandled irq=%lu\n",
 	      unsigned long);
 
 static unsigned long irqs_allocated[UK_BITS_TO_LONGS(ALLOCABLE_IRQ_COUNT)];
+static __spinlock irqs_alloc_lock = UKARCH_SPINLOCK_INITIALIZER();
 
 /* IRQ handlers declarations */
 struct irq_handler {
@@ -105,42 +109,50 @@ int uk_intctlr_irq_register(unsigned int irq,
 	return 0;
 }
 
+static int irq_unregister(unsigned int irq, uk_intctlr_irq_handler_func_t func,
+			  bool match_arg, void *arg)
+{
+	struct irq_handler *handlers;
+	unsigned long flags;
+	unsigned int read, keep = 0;
+	bool removed = false;
+
+	if (!func || irq >= ARRAY_SIZE(irq_handlers))
+		return -EINVAL;
+
+	flags = uk_lcpu_save_irqf();
+	handlers = irq_handlers[irq];
+	for (read = 0; read < MAX_HANDLERS_PER_IRQ && handlers[read].func;
+	     read++) {
+		if (handlers[read].func == func &&
+		    (!match_arg || handlers[read].arg == arg)) {
+			removed = true;
+			continue;
+		}
+		handlers[keep++] = handlers[read];
+	}
+	while (keep < read)
+		handlers[keep++] = (struct irq_handler){ 0 };
+	uk_lcpu_restore_irqf(flags);
+
+	return removed ? 0 : -ENOENT;
+}
+
 int uk_intctlr_irq_unregister(unsigned int irq,
 			      uk_intctlr_irq_handler_func_t func)
 {
-	struct irq_handler *h = NULL;
-	unsigned long flags;
-	int count;
-	int i;
+	int rc = irq_unregister(irq, func, false, NULL);
 
-	UK_ASSERT(func);
-	UK_ASSERT(irq <= MAX_IRQ);
-
-	flags = uk_lcpu_save_irqf();
-
-	count = MAX_HANDLERS_PER_IRQ;
-	for (i = 0; i < count; i++) {
-recheck:
-		if (irq_handlers[irq][i].func == func) {
-			h = &irq_handlers[irq][i];
-			h->func = NULL;
-			h->arg = NULL;
-
-			/* Copy all following handlers forward */
-			memmove(h, h + 1, sizeof(*h) * (count - i - 1));
-			goto recheck;
-		}
-	}
-
-	uk_lcpu_restore_irqf(flags);
-
-	/* If `h` is set, then there was at least one instance found */
-	if (unlikely(!h)) {
+	if (unlikely(rc == -ENOENT))
 		uk_pr_crit("Invalid irq handler %p for irq %u ", func, irq);
-		return -ENOENT;
-	}
+	return rc;
+}
 
-	return 0;
+int uk_intctlr_irq_unregister_arg(unsigned int irq,
+				  uk_intctlr_irq_handler_func_t func,
+				  void *arg)
+{
+	return irq_unregister(irq, func, true, arg);
 }
 
 /*
@@ -227,16 +239,23 @@ int uk_intctlr_irq_fdt_xlat(const void *fdt, int nodeoffset, __u32 index,
 int uk_intctlr_irq_alloc(unsigned int *irqs, __sz count)
 {
 	unsigned long start, idx;
+	unsigned long flags;
 
 	UK_ASSERT(irqs);
+	if (!count || count > ALLOCABLE_IRQ_COUNT)
+		return -EINVAL;
 
+	ukplat_spin_lock_irqsave(&irqs_alloc_lock, flags);
 	start = uk_bitmap_find_next_zero_area(irqs_allocated,
 					      ALLOCABLE_IRQ_COUNT, 0,
 					      count, 0);
-	if (start == ALLOCABLE_IRQ_COUNT)
+	if (start > ALLOCABLE_IRQ_COUNT - count) {
+		ukplat_spin_unlock_irqrestore(&irqs_alloc_lock, flags);
 		return -ENOSPC;
+	}
 
 	uk_bitmap_set(irqs_allocated, start, count);
+	ukplat_spin_unlock_irqrestore(&irqs_alloc_lock, flags);
 	for (idx = start; idx < (start + count); idx++) {
 		*irqs = idx + FIRST_ALLOCABLE_IRQ;
 		irqs++;
@@ -248,9 +267,11 @@ int uk_intctlr_irq_alloc(unsigned int *irqs, __sz count)
 int uk_intctlr_irq_free(unsigned int *irqs, __sz count)
 {
 	int rc = 0;
+	unsigned long flags;
 
 	UK_ASSERT(irqs);
 
+	ukplat_spin_lock_irqsave(&irqs_alloc_lock, flags);
 	for (__sz i = 0; i < count; i++) {
 		UK_ASSERT(irqs[i] >= FIRST_ALLOCABLE_IRQ &&
 			  irqs[i] <= LAST_ALLOCABLE_IRQ);
@@ -259,6 +280,7 @@ int uk_intctlr_irq_free(unsigned int *irqs, __sz count)
 					   irqs_allocated);
 		UK_ASSERT(rc);
 	}
+	ukplat_spin_unlock_irqrestore(&irqs_alloc_lock, flags);
 
 	return !rc;
 }

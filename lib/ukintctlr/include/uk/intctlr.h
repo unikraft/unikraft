@@ -120,6 +120,11 @@ int uk_intctlr_irq_register(unsigned int irq,
 int uk_intctlr_irq_unregister(unsigned int irq,
 			      uk_intctlr_irq_handler_func_t handler);
 
+/** Unregister a handler and its argument on a shared interrupt. */
+int uk_intctlr_irq_unregister_arg(unsigned int irq,
+				  uk_intctlr_irq_handler_func_t handler,
+				  void *arg);
+
 /**
  *  Mask an interrupt
  *
