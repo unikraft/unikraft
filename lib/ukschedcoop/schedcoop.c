@@ -38,6 +38,10 @@
 #include <uk/essentials.h>
 #include "schedcoop.h"
 
+#if CONFIG_LIBUKSCHEDCOOP_TEST
+#include <uk/test.h>
+#endif
+
 static void schedcoop_schedule(struct uk_sched *s)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
@@ -340,3 +344,74 @@ err_free_c:
 err_out:
 	return NULL;
 }
+
+#if CONFIG_LIBUKSCHEDCOOP_TEST
+static void schedcoop_test_init(struct schedcoop *c)
+{
+	/* Drive the normal queue callbacks in a detached scheduler. */
+	c->sched.thread_add = schedcoop_thread_add;
+	c->sched.thread_blocked = schedcoop_thread_blocked;
+	c->sched.thread_remove = schedcoop_thread_remove;
+	UK_TAILQ_INIT(&c->sched.thread_list);
+	UK_TAILQ_INIT(&c->run_queue);
+	UK_TAILQ_INIT(&c->sleep_queue);
+}
+
+static int schedcoop_test_add(struct schedcoop *c, struct uk_thread *t)
+{
+	uk_thread_set_runnable(t);
+	return uk_sched_thread_add(&c->sched, t);
+}
+
+UK_TESTCASE(schedcoop_remove, sleeping_thread)
+{
+	struct schedcoop c = { 0 };
+	struct uk_thread thread = { 0 };
+	struct uk_thread survivor = { 0 };
+
+	schedcoop_test_init(&c);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &thread), 0);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &survivor), 0);
+	uk_thread_block_until(&thread, 1);
+	uk_thread_block_until(&survivor, 1);
+	UK_TEST_EXPECT(UK_TAILQ_FIRST(&c.sleep_queue) == &thread);
+
+	uk_sched_thread_remove(&thread);
+	UK_TEST_EXPECT(UK_TAILQ_FIRST(&c.sleep_queue) == &survivor);
+	UK_TEST_EXPECT(!UK_TAILQ_NEXT(&survivor, queue));
+}
+
+UK_TESTCASE(schedcoop_remove, sleeping_thread_without_deadline)
+{
+	struct schedcoop c = { 0 };
+	struct uk_thread thread = { 0 };
+
+	schedcoop_test_init(&c);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &thread), 0);
+	uk_thread_block_until(&thread, 1);
+	UK_TEST_EXPECT(UK_TAILQ_FIRST(&c.sleep_queue) == &thread);
+	uk_thread_block(&thread);
+
+	uk_sched_thread_remove(&thread);
+	UK_TEST_EXPECT(UK_TAILQ_EMPTY(&c.sleep_queue));
+}
+
+UK_TESTCASE(schedcoop_remove, runnable_and_untimed_blocked_threads)
+{
+	struct schedcoop c = { 0 };
+	struct uk_thread runnable = { 0 };
+	struct uk_thread untimed = { 0 };
+
+	schedcoop_test_init(&c);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &runnable), 0);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &untimed), 0);
+	uk_thread_block(&untimed);
+
+	uk_sched_thread_remove(&runnable);
+	uk_sched_thread_remove(&untimed);
+	UK_TEST_EXPECT(UK_TAILQ_EMPTY(&c.run_queue));
+	UK_TEST_EXPECT(UK_TAILQ_EMPTY(&c.sleep_queue));
+}
+
+uk_testsuite_register(schedcoop_remove, NULL);
+#endif /* CONFIG_LIBUKSCHEDCOOP_TEST */
