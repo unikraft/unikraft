@@ -22,7 +22,7 @@ __u64 sparsebuf_map_key(struct uk_sparsebuf_blk *blk)
 static
 int sparsebuf_map_cmp(__u64 a, __u64 b)
 {
-	return a - b;
+	return (a > b) - (a < b);
 }
 
 UK_RB_KEY_GENERATE_STATIC(sparsebuf_map, uk_sparsebuf_blk, rb_entry,
@@ -142,6 +142,9 @@ int sparsebuf_separate(struct uk_sparsebuf_blk **headp,
 		if (unlikely(r))
 			return r;
 		uk_sparsebuf_advance(cur);
+	} else if (uk_sparsebuf_pg_after(pgoff, sl)) {
+		/* `pgoff` is sparse and `cur` precedes the region */
+		uk_sparsebuf_advance(cur);
 	}
 	r = uk_sparsebuf_lookup(headp, epgoff, &ecur);
 	if (unlikely(!r)) {
@@ -177,6 +180,7 @@ void sparsebuf_freerange(const struct uk_sparsebuf_ctx *ctx,
 		UK_RB_REMOVE(sparsebuf_map, map, blk);
 		uk_free(ctx->alloc, blk);
 	}
+	cur->p = blk;
 }
 
 static
@@ -381,9 +385,10 @@ void uk_sparsebuf_clear(const struct uk_sparsebuf_ctx *ctx,
 
 		UK_ASSERT(sparsebuf_can_release(sl));
 		sparsebuf_slice_buffree(ctx, sl);
+		UK_RB_REMOVE(sparsebuf_map, map, blk);
 		uk_free(ctx->alloc, blk);
 	}
-	UK_RB_ROOT(map) = __NULL;
+	UK_ASSERT(UK_RB_EMPTY(map));
 }
 
 int uk_sparsebuf_assign(const struct uk_sparsebuf_ctx *ctx,
