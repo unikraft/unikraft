@@ -155,11 +155,21 @@ static int schedcoop_thread_add(struct uk_sched *s, struct uk_thread *t)
 static void schedcoop_thread_remove(struct uk_sched *s, struct uk_thread *t)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
+	struct uk_thread *sleeper;
 
-	/* Remove from run_queue */
-	if (t != uk_thread_current()
-	    && uk_thread_is_runnable(t))
-		UK_TAILQ_REMOVE(&c->run_queue, t, queue);
+	if (uk_thread_is_runnable(t)) {
+		if (t != uk_thread_current())
+			UK_TAILQ_REMOVE(&c->run_queue, t, queue);
+		return;
+	}
+
+	/* A deadline can change while the thread stays blocked. */
+	UK_TAILQ_FOREACH(sleeper, &c->sleep_queue, queue) {
+		if (sleeper == t) {
+			UK_TAILQ_REMOVE(&c->sleep_queue, t, queue);
+			return;
+		}
+	}
 }
 
 static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
