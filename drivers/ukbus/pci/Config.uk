@@ -13,3 +13,10 @@ config LIBUKBUS_PCI_ECAM
 	select LIBUKBUS_PLATFORM
 	default y if (LIBUKBUS_PCI && LIBFDT && LIBUKOFW)
 	bool
+
+config LIBUKBUS_PCI_SCAN_TEST
+	bool "Enable the x86 PCI scan guest test"
+	depends on LIBUKBUS_PCI && ARCH_X86_64 && LIBUKTEST
+	help
+		Test discovery with QEMU PCI test devices, two of them functions
+		of the same slot.
