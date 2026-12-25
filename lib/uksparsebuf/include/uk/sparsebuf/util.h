@@ -34,6 +34,40 @@ void uk_sparsebuf_memclear(struct uk_sparsebuf_cur *cur, __sz off, __sz len)
 }
 
 /**
+ * Scoop out all pages from `pgoff` up to, but not including, `pgend`.
+ *
+ * Unlike uk_sparsebuf_scoop() the number of pages is not limited to 32 bits.
+ */
+static inline
+int uk__sparsebuf_scoop_range(const struct uk_sparsebuf_ctx *ctx,
+			      struct uk_sparsebuf_blk **headp,
+			      __u64 pgoff, __u64 pgend)
+{
+	struct uk_sparsebuf_cur cur;
+	__u32 npages;
+	int r;
+
+	/* Get last slice by looking up highest possible offset */
+	r = uk_sparsebuf_lookup(headp, __U64_MAX, &cur);
+	if (unlikely(!r))
+		/* Sparse buffer empty, nothing to do */
+		return 0;
+
+	pgend = MIN(pgend,
+		    uk_sparsebuf_slice_pgend(uk_sparsebuf_slice_at(&cur)));
+	while (pgoff < pgend) {
+		npages = MIN(pgend - pgoff, __U32_MAX);
+		r = uk_sparsebuf_scoop(ctx, headp, pgoff, npages);
+		if (unlikely(r)) {
+			UK_ASSERT(r < 0);
+			return r;
+		}
+		pgoff += npages;
+	}
+	return 0;
+}
+
+/**
  * Truncate a sparse buffer down to `size` bytes.
  *
  * All integral pages between `size` and the end of the sparse buffer will be
@@ -55,22 +89,15 @@ int uk_sparsebuf_truncate(const struct uk_sparsebuf_ctx *ctx,
 	const __sz pglo = ALIGN_UP(size, UK_PAGING_PAGE_SIZE);
 	const __sz rem = pglo - size;
 	struct uk_sparsebuf_cur cur;
-	__sz toscoop;
 	int r;
 
-	/* Get last slice by looking up highest possible offset */
-	r = uk_sparsebuf_lookup(headp, __U64_MAX, &cur);
-	if (unlikely(!r))
-		/* Sparse buffer empty, nothing to do */
-		return 0;
-
-	toscoop = uk_sparsebuf_slice_pgend(uk_sparsebuf_slice_at(&cur)) - pglo;
-	r = uk_sparsebuf_scoop(ctx, headp, uk_sparsebuf_pgoff(pglo),
-			       toscoop / UK_PAGING_PAGE_SIZE);
+	r = uk__sparsebuf_scoop_range(ctx, headp, uk_sparsebuf_pgoff(pglo),
+				      __U64_MAX);
 	if (unlikely(r)) {
 		UK_ASSERT(r < 0);
 		return r;
 	}
+
 	/* Clear up to next page boundary & success */
 	if (rem && uk_sparsebuf_lookup(headp, uk_sparsebuf_pgoff(size), &cur))
 		uk_sparsebuf_memclear(&cur, size, rem);
