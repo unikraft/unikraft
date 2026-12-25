@@ -215,6 +215,109 @@ __u64 tscclock_monotonic(void)
 	return time_base;
 }
 
+#define KVM_CPUID_SIGNATURE		0x40000000
+#define KVM_CPUID_FEATURES		0x40000001
+#define KVM_FEATURE_CLOCKSOURCE2	(1U << 3)
+#define KVM_MSR_SYSTEM_TIME_NEW		0x4b564d01
+#define KVM_MSR_SYSTEM_TIME_ENABLE	1
+
+/* Layout is defined by the KVM ABI (struct pvclock_vcpu_time_info) */
+struct kvmclock_time_info {
+	__u32 version;
+	__u32 pad0;
+	__u64 tsc_timestamp;
+	__u64 system_time;
+	__u32 tsc_to_system_mul;
+	__s8  tsc_shift;
+	__u8  flags;
+	__u8  pad[2];
+};
+
+/* Aligned to its size, so that it cannot cross a page boundary */
+static struct kvmclock_time_info kvmclock_info __align(32);
+
+/* The following function is based on pvclock_tsc_freq() from
+ * FreeBSD, sys/x86/x86/pvclock.c
+ * https://github.com/freebsd/freebsd-src
+ * commit fdafd315ad0d0f28a11b9fb4476a9ab059c62b92
+ *
+ * License: BSD-2-Clause
+ * Copyright (c) 2009 Adrian Chadd
+ * Copyright (c) 2012 Spectra Logic Corporation
+ * Copyright (c) 2014 Bryan Venteicher
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+static __u64 kvmclock_scale_to_freq(__u32 mul, __s8 shift)
+{
+	__u64 freq;
+
+	freq = (UKARCH_NSEC_PER_SEC << 32) / mul;
+	if (shift < 0)
+		freq <<= -shift;
+	else
+		freq >>= shift;
+
+	return freq;
+}
+
+/*
+ * Return the TSC frequency in Hz as advertised by kvmclock, or 0 if we do not
+ * run on KVM or kvmclock is not available.
+ *
+ * KVM fills in the structure before it resumes the guest from the MSR write.
+ * We only need the scaling parameters, so kvmclock is disabled again right
+ * after reading them.
+ */
+static __u64 kvmclock_tsc_freq(void)
+{
+	__u32 eax, ebx, ecx, edx;
+	__u32 mul;
+	__s8 shift;
+
+	uk_arch_x86_64_cpuid(KVM_CPUID_SIGNATURE, 0, &eax, &ebx, &ecx, &edx);
+	/* "KVMKVMKVM\0\0\0" */
+	if (ebx != 0x4b4d564b || ecx != 0x564b4d56 || edx != 0x4d)
+		return 0;
+
+	uk_arch_x86_64_cpuid(KVM_CPUID_FEATURES, 0, &eax, &ebx, &ecx, &edx);
+	if (!(eax & KVM_FEATURE_CLOCKSOURCE2))
+		return 0;
+
+	/* The kernel image is identity-mapped */
+	uk_arch_x86_64_wrmsrl(KVM_MSR_SYSTEM_TIME_NEW,
+			      (__u64)&kvmclock_info |
+			      KVM_MSR_SYSTEM_TIME_ENABLE);
+	mul = UK_READ_ONCE(kvmclock_info.tsc_to_system_mul);
+	shift = UK_READ_ONCE(kvmclock_info.tsc_shift);
+	uk_arch_x86_64_wrmsrl(KVM_MSR_SYSTEM_TIME_NEW, 0);
+
+	if (!mul)
+		return 0;
+
+	return kvmclock_scale_to_freq(mul, shift);
+}
+
 /*
  * Calibrate TSC and initialise TSC clock.
  */
@@ -247,6 +350,15 @@ int tscclock_init(void)
 		tsc_base = uk_arch_x86_64_rdtsc();
 		uk_arch_x86_64_cpuid(0x40000010, 0, &eax, &ebx, &ecx, &edx);
 		tsc_freq = eax * 1000;
+	}
+
+	/*
+	 * KVM does not expose the leaf above by default. Derive the frequency
+	 * from the kvmclock scaling parameters instead.
+	 */
+	if (!tsc_freq) {
+		tsc_base = uk_arch_x86_64_rdtsc();
+		tsc_freq = kvmclock_tsc_freq();
 	}
 
 	/*
