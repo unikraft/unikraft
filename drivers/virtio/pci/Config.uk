@@ -5,3 +5,12 @@ config LIBVIRTIO_PCI
 	select LIBUKBUS_PCI
 	help
 		Support virtio devices on PCI bus
+
+config LIBVIRTIO_PCI_MODERN
+	bool "Modern Virtio PCI transport"
+	depends on LIBVIRTIO_PCI && ARCH_X86_64 && LIBUKPAGING
+	select LIBUKLOCK
+	help
+		Discover the modern PCI capability regions, negotiate 64-bit
+		features and operate split virtqueues through MMIO. Transitional
+		devices without modern regions use the legacy transport.
