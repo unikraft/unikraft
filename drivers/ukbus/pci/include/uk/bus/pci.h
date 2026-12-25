@@ -300,6 +300,14 @@ static struct pci_bus_handler ph __unused;
 
 struct pci_driver *pci_find_driver(struct pci_device_id *id);
 
+/** Read an aligned 1-, 2- or 4-byte value in PCI configuration space. */
+int pci_cfg_read(const struct pci_address *addr, __u16 offset, __u8 width,
+		 __u32 *value);
+
+/** Write an aligned 1-, 2- or 4-byte value in PCI configuration space. */
+int pci_cfg_write(const struct pci_address *addr, __u16 offset, __u8 width,
+		  __u32 value);
+
 #ifdef __cplusplus
 }
 #endif

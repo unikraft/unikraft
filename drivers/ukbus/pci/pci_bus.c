@@ -51,11 +51,59 @@
  * CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
+#include <errno.h>
 #include <string.h>
 #include <uk/print.h>
 #include <uk/bus/pci.h>
 
-extern int arch_pci_probe(struct uk_alloc *pha);
+#include "pci_internal.h"
+
+__spinlock pci_cfg_lock = UKARCH_SPINLOCK_INITIALIZER();
+
+static int pci_cfg_validate(const struct pci_address *addr, __u16 offset,
+			    __u8 width)
+{
+	if (!addr || addr->devid >= PCI_MAX_DEVICES ||
+	    addr->function >= PCI_MAX_FUNCTIONS ||
+	    (width != 1 && width != 2 && width != 4) ||
+	    offset > 256 - width || (offset & (width - 1)))
+		return -EINVAL;
+	if (addr->domain)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+int pci_cfg_read(const struct pci_address *addr, __u16 offset, __u8 width,
+		 __u32 *value)
+{
+	unsigned long flags;
+	int rc;
+
+	if (!value)
+		return -EINVAL;
+	rc = pci_cfg_validate(addr, offset, width);
+	if (rc)
+		return rc;
+	ukplat_spin_lock_irqsave(&pci_cfg_lock, flags);
+	rc = arch_pci_cfg_read(addr, offset, width, value);
+	ukplat_spin_unlock_irqrestore(&pci_cfg_lock, flags);
+	return rc;
+}
+
+int pci_cfg_write(const struct pci_address *addr, __u16 offset, __u8 width,
+		  __u32 value)
+{
+	unsigned long flags;
+	int rc;
+
+	rc = pci_cfg_validate(addr, offset, width);
+	if (rc)
+		return rc;
+	ukplat_spin_lock_irqsave(&pci_cfg_lock, flags);
+	rc = arch_pci_cfg_write(addr, offset, width, value);
+	ukplat_spin_unlock_irqrestore(&pci_cfg_lock, flags);
+	return rc;
+}
 
 static inline int pci_device_id_match(const struct pci_device_id *id0,
 					const struct pci_device_id *id1)
