@@ -327,9 +327,9 @@ static int netfront_rxq_dequeue(struct uk_netdev_rx_queue *rxq,
 		buf->len = len;
 		UK_ASSERT(IN_RANGE(buf->data, buf->buf, buf->buflen));
 
-		buf->flags |= (rx_rsp->flags & NETTXF_csum_blank)
+		buf->flags |= (rx_rsp->flags & NETRXF_csum_blank)
 			      ? UK_NETBUF_F_PARTIAL_CSUM : 0x0;
-		buf->flags |= (rx_rsp->flags & NETTXF_data_validated)
+		buf->flags |= (rx_rsp->flags & NETRXF_data_validated)
 			      ? UK_NETBUF_F_DATA_VALID : 0x0;
 
 		/* netfront does not tell us where the checksum is located */
