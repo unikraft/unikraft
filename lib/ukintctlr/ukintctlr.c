@@ -25,6 +25,7 @@
  */
 /* Taken from solo5 intr.c */
 
+#include <stdbool.h>
 #include <stdlib.h>
 #include <uk/alloc.h>
 #include <uk/atomic.h>
@@ -34,6 +35,7 @@
 #include <uk/intctlr.h>
 #include <uk/intctlr/limits.h>
 #include <uk/assert.h>
+#include <uk/essentials.h>
 #include <uk/event.h>
 #include <uk/trace.h>
 #include <uk/print.h>
@@ -105,42 +107,50 @@ int uk_intctlr_irq_register(unsigned int irq,
 	return 0;
 }
 
+static int irq_unregister(unsigned int irq, uk_intctlr_irq_handler_func_t func,
+			  bool match_arg, void *arg)
+{
+	struct irq_handler *handlers;
+	unsigned long flags;
+	unsigned int read, keep = 0;
+	bool removed = false;
+
+	if (!func || irq >= ARRAY_SIZE(irq_handlers))
+		return -EINVAL;
+
+	flags = uk_lcpu_save_irqf();
+	handlers = irq_handlers[irq];
+	for (read = 0; read < MAX_HANDLERS_PER_IRQ && handlers[read].func;
+	     read++) {
+		if (handlers[read].func == func &&
+		    (!match_arg || handlers[read].arg == arg)) {
+			removed = true;
+			continue;
+		}
+		handlers[keep++] = handlers[read];
+	}
+	while (keep < read)
+		handlers[keep++] = (struct irq_handler){ 0 };
+	uk_lcpu_restore_irqf(flags);
+
+	return removed ? 0 : -ENOENT;
+}
+
 int uk_intctlr_irq_unregister(unsigned int irq,
 			      uk_intctlr_irq_handler_func_t func)
 {
-	struct irq_handler *h = NULL;
-	unsigned long flags;
-	int count;
-	int i;
+	int rc = irq_unregister(irq, func, false, NULL);
 
-	UK_ASSERT(func);
-	UK_ASSERT(irq <= MAX_IRQ);
-
-	flags = uk_lcpu_save_irqf();
-
-	count = MAX_HANDLERS_PER_IRQ;
-	for (i = 0; i < count; i++) {
-recheck:
-		if (irq_handlers[irq][i].func == func) {
-			h = &irq_handlers[irq][i];
-			h->func = NULL;
-			h->arg = NULL;
-
-			/* Copy all following handlers forward */
-			memmove(h, h + 1, sizeof(*h) * (count - i - 1));
-			goto recheck;
-		}
-	}
-
-	uk_lcpu_restore_irqf(flags);
-
-	/* If `h` is set, then there was at least one instance found */
-	if (unlikely(!h)) {
+	if (unlikely(rc == -ENOENT))
 		uk_pr_crit("Invalid irq handler %p for irq %u ", func, irq);
-		return -ENOENT;
-	}
+	return rc;
+}
 
-	return 0;
+int uk_intctlr_irq_unregister_arg(unsigned int irq,
+				  uk_intctlr_irq_handler_func_t func,
+				  void *arg)
+{
+	return irq_unregister(irq, func, true, arg);
 }
 
 /*
