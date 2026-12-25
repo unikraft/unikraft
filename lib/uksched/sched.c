@@ -306,12 +306,14 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
-	/* remove from scheduling queue */
-	uk_sched_thread_remove(thread);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
 
 	if (thread == uk_thread_current()) {
+		/* Call the termination table while the thread is still
+		 * assigned to its scheduler because the functions can block.
+		 */
+		uk_thread_set_exited(thread);
+		uk_sched_thread_remove(thread);
+
 		/* enqueue thread for garbage collecting */
 		uk_pr_debug("%p: thread %p (%s) on gc list\n",
 			    sched, thread, thread->name ?
@@ -323,6 +325,12 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		sched->yield(sched); /* we won't return */
 		UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
 	} else {
+		/* The termination table runs in the context of the caller.
+		 * Make sure that the thread is not scheduled meanwhile.
+		 */
+		uk_sched_thread_remove(thread);
+		uk_thread_set_exited(thread);
+
 		/* free thread resources immediately */
 		uk_thread_release(thread);
 	}
