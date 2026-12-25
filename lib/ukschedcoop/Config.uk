@@ -4,3 +4,8 @@ config LIBUKSCHEDCOOP
 	select LIBNOLIBC if !HAVE_LIBC
 	select LIBUKSCHED
 	select LIBUKLCPU
+
+config LIBUKSCHEDCOOP_TEST
+	bool "Enable cooperative scheduler unit tests"
+	depends on LIBUKSCHEDCOOP && LIBUKTEST
+	default LIBUKTEST_ALL
