@@ -251,7 +251,8 @@ int uk_sparsebuf_insert(const struct uk_sparsebuf_ctx *ctx,
 	/* This loop assumes the data structure is stable w.r.t. changes in
 	 * indexes that maintain relative order; all implementations must comply
 	 */
-	UK_ASSERT(sparsebuf_start_or_before(pgoff,
+	UK_ASSERT(uk_sparsebuf_finished(&cur) ||
+		  sparsebuf_start_or_before(pgoff,
 					    uk_sparsebuf_slice_at(&cur)));
 	while (!uk_sparsebuf_finished(&cur)) {
 		uk_sparsebuf_slice_at(&cur)->pgoff += npages;
