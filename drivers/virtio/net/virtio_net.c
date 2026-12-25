@@ -107,6 +107,10 @@ struct uk_netdev_tx_queue {
 	__u16 nb_desc;
 	/* The flag to interrupt on the transmit queue */
 	__u8 intr_enabled;
+#if CONFIG_LIBVIRTIO_NET_TX_DEFERRED
+	/* Published buffers still wait for a notification */
+	bool notify_pending;
+#endif
 	/* Reference to the uk_netdev */
 	struct uk_netdev *ndev;
 	/* The scatter list and its associated fragements */
@@ -380,9 +384,9 @@ out:
 	return status;
 }
 
-static int virtio_netdev_xmit(struct uk_netdev *dev,
-			      struct uk_netdev_tx_queue *queue,
-			      struct uk_netbuf *pkt)
+static int virtio_netdev_xmit_packet(struct uk_netdev *dev,
+				     struct uk_netdev_tx_queue *queue,
+				     struct uk_netbuf *pkt, bool defer)
 {
 	struct virtio_net_device *vndev;
 	struct virtio_net_hdr *vhdr;
@@ -492,10 +496,11 @@ static int virtio_netdev_xmit(struct uk_netdev *dev,
 				      queue->sg.sg_nseg, 0);
 	if (likely(rc >= 0)) {
 		status |= UK_NETDEV_STATUS_SUCCESS;
-		/**
-		 * Notify the host the new buffer.
-		 */
-		virtqueue_host_notify(queue->vq);
+#if CONFIG_LIBVIRTIO_NET_TX_DEFERRED
+		queue->notify_pending = defer;
+#endif
+		if (!defer)
+			virtqueue_host_notify(queue->vq);
 		/**
 		 * When there is further space available in the ring
 		 * return UK_NETDEV_STATUS_MORE.
@@ -520,6 +525,31 @@ err_exit:
 	UK_ASSERT(rc < 0);
 	return rc;
 }
+
+static int virtio_netdev_xmit(struct uk_netdev *dev,
+			      struct uk_netdev_tx_queue *queue,
+			      struct uk_netbuf *pkt)
+{
+	return virtio_netdev_xmit_packet(dev, queue, pkt, false);
+}
+
+#if CONFIG_LIBVIRTIO_NET_TX_DEFERRED
+static int virtio_netdev_xmit_deferred(struct uk_netdev *dev,
+				       struct uk_netdev_tx_queue *queue,
+				       struct uk_netbuf *pkt)
+{
+	return virtio_netdev_xmit_packet(dev, queue, pkt, true);
+}
+
+static void virtio_netdev_tx_flush(struct uk_netdev *dev __unused,
+				   struct uk_netdev_tx_queue *queue)
+{
+	if (queue->notify_pending) {
+		queue->notify_pending = false;
+		virtqueue_host_notify(queue->vq);
+	}
+}
+#endif
 
 static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
 				     struct uk_netdev_rx_queue *rxq,
@@ -859,6 +889,9 @@ static int virtio_netdev_vqueue_setup(struct virtio_net_device *vndev,
 		vndev->txqs[id].ndev = &vndev->netdev;
 		vndev->txqs[id].nb_desc = nr_desc;
 		vndev->txqs[id].lqueue_id = queue_id;
+#if CONFIG_LIBVIRTIO_NET_TX_DEFERRED
+		vndev->txqs[id].notify_pending = false;
+#endif
 		vndev->tx_vqueue_cnt++;
 	}
 	return id;
@@ -1440,6 +1473,10 @@ static int virtio_net_add_dev(struct virtio_dev *vdev)
 	/* register netdev */
 	vndev->netdev.rx_one = virtio_netdev_recv;
 	vndev->netdev.tx_one = virtio_netdev_xmit;
+#if CONFIG_LIBVIRTIO_NET_TX_DEFERRED
+	vndev->netdev.tx_one_deferred = virtio_netdev_xmit_deferred;
+	vndev->netdev.tx_flush = virtio_netdev_tx_flush;
+#endif
 	vndev->netdev.ops = &virtio_netdev_ops;
 
 	rc = uk_netdev_drv_register(&vndev->netdev, a, drv_name);
