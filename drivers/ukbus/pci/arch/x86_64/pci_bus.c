@@ -94,7 +94,8 @@ static inline int pci_driver_add_device(struct pci_driver *drv,
 
 	config_addr = (PCI_ENABLE_BIT)
 			| (addr->bus << PCI_BUS_SHIFT)
-			| (addr->devid << PCI_DEVICE_SHIFT);
+			| (addr->devid << PCI_DEVICE_SHIFT)
+			| (addr->function << PCI_FUNCTION_SHIFT);
 	PCI_CONF_READ(__u16, &dev->base, config_addr, IOBAR);
 	PCI_CONF_READ(__u8, &dev->irq, config_addr, IRQ);
 
@@ -187,13 +188,14 @@ static int probe_function(__u32 bus, __u32 device, __u32 function)
  */
 static void probe_bus(__u32 bus)
 {
-	__u32 config_addr, device, header_type, function = 0;
+	__u32 config_addr, device, header_type, function;
 
 	for (device = 0; device < PCI_MAX_DEVICES; ++device) {
-		if (!probe_function(bus, device, function))
+		if (probe_function(bus, device, 0))
 			continue;
 
-		config_addr = (PCI_ENABLE_BIT);
+		config_addr = PCI_ENABLE_BIT | (bus << PCI_BUS_SHIFT) |
+			      (device << PCI_DEVICE_SHIFT);
 		PCI_CONF_READ(__u32, &header_type,
 				config_addr, HEADER_TYPE);
 
@@ -232,7 +234,7 @@ int arch_pci_probe(struct uk_alloc *pha)
 					config_addr, VENDOR_ID);
 
 			if (vendor_id == PCI_INVALID_ID)
-				break;
+				continue;
 
 			probe_bus(function);
 		}
