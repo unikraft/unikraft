@@ -87,7 +87,13 @@ bool payload_sumv(size_t *s, size_t l0, size_t nelem, size_t elsz)
 static inline
 uint64_t next_unique(struct virtiofs_fuse_dev *fdev)
 {
-	return uk_inc(&fdev->unique);
+	__u64 unique;
+
+	/* Zero is reserved for notifications, including after wraparound. */
+	do {
+		unique = uk_inc(&fdev->unique);
+	} while (!unique);
+	return unique;
 }
 
 /* TODO: use real values from calling context */
