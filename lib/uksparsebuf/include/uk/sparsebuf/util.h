@@ -127,15 +127,21 @@ int uk_sparsebuf_punch_hole(const struct uk_sparsebuf_ctx *ctx,
 {
 	const __sz end = off + len;
 	const __sz pglo = ALIGN_UP(off, UK_PAGING_PAGE_SIZE);
-	const __sz pgoff = uk_sparsebuf_pgoff(pglo);
 	const __sz pghi = ALIGN_DOWN(end, UK_PAGING_PAGE_SIZE);
-	const __sz npages = uk_sparsebuf_pgoff(pghi) - pgoff;
 	const __sz remlo = pglo - off;
 	const __sz remhi = end - pghi;
 	struct uk_sparsebuf_cur cur;
 	int r;
 
-	r = uk_sparsebuf_scoop(ctx, headp, pgoff, npages);
+	if (pglo > pghi) {
+		/* The hole starts and ends within the same page */
+		if (uk_sparsebuf_lookup(headp, uk_sparsebuf_pgoff(off), &cur))
+			uk_sparsebuf_memclear(&cur, off, len);
+		return 0;
+	}
+
+	r = uk__sparsebuf_scoop_range(ctx, headp, uk_sparsebuf_pgoff(pglo),
+				      uk_sparsebuf_pgoff(pghi));
 	if (unlikely(r)) {
 		UK_ASSERT(r < 0);
 		return r;
