@@ -25,4 +25,10 @@ config LIBUKPAGING_5LEVEL
 
 config LIBUKPAGING_STATS
 	bool "Collect paging statistics"
+
+config LIBUKPAGING_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKPAGING_STATS
+	select LIBUKTEST
 endif
