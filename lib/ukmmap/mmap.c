@@ -163,6 +163,7 @@ UK_SYSCALL_DEFINE(int, munmap, void*, addr, size_t, len)
 			return 0;
 		}
 
+		prev = tmp;
 		tmp = tmp->next;
 	}
 
