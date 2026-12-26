@@ -41,17 +41,10 @@
 #define IS_VALID(_signum)						\
 	((_signum) > 0 && (_signum) <= SIGRTMAX)
 
-/* Check whether signal number is pending in sigqueue */
+/* Test a pending bit published by the signal queue lock holder. */
 #define IS_PENDING(_sigqueue, _signum)					\
-	uk_sigismember(&(_sigqueue).pending, (_signum))
-
-/* Set signal number in sigqueue */
-#define SET_PENDING(_sigqueue, _signum)					\
-	uk_sigaddset(&(_sigqueue).pending, (_signum))
-
-/* Clear a signal from a sigqueue */
-#define RESET_PENDING(_sigqueue, _signum)				\
-	uk_sigdelset(&(_sigqueue).pending, (_signum))
+	(__atomic_load_n(&(_sigqueue).pending, __ATOMIC_ACQUIRE) &	\
+	 (1UL << ((_signum) - 1)))
 
 /* Check if posix thread masks signal number */
 #define IS_MASKED(_t, _signum)						\
@@ -289,7 +282,8 @@ struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread);
 int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo);
 
 /* Signal a thread (abstraction for kill / sigqueueinfo) */
-int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo);
+int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
+			      siginfo_t *siginfo);
 
 /* Signal a process */
 int pprocess_signal_send(struct posix_process *proc, int signum,
@@ -344,19 +338,6 @@ void pprocess_signal_files_notify(struct posix_process *pproc, int signum)
 	uk_signal_files_ctx_notify(&pproc->signal->sigfiles_ctx, signum);
 }
 
-/* Notify the signal files of a thread */
-static inline
-void pthread_signal_files_notify(struct posix_process *pproc,
-				 struct posix_thread *pthread __unused,
-				 int signum)
-{
-	/*
-	 * TODO: Set file event for one specific thread only.
-	 * We do it like this for now because we don't have individual
-	 * thread notification yet
-	 */
-	uk_signal_files_ctx_notify(&pproc->signal->sigfiles_ctx, signum);
-}
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
 
 /*

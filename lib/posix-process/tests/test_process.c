@@ -120,6 +120,7 @@ UK_TESTCASE(posix_process, coalesce_standard_signal)
 	struct posix_process process = { ._a = &probe.allocator };
 	int rc;
 
+	uk_refcount_init(&process.refs, 1);
 	rc = pprocess_signal_pdesc_alloc(&process);
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	if (rc)
@@ -160,26 +161,23 @@ UK_TESTCASE(posix_process, thread_signal_pending)
 	UK_TEST_EXPECT(!IS_PENDING(process->signal->sigqueue, SIGUSR1));
 	sig = pprocess_signal_dequeue(process, thread, SIGUSR1);
 	UK_TEST_EXPECT_NOT_NULL(sig);
-	if (sig)
-		uk_signal_free(sig);
+	uk_signal_free(sig);
 
 	/* The process must still accept the same signal */
 	rc = pprocess_signal_send(process, SIGUSR1, NULL);
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued + 1);
 	sig = pprocess_signal_dequeue(process, NULL, SIGUSR1);
-	if (sig)
-		uk_signal_free(sig);
-	RESET_PENDING(process->signal->sigqueue, SIGUSR1);
+	uk_signal_free(sig);
 
 	/* SIGKILL must be visible to every thread of the process */
 	rc = uk_syscall_do_tkill(thread->tid, SIGKILL);
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	UK_TEST_EXPECT(IS_PENDING(process->signal->sigqueue, SIGKILL));
 	sig = pprocess_signal_dequeue(process, thread, SIGKILL);
-	if (sig)
-		uk_signal_free(sig);
-	RESET_PENDING(process->signal->sigqueue, SIGKILL);
+	uk_signal_free(sig);
+	__atomic_fetch_and(&process->signal->sigqueue.pending,
+			   ~(1UL << (SIGKILL - 1)), __ATOMIC_RELEASE);
 	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued);
 }
 
