@@ -93,9 +93,9 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 
 static void stack_free(struct uk_alloc *a, void *ptr)
 {
-#if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS && !CONFIG_HAVE_SMP
 	const struct uk_vma *vma __maybe_unused;
-#endif /* CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
+#endif /* CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS && !CONFIG_HAVE_SMP */
 	__vaddr_t vaddr __maybe_unused;
 	struct uk_allocstack *sa;
 	int rc __maybe_unused;
@@ -108,6 +108,9 @@ static void stack_free(struct uk_alloc *a, void *ptr)
 	sa = to_allocstack(a);
 
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#if CONFIG_HAVE_SMP
+	rc = uk_vma_unmap_at(sa->vas, (__vaddr_t)ptr);
+#else /* !CONFIG_HAVE_SMP */
 	vma = uk_vma_find(sa->vas, (__vaddr_t)ptr);
 	vaddr = vma->start;
 	/* Crash if pointer given to free is not part of any VMA. This would
@@ -119,6 +122,7 @@ static void stack_free(struct uk_alloc *a, void *ptr)
 			  vaddr,
 			  vma->end - vma->start,
 			  0);
+#endif /* !CONFIG_HAVE_SMP */
 	UK_BUGON(rc);
 #else /* !CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
 	uk_free(sa->parent_a, ptr);

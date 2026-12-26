@@ -318,7 +318,7 @@ extern "C" {
 
 struct uk_falloc;
 #if CONFIG_HAVE_SMP
-struct pg_batch;
+struct uk_paging_batch;
 #endif /* CONFIG_HAVE_SMP */
 
 struct uk_pagetable {
@@ -329,7 +329,7 @@ struct uk_pagetable {
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
 	/* Used only while the page table lock is held. */
-	struct pg_batch *batch;
+	struct uk_paging_batch *batch;
 #endif /* CONFIG_HAVE_SMP */
 
 #ifdef CONFIG_LIBUKPAGING_STATS

@@ -50,10 +50,10 @@ static int vmem_arch_pagefault(void *data)
 
 	rc = vmem_pagefault(vaddr, faulttype,
 			    (struct uk_lcpu_regs *)
-			    uk_lcpu_except_err_ctx_get_regs(ctx));
+			    uk_lcpu_except_err_ctx_get_regs(ctx), false);
 	if (rc < 0) {
 		vas = uk_vas_get_active();
-		if (unlikely(vas && !(vas->flags & UK_VAS_FLAG_NO_PAGING)))
+		if (unlikely(uk_vas_paging_enabled(vas)))
 			uk_pr_debug("Cannot handle %s page fault at 0x%"
 				    __PRIvaddr " (ec: 0x%lx): %s (%d).\n",
 				    faultstr[faulttype & UK_VMA_FAULT_ACCESSTYPE],

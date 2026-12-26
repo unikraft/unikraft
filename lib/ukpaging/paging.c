@@ -28,6 +28,7 @@
 #if CONFIG_HAVE_SMP
 #include <uk/atomic.h>
 #include <uk/lcpu.h>
+#include <uk/paging/batch.h>
 #include <uk/pcpuvar.h>
 #include <uk/plat/spinlock.h>
 #endif /* CONFIG_HAVE_SMP */
@@ -72,6 +73,7 @@ static unsigned int pg_page_largest_level = UK_PAL_PAGE_LEVEL;
 static struct uk_pagetable kernel_pt;
 #if CONFIG_HAVE_SMP
 static __uk_pcpuvar struct uk_pagetable *pg_active_pt;
+static __uk_pcpuvar struct uk_paging_batch *pg_outer_batch;
 #else /* !CONFIG_HAVE_SMP */
 static struct uk_pagetable *pg_active_pt;
 #endif /* !CONFIG_HAVE_SMP */
@@ -468,40 +470,52 @@ static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 }
 
 #if CONFIG_HAVE_SMP
-#define PG_BATCH_INLINE 32U
 #define PG_TLB_FLUSH_THRESHOLD (32UL * UK_PAGING_PAGE_SIZE)
-
-struct pg_batch_frame {
-	__paddr_t paddr;
-	unsigned int level;
-};
 
 #define PG_BATCH_CHUNK_CAPACITY					\
 	((UK_PAGING_PAGE_SIZE - sizeof(struct pg_batch_chunk *) -	\
 	  sizeof(__paddr_t) - sizeof(unsigned int)) /			\
-	 sizeof(struct pg_batch_frame))
+	 sizeof(struct uk_paging_batch_frame))
 
 struct pg_batch_chunk {
 	struct pg_batch_chunk *next;
 	__paddr_t paddr;
 	unsigned int count;
-	struct pg_batch_frame frames[PG_BATCH_CHUNK_CAPACITY];
+	struct uk_paging_batch_frame frames[PG_BATCH_CHUNK_CAPACITY];
 };
 
-struct pg_batch {
-	__paddr_t root;
-	__vaddr_t start;
-	__vaddr_t end;
-	bool full_flush;
-	unsigned int count;
-	struct pg_batch_frame frames[PG_BATCH_INLINE];
-	struct pg_batch_chunk *chunks;
-};
+static inline void pg_batch_init(struct uk_paging_batch *batch,
+				 struct uk_pagetable *pt)
+{
+	batch->pt = pt;
+	batch->root = uk_pt_pbase(&pt->pt);
+	batch->start = __VADDR_MAX;
+	batch->end = 0;
+	batch->full_flush = false;
+	batch->count = 0;
+	batch->chunks = __NULL;
+}
+
+void uk_paging_batch_begin(struct uk_paging_batch *batch,
+			   struct uk_pagetable *pt)
+{
+	UK_ASSERT(uk_lcpu_irqs_disabled());
+	UK_ASSERT(!uk_pcpuvar_current_get(pg_outer_batch));
+	pg_batch_init(batch, pt);
+	uk_pcpuvar_current_set(pg_outer_batch, batch);
+}
+
+void uk_paging_batch_end(struct uk_paging_batch *batch __maybe_unused)
+{
+	UK_ASSERT(uk_lcpu_irqs_disabled());
+	UK_ASSERT(uk_pcpuvar_current_get(pg_outer_batch) == batch);
+	uk_pcpuvar_current_set(pg_outer_batch, __NULL);
+}
 
 static inline void pg_batch_record_tlb(struct uk_pagetable *pt,
 				       __vaddr_t start, __sz len)
 {
-	struct pg_batch *batch = pt->batch;
+	struct uk_paging_batch *batch = pt->batch;
 
 	if (!batch || batch->full_flush)
 		return;
@@ -518,12 +532,12 @@ static inline void pg_batch_record_tlb(struct uk_pagetable *pt,
 /* Reserve space before clearing the PTE so even a partial unmap can finish. */
 static int pg_batch_reserve_frame(struct uk_pagetable *pt)
 {
-	struct pg_batch *batch = pt->batch;
+	struct uk_paging_batch *batch = pt->batch;
 	__paddr_t paddr = UK_PAL_PADDR_INV;
 	struct pg_batch_chunk *chunk;
 	int rc;
 
-	if (!batch || batch->count < PG_BATCH_INLINE)
+	if (!batch || batch->count < UK_PAGING_BATCH_INLINE)
 		return 0;
 	if (batch->chunks && batch->chunks->count < PG_BATCH_CHUNK_CAPACITY)
 		return 0;
@@ -542,15 +556,15 @@ static int pg_batch_reserve_frame(struct uk_pagetable *pt)
 static void pg_batch_defer_frame(struct uk_pagetable *pt, __paddr_t paddr,
 				 unsigned int level)
 {
-	struct pg_batch *batch = pt->batch;
-	struct pg_batch_frame *frame;
+	struct uk_paging_batch *batch = pt->batch;
+	struct uk_paging_batch_frame *frame;
 
 	if (!batch) {
 		/* The hierarchy is private or inactive on all CPUs. */
 		pg_ffree(pt, paddr, level);
 		return;
 	}
-	if (batch->count < PG_BATCH_INLINE) {
+	if (batch->count < UK_PAGING_BATCH_INLINE) {
 		frame = &batch->frames[batch->count++];
 	} else {
 		struct pg_batch_chunk *chunk = batch->chunks;
@@ -562,7 +576,7 @@ static void pg_batch_defer_frame(struct uk_pagetable *pt, __paddr_t paddr,
 	frame->level = level;
 }
 
-static void pg_batch_flush_tlb(const struct pg_batch *batch)
+static void pg_batch_flush_tlb(const struct uk_paging_batch *batch)
 {
 	__vaddr_t vaddr;
 
@@ -579,7 +593,7 @@ static void pg_batch_flush_tlb(const struct pg_batch *batch)
 
 #if CONFIG_ARCH_X86_64
 struct pg_tlb_request {
-	const struct pg_batch *batch;
+	const struct uk_paging_batch *batch;
 	bool done[CONFIG_UKPLAT_CPU_MAXCOUNT];
 };
 
@@ -594,7 +608,7 @@ static void pg_tlb_ipi(struct uk_lcpu_regs *regs __unused, void *arg)
 	uk_store_n(&req->done[self], true);
 }
 
-static void pg_tlb_flush_remote(const struct pg_batch *batch)
+static void pg_tlb_flush_remote(const struct uk_paging_batch *batch)
 {
 	__u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT];
 	__u64 self = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
@@ -640,11 +654,13 @@ static void pg_tlb_flush_remote(const struct pg_batch *batch)
 }
 #endif /* CONFIG_ARCH_X86_64 */
 
-static void pg_batch_finish(struct uk_pagetable *pt, struct pg_batch *batch)
+void uk_paging_batch_finish(struct uk_paging_batch *batch)
 {
 	struct pg_batch_chunk *chunk = batch->chunks;
+	struct uk_pagetable *pt = batch->pt;
 	unsigned int i;
 
+	UK_ASSERT(uk_pcpuvar_current_get(pg_outer_batch) != batch);
 #if CONFIG_ARCH_X86_64
 	pg_tlb_flush_remote(batch);
 #endif /* CONFIG_ARCH_X86_64 */
@@ -654,8 +670,9 @@ static void pg_batch_finish(struct uk_pagetable *pt, struct pg_batch *batch)
 		struct pg_batch_chunk *next = chunk->next;
 
 		for (i = 0; i < chunk->count; i++) {
-			const struct pg_batch_frame *frame = &chunk->frames[i];
+			const struct uk_paging_batch_frame *frame;
 
+			frame = &chunk->frames[i];
 			pg_ffree(pt, frame->paddr, frame->level);
 		}
 		pg_ffree(pt, chunk->paddr, UK_PAL_PAGE_LEVEL);
@@ -684,43 +701,49 @@ static inline void pg_batch_defer_frame(struct uk_pagetable *pt,
 struct pg_update {
 	unsigned long irqf;
 #if CONFIG_HAVE_SMP
-	struct pg_batch batch;
+	struct uk_paging_batch batch;
 #endif /* CONFIG_HAVE_SMP */
 };
 
 static inline void pg_update_begin(struct uk_pagetable *pt,
 				   struct pg_update *op)
 {
+#if CONFIG_HAVE_SMP
+	struct uk_paging_batch *batch;
+#endif /* CONFIG_HAVE_SMP */
+
 	op->irqf = pg_lock(pt);
 #if CONFIG_HAVE_SMP
 	UK_ASSERT(!pt->batch);
-	op->batch.root = uk_pt_pbase(&pt->pt);
-	op->batch.start = __VADDR_MAX;
-	op->batch.end = 0;
-	op->batch.full_flush = false;
-	op->batch.count = 0;
-	op->batch.chunks = __NULL;
-	pt->batch = &op->batch;
+	batch = uk_pcpuvar_current_get(pg_outer_batch);
+	if (!batch || batch->pt != pt) {
+		batch = &op->batch;
+		pg_batch_init(batch, pt);
+	}
+	pt->batch = batch;
 #endif /* CONFIG_HAVE_SMP */
 }
 
 static inline void pg_update_end(struct uk_pagetable *pt, struct pg_update *op)
 {
 #if CONFIG_HAVE_SMP
-	UK_ASSERT(pt->batch == &op->batch);
+	struct uk_paging_batch *batch = pt->batch;
+
+	UK_ASSERT(batch);
 	pt->batch = __NULL;
 #if CONFIG_ARCH_ARM_64
 	/* On Arm the PAL invalidation is broadcast and waits for completion. */
-	if (op->batch.full_flush || op->batch.start < op->batch.end)
-		pg_batch_flush_tlb(&op->batch);
+	if (batch->full_flush || batch->start < batch->end)
+		pg_batch_flush_tlb(batch);
 #else /* !CONFIG_ARCH_ARM_64 */
-	if (op->batch.full_flush)
+	if (batch->full_flush)
 		uk_pt_flush(&pt->pt);
 #endif /* !CONFIG_ARCH_ARM_64 */
 #endif /* CONFIG_HAVE_SMP */
 	pg_unlock(pt, op->irqf);
 #if CONFIG_HAVE_SMP
-	pg_batch_finish(pt, &op->batch);
+	if (batch == &op->batch)
+		uk_paging_batch_finish(batch);
 #endif /* CONFIG_HAVE_SMP */
 }
 
