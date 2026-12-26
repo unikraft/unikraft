@@ -104,6 +104,8 @@ struct uk_sched {
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
 	__u64 lcpu_idx;
+	struct uk_waitq exit_waitq;
+	struct uk_thread *reaper;
 #endif
 	bool is_started;
 	struct uk_thread_list thread_list;
@@ -288,7 +290,13 @@ void uk_sched_thread_exit(void) __noreturn;
  */
 void uk_sched_thread_exit2(uk_thread_gc_t gc_fn, void *gc_argp) __noreturn;
 
-/* Terminates another thread */
+/**
+ * Terminate a thread.
+ *
+ * On SMP a remote request returns after removing the thread from the run
+ * and sleep queues. The owning scheduler stops and releases it later.
+ * Callers that need to wait for release must synchronize with a callback.
+ */
 void uk_sched_thread_terminate(struct uk_thread *thread);
 
 #ifdef __cplusplus

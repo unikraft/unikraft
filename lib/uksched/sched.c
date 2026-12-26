@@ -334,17 +334,27 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 #if CONFIG_HAVE_SMP
 	unsigned long flags;
 
-	UK_ASSERT(uk_sched_current() == sched);
+	if (unlikely(uk_sched_current() != sched))
+		return 0;
 
 	for (;;) {
 		uk_sched_lock_irqsave(sched, flags);
 		thread = UK_TAILQ_FIRST(&sched->exited_threads);
-		if (thread)
+		if (thread) {
 			UK_TAILQ_REMOVE(&sched->exited_threads, thread,
 					thread_list);
+			__atomic_store_n(&thread->sched, NULL,
+					 __ATOMIC_RELEASE);
+		}
 		uk_sched_unlock_irqrestore(sched, flags);
 		if (!thread)
 			break;
+
+		if (thread->flags & UK_THREADF_KILL_PENDING) {
+			if (uk_thread_in_waitq(thread))
+				uk_waitq_cancel(thread);
+			uk_thread_set_exited(thread);
+		}
 #else /* !CONFIG_HAVE_SMP */
 	struct uk_thread *tmp;
 
@@ -378,6 +388,44 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 #endif
 
 	UK_ASSERT(thread);
+#if CONFIG_HAVE_SMP
+	flags = uk_lcpu_save_irqf();
+	sched = _uk_thread_lock_sched(thread);
+	if (unlikely(!sched)) {
+		uk_lcpu_restore_irqf(flags);
+		return;
+	}
+	if (thread->flags & (UK_THREADF_EXITED | UK_THREADF_EXITING |
+			     UK_THREADF_KILL_PENDING)) {
+		bool dying = (thread == uk_thread_current()) &&
+			     (thread->flags & UK_THREADF_KILL_PENDING);
+
+		ukarch_spin_unlock(&sched->lock);
+		uk_lcpu_restore_irqf(flags);
+		if (dying) {
+			sched->yield(sched);
+			UK_CRASH("Resumed a terminating thread %p\n", thread);
+		}
+		return;
+	}
+	if (sched != uk_sched_current()) {
+		/* Its scheduler can collect it once it has switched away. */
+		thread->flags |= UK_THREADF_KILL_PENDING;
+		uk_thread_set_blocked(thread);
+		sched->thread_remove(sched, thread);
+		UK_TAILQ_REMOVE(&sched->thread_list, thread, thread_list);
+		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
+				     thread_list);
+		ukarch_spin_unlock(&sched->lock);
+		uk_lcpu_restore_irqf(flags);
+		uk_waitq_wake_up(&sched->exit_waitq);
+		uk_sched_kick_cpu(sched);
+		return;
+	}
+	thread->flags |= UK_THREADF_EXITING;
+	ukarch_spin_unlock(&sched->lock);
+	uk_lcpu_restore_irqf(flags);
+#else /* !CONFIG_HAVE_SMP */
 	 /* NOTE: The following assertion can also fail on a double-termination.
 	  *       This can happen when the thread was already put on the
 	  *       exited_thread list and waits for getting garbage collected.
@@ -387,6 +435,7 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 	UK_ASSERT(thread->sched);
 
 	sched = thread->sched;
+#endif /* !CONFIG_HAVE_SMP */
 
 	uk_pr_debug("%p: thread %p (%s) terminated\n",
 		    sched, thread, thread->name ? thread->name : "<unnamed>");
@@ -412,6 +461,7 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 				     thread_list);
 #if CONFIG_HAVE_SMP
 		uk_sched_unlock_irqrestore(sched, flags);
+		uk_waitq_wake_up(&sched->exit_waitq);
 #endif
 
 		/* leave this thread */
@@ -496,12 +546,19 @@ int uk_sched_thread_remove(struct uk_thread *t)
 	struct uk_sched *s;
 
 	UK_ASSERT(t);
+#if !CONFIG_HAVE_SMP
 	UK_ASSERT(t->sched);
+#endif
 
 	flags = uk_lcpu_save_irqf();
 #if CONFIG_HAVE_SMP
 	s = _uk_thread_lock_sched(t);
 	if (unlikely(!s)) {
+		uk_lcpu_restore_irqf(flags);
+		return -ENOENT;
+	}
+	if (t->flags & UK_THREADF_KILL_PENDING) {
+		ukarch_spin_unlock(&s->lock);
 		uk_lcpu_restore_irqf(flags);
 		return -ENOENT;
 	}
