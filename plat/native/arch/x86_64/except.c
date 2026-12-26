@@ -311,6 +311,9 @@ UK_EVENT(UK_PLAT_NATIVE_EXCEPT_EVENT_IRQ);
 void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs,
 				       __u32 irq)
 {
+#if CONFIG_HAVE_SMP
+	__u64 orig_gsbase = uk_arch_x86_64_enter_kernel_gsbase();
+#endif
 	struct uk_plat_native_except_irq_ctx ctx;
 #if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
 	__sz ectx_align = UK_PLAT_NATIVE_ECTX_ALIGN;
@@ -331,6 +334,9 @@ void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs,
 #if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
 	uk_plat_native_ectx_assert_equal(ectx);
 #endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
+#if CONFIG_HAVE_SMP
+	uk_arch_x86_64_exit_kernel_gsbase(orig_gsbase);
+#endif
 }
 
 static inline void idt_fillgate(unsigned int num, void *fun, unsigned int ist,
