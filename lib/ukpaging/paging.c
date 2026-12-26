@@ -27,6 +27,7 @@
 #if CONFIG_HAVE_SMP
 #include <uk/lcpu.h>
 #include <uk/pcpuvar.h>
+#include <uk/plat/spinlock.h>
 #endif /* CONFIG_HAVE_SMP */
 
 /* Forward declarations */
@@ -73,6 +74,31 @@ static __uk_pcpuvar struct uk_pagetable *pg_active_pt;
 static struct uk_pagetable *pg_active_pt;
 #endif /* !CONFIG_HAVE_SMP */
 
+static inline void pg_lock_init(struct uk_pagetable *pt __maybe_unused)
+{
+#if CONFIG_HAVE_SMP
+	ukarch_spin_init(&pt->lock);
+#endif /* CONFIG_HAVE_SMP */
+}
+
+static inline unsigned long pg_lock(struct uk_pagetable *pt __maybe_unused)
+{
+	unsigned long flags = 0;
+
+#if CONFIG_HAVE_SMP
+	ukplat_spin_lock_irqsave(&pt->lock, flags);
+#endif /* CONFIG_HAVE_SMP */
+	return flags;
+}
+
+static inline void pg_unlock(struct uk_pagetable *pt __maybe_unused,
+			     unsigned long flags __maybe_unused)
+{
+#if CONFIG_HAVE_SMP
+	ukplat_spin_unlock_irqrestore(&pt->lock, flags);
+#endif /* CONFIG_HAVE_SMP */
+}
+
 struct uk_pagetable *uk_paging_pt_get_active(void)
 {
 #if CONFIG_HAVE_SMP
@@ -118,8 +144,10 @@ static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 	UK_ASSERT(uk_pt_vbase(&pt_src->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt_src->pt) != UK_PAL_PADDR_INV);
 
-	if (pt_dst != pt_src)
+	if (pt_dst != pt_src) {
 		memset(pt_dst, 0, sizeof(struct uk_pagetable));
+		pg_lock_init(pt_dst);
+	}
 
 	/* Use the same frame allocator for the new page table */
 	pt_dst->fa = pt_src->fa;
@@ -276,6 +304,7 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 	 * of the new page table
 	 */
 	memset(pt, 0, sizeof(struct uk_pagetable));
+	pg_lock_init(pt);
 
 	rc = pgarch_pt_init(pt, start, len);
 	if (unlikely(rc))
@@ -347,15 +376,23 @@ int uk_paging_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len)
 int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 		       unsigned long flags)
 {
+	unsigned long irqf;
+	int rc;
+
 	UK_ASSERT(pt != pt_src);
 
-	return pg_pt_clone(pt, pt_src, flags);
+	irqf = pg_lock(pt_src);
+	rc = pg_pt_clone(pt, pt_src, flags);
+	pg_unlock(pt_src, irqf);
+	return rc;
 }
 
 int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 {
+	unsigned long irqf;
 	int rc;
 
+	irqf = pg_lock(pt);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
 
@@ -363,21 +400,29 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 			   UK_PAL_VADDR_INV, __SZ_MAX,
 			   flags & UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
 	if (unlikely(rc))
-		return rc;
+		goto out;
 
 	/* Also free the top-level page table */
 	pg_pt_free(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1);
 
 	uk_pt_term(&pt->pt);
 
-	return 0;
+out:
+	pg_unlock(pt, irqf);
+	return rc;
 }
 
 int uk_paging_pt_walk(struct uk_pagetable *pt, __vaddr_t vaddr,
 		      unsigned int *level, __vaddr_t *pt_vaddr,
 		      __pte_t *pte)
 {
-	return uk_pt_walk(&pt->pt, vaddr, level, pt_vaddr, pte);
+	unsigned long irqf;
+	int rc;
+
+	irqf = pg_lock(pt);
+	rc = uk_pt_walk(&pt->pt, vaddr, level, pt_vaddr, pte);
+	pg_unlock(pt, irqf);
+	return rc;
 }
 
 #define PG_Lx_L0_PAGES(lvl)					\
@@ -446,7 +491,7 @@ static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 	return 0;
 
 EXIT_FREE:
-	pg_ffree(pt, new_pt_paddr, level);
+	pg_ffree(pt, new_pt_paddr, UK_PAL_PAGE_LEVEL);
 	return -ENOMEM;
 }
 
@@ -802,7 +847,9 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 			struct uk_paging_page_mapx *mapx)
 {
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
+	unsigned long irqf;
 	__sz len;
+	int rc;
 
 	if (unlikely(pages == 0))
 		return 0;
@@ -817,15 +864,17 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
-	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
-	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
-
 	UK_ASSERT(vaddr <= __VADDR_MAX - len);
 
-	return pg_page_mapx(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
-			    vaddr, paddr, len, attr, flags,
-			    UK_PAL_PT_Lx_PTE_INVALID(UK_PAL_PAGE_LEVEL),
-			    UK_PAL_PAGE_LEVEL, mapx);
+	irqf = pg_lock(pt);
+	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
+	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
+	rc = pg_page_mapx(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
+			  vaddr, paddr, len, attr, flags,
+			  UK_PAL_PT_Lx_PTE_INVALID(UK_PAL_PAGE_LEVEL),
+			  UK_PAL_PAGE_LEVEL, mapx);
+	pg_unlock(pt, irqf);
+	return rc;
 }
 
 static int pg_page_split(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
@@ -1126,7 +1175,9 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 			 unsigned long pages, unsigned long flags)
 {
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
+	unsigned long irqf;
 	__sz len = __SZ_MAX;
+	int rc;
 
 	if (unlikely(pages == 0))
 		return 0;
@@ -1144,11 +1195,13 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
+	irqf = pg_lock(pt);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
-
-	return pg_page_unmap(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
-			     vaddr, len, flags);
+	rc = pg_page_unmap(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
+			   vaddr, len, flags);
+	pg_unlock(pt, irqf);
+	return rc;
 }
 
 static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
@@ -1302,7 +1355,9 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 			    unsigned long flags)
 {
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
+	unsigned long irqf;
 	__sz len = __SZ_MAX;
+	int rc;
 
 	if (unlikely(pages == 0))
 		return 0;
@@ -1320,11 +1375,13 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
+	irqf = pg_lock(pt);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
-
-	return pg_page_set_attr(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
-				vaddr, len, new_attr, flags);
+	rc = pg_page_set_attr(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
+			      vaddr, len, new_attr, flags);
+	pg_unlock(pt, irqf);
+	return rc;
 }
 
 __paddr_t uk_paging_virt_to_phys(__vaddr_t address)

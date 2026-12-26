@@ -24,6 +24,9 @@
 #include <uk/plat/pal/tlb.h>
 
 #if CONFIG_LIBUKPAGING
+#if CONFIG_HAVE_SMP && !__ASSEMBLY__
+#include <uk/arch/spinlock.h>
+#endif /* CONFIG_HAVE_SMP && !__ASSEMBLY__ */
 #include <uk/pt.h>
 
 #include <uk/pal/addr.h>
@@ -320,6 +323,9 @@ struct uk_pagetable {
 	struct uk_pt pt;
 
 	struct uk_falloc *fa;
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+#endif /* CONFIG_HAVE_SMP */
 
 #ifdef CONFIG_LIBUKPAGING_STATS
 	unsigned long nr_lx_pages[UK_PAL_PT_LEVELS];
@@ -544,7 +550,8 @@ int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 /**
  * Frees the given page table by recursively releasing the page table hierarchy
  * and all mapped physical memory. Mapped physical memory not belonging to the
- * page table is not freed.
+ * page table is not freed. The caller must prevent activation and use of
+ * the table while freeing it.
  *
  * @param pt
  *   The page table hierarchy to release
@@ -576,7 +583,7 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags);
  * @param[out] pt_vaddr
  *   The virtual address of the page table where the translation ended. Can be
  *   NULL. Can be used with uk_paging_pte_write() and UK_PAL_PT_Lx_IDX() to
- *   update the PTE.
+ *   update the PTE when the caller serializes access to that table.
  * @param[out] pte
  *   The PTE where the translation ended. Can be NULL.
  *
@@ -592,6 +599,7 @@ struct uk_paging_page_mapx;
 /**
  * Page mapper function that allows controlling the mappings that are created
  * in a call to uk_paging_page_mapx().
+ * On SMP it runs with the page-table lock held and local IRQs masked.
  *
  * @param pt
  *   The page table that the mapping is done in
