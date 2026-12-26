@@ -68,14 +68,30 @@ struct uk_allocregion *ukalloc2allocregion(struct uk_alloc *a)
 	return __containerof(a, struct uk_allocregion, a);
 }
 
-static inline
-void allocregion_do_bump(struct uk_allocregion *ar, size_t size, size_t align)
+static void *allocregion_do_bump(struct uk_allocregion *ar, size_t size,
+				 size_t align)
 {
+	uintptr_t pos;
+
+	if (unlikely(uk_allocregion_availmem(ar) < size))
+		goto err_enomem;
+
 	/* return aligned pointers: this is a requirement for some
 	 * embedded systems archs, and more generally good for performance
 	 */
-	ar->heap_pos = (void *)ALIGN_DOWN((uintptr_t)ar->heap_pos - size,
-					  (uintptr_t)align);
+	pos = ALIGN_DOWN((uintptr_t)ar->heap_pos - size, (uintptr_t)align);
+
+	/* The alignment can move the start below the region */
+	if (unlikely(pos < (uintptr_t)ar->heap_base))
+		goto err_enomem;
+
+	ar->heap_pos = (void *)pos;
+	uk_alloc_stats_count_alloc(&ar->a, ar->heap_pos, size);
+	return ar->heap_pos;
+
+err_enomem:
+	uk_alloc_stats_count_enomem(&ar->a, size);
+	return NULL;
 }
 
 void *uk_allocregion_bump(struct uk_allocregion *ar, size_t size)
@@ -85,20 +101,13 @@ void *uk_allocregion_bump(struct uk_allocregion *ar, size_t size)
 	if (unlikely(!size))
 		return NULL;
 
-	if (unlikely(uk_allocregion_availmem(ar) < size)) {
-		uk_alloc_stats_count_enomem(&ar->a, size);
-		return NULL;
-	}
-
-	allocregion_do_bump(ar, size, sizeof(void *));
-	uk_alloc_stats_count_alloc(&ar->a, ar->heap_pos, size);
-	return ar->heap_pos;
+	return allocregion_do_bump(ar, size, sizeof(void *));
 }
 
 static void *allocregion_malloc(struct uk_alloc *a, size_t size)
 {
 	UK_ASSERT(a);
-	return uk_allocregion_bump((struct uk_allocregion *)&a->priv, size);
+	return uk_allocregion_bump(ukalloc2allocregion(a), size);
 }
 
 static int allocregion_posix_memalign(struct uk_alloc *a, void **memptr,
@@ -119,17 +128,8 @@ static int allocregion_posix_memalign(struct uk_alloc *a, void **memptr,
 		return EINVAL;
 	}
 
-	if (unlikely(uk_allocregion_availmem(ar) < size)) {
-		uk_alloc_stats_count_enomem(&ar->a, size);
-		*memptr = NULL;
-		return ENOMEM;
-	}
-
-	allocregion_do_bump(ar, size, align);
-	*memptr = ar->heap_pos;
-
-	uk_alloc_stats_count_alloc(&ar->a, ar->heap_pos, size);
-	return 0;
+	*memptr = allocregion_do_bump(ar, size, align);
+	return *memptr ? 0 : ENOMEM;
 }
 
 static void allocregion_free(struct uk_alloc *a __maybe_unused,
@@ -149,6 +149,12 @@ size_t uk_allocregion_availmem(const struct uk_allocregion *ar)
 {
 	UK_ASSERT(ar);
 	return (uintptr_t)ar->heap_pos - (uintptr_t)ar->heap_base;
+}
+
+struct uk_alloc *uk_allocregion2ukalloc(const struct uk_allocregion *ar)
+{
+	UK_ASSERT(ar);
+	return (struct uk_alloc *)&ar->a;
 }
 
 static ssize_t allocregion_availmem(struct uk_alloc *a)
