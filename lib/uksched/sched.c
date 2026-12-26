@@ -33,12 +33,14 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/membarrier.h>
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #include <uk/alloc.h>
+#include <uk/arch/util.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
@@ -645,6 +647,71 @@ UK_SYSCALL_R_DEFINE(int, sched_setaffinity, int, pid, long, cpusetsize,
 	return 0;
 }
 
+#if CONFIG_HAVE_SMP
+struct membarrier_request {
+	unsigned int completed;
+	bool sync_core;
+};
+
+static __isr void membarrier_local(bool sync_core)
+{
+	uk_arch_mb();
+	if (!sync_core)
+		return;
+
+#if CONFIG_ARCH_X86_64
+	{
+		__u32 eax, ebx, ecx, edx;
+
+		uk_arch_x86_64_cpuid(0, 0, &eax, &ebx, &ecx, &edx);
+	}
+#elif CONFIG_ARCH_ARM_64
+	uk_arch_arm64_isb();
+#endif
+}
+
+static __isr void membarrier_ack(struct uk_lcpu_regs *regs __unused, void *arg)
+{
+	struct membarrier_request *req = arg;
+
+	membarrier_local(req->sync_core);
+	__atomic_add_fetch(&req->completed, 1, __ATOMIC_RELEASE);
+}
+
+static int membarrier_broadcast(bool sync_core)
+{
+	struct membarrier_request req = {
+		.sync_core = sync_core,
+	};
+	const struct uk_lcpu_func call = {
+		.fn = membarrier_ack,
+		.user = &req,
+	};
+	__u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT];
+	__u64 self = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	unsigned int count = 0, idx;
+	int rc = 0;
+
+	for (idx = 0; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
+		if (idx != self && uk_sched_get_cpu(idx))
+			targets[count++] = idx;
+	}
+	if (count && unlikely(uk_lcpu_irqs_disabled()))
+		return -EWOULDBLOCK;
+
+	uk_arch_mb();
+	if (count) {
+		rc = uk_lcpu_run(targets, &count, &call, 0);
+		/* Wait for replies from the CPUs queued on a partial run. */
+		while (__atomic_load_n(&req.completed,
+				       __ATOMIC_ACQUIRE) < count)
+			uk_arch_spinwait();
+	}
+	membarrier_local(sync_core);
+	return rc;
+}
+#endif /* CONFIG_HAVE_SMP */
+
 #define MEMBARRIER_SUPPORTED_CMDS (\
 	MEMBARRIER_CMD_GLOBAL | \
 	MEMBARRIER_CMD_GLOBAL_EXPEDITED | \
@@ -657,6 +724,10 @@ UK_SYSCALL_R_DEFINE(int, sched_setaffinity, int, pid, long, cpusetsize,
 UK_LLSYSCALL_R_DEFINE(int, membarrier, int, cmd, unsigned int, flags,
 		      int __unused, cpu_id)
 {
+#if CONFIG_HAVE_SMP
+	bool sync_core = cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE;
+#endif
+
 	/*
 	 * membarrier is intended as an optimized alternative to using SMP-safe
 	 * memory barriers in threads that might run in parallel.
@@ -680,8 +751,11 @@ UK_LLSYSCALL_R_DEFINE(int, membarrier, int, cmd, unsigned int, flags,
 	case MEMBARRIER_CMD_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
-		/* TODO: implement real cross-core barrier when SMP supported */
+#if CONFIG_HAVE_SMP
+		return membarrier_broadcast(sync_core);
+#else
 		return 0;
+#endif
 	case MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
