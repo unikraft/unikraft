@@ -50,7 +50,7 @@
 
 static inline struct uk_alloc *_uk_alloc_get_actual_default(void)
 {
-	return _uk_alloc_head;
+	return _uk_alloc_link_load(&_uk_alloc_head);
 }
 
 #define WATCH_STATS_START(p)						\
