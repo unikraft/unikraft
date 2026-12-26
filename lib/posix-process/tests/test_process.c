@@ -4,10 +4,81 @@
 
 #include "../process.h"
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+#include <uk/alloc.h>
+
+#include "../signal/signal.h"
+#endif
+
 UK_TESTCASE(posix_process, pid_lookup_bounds)
 {
 	UK_TEST_EXPECT_NULL(pid2pprocess(-1));
 	UK_TEST_EXPECT_NULL(pid2pprocess(TIDMAP_SIZE));
 }
+
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+struct signal_alloc_probe {
+	struct uk_alloc *backing;
+	unsigned int frees;
+	struct uk_alloc allocator;
+};
+
+static void *signal_alloc(struct uk_alloc *a, __sz size)
+{
+	struct signal_alloc_probe *probe;
+
+	probe = __containerof(a, struct signal_alloc_probe, allocator);
+	return uk_malloc(probe->backing, size);
+}
+
+static void *signal_calloc(struct uk_alloc *a, __sz count, __sz size)
+{
+	struct signal_alloc_probe *probe;
+
+	probe = __containerof(a, struct signal_alloc_probe, allocator);
+	return uk_calloc(probe->backing, count, size);
+}
+
+static void signal_free(struct uk_alloc *a, void *ptr)
+{
+	struct signal_alloc_probe *probe;
+
+	probe = __containerof(a, struct signal_alloc_probe, allocator);
+	probe->frees++;
+	uk_free(probe->backing, ptr);
+}
+
+UK_TESTCASE(posix_process, coalesce_standard_signal)
+{
+	struct signal_alloc_probe probe = {
+		.backing = uk_alloc_get_default(),
+		.allocator = {
+			.malloc = signal_alloc,
+			.calloc = signal_calloc,
+			.free = signal_free,
+		},
+	};
+	struct posix_process process = { ._a = &probe.allocator };
+	int rc;
+
+	rc = pprocess_signal_pdesc_alloc(&process);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	if (rc)
+		return;
+	rc = pprocess_signal_pdesc_init(&process);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	if (rc) {
+		uk_free(process._a, process.signal);
+		return;
+	}
+	rc = pprocess_signal_send(&process, SIGUSR1, NULL);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	rc = pprocess_signal_send(&process, SIGUSR1, NULL);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ(process.signal->queued_count, 1);
+	UK_TEST_EXPECT_SNUM_EQ(probe.frees, 1);
+	pprocess_signal_pdesc_free(&process);
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 uk_testsuite_register(posix_process, NULL);
