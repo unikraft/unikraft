@@ -87,13 +87,13 @@ static __spinlock dynamic_heads_lock = UK_SPINLOCK_INITIALIZER();
 		new_object_entry = object->a->malloc(object->a,		\
 					sizeof(*new_object_entry));	\
 		if (!new_object_entry)					\
-			return ERR2PTR(ENOMEM);				\
+			return ERR2PTR(-ENOMEM);			\
 									\
 		new_object_entry->entry.name = object->a->malloc(	\
 			object->a, sizeof(*name) * (strlen(name) + 1));	\
 		if (!new_object_entry->entry.name) {			\
 			object->a->free(object->a, new_object_entry);	\
-			return ERR2PTR(ENOMEM);				\
+			return ERR2PTR(-ENOMEM);			\
 		}							\
 		strcpy(new_object_entry->entry.name, name);		\
 		new_object_entry->entry.id = entry_id;			\
@@ -195,12 +195,12 @@ uk_store_obj_alloc(struct uk_alloc *a, __u64 id, const char *name,
 
 	new_object = a->malloc(a, sizeof(*new_object));
 	if (!new_object)
-		return ERR2PTR(ENOMEM);
+		return ERR2PTR(-ENOMEM);
 
 	new_object->name = a->malloc(a, sizeof(*name) * (strlen(name) + 1));
 	if (!new_object->name) {
 		a->free(a, new_object);
-		return ERR2PTR(ENOMEM);
+		return ERR2PTR(-ENOMEM);
 	}
 
 	strcpy(new_object->name, name);
@@ -289,7 +289,7 @@ uk_store_obj_alloc(struct uk_alloc *a, __u64 id, const char *name,
 							     e->set.charp);
 			break;
 		default:
-			return ERR2PTR(EINVAL);
+			return ERR2PTR(-EINVAL);
 		};
 	}
 
