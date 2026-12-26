@@ -452,5 +452,5 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread)
 		while ((sig = pprocess_signal_dequeue(pproc, thread, signum)))
 			uk_signal_free(thread->_a, sig);
 
-	uk_signal_free(thread->process->_a, thread->signal);
+	uk_free(thread->_a, thread->signal);
 }
