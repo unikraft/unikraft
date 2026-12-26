@@ -37,6 +37,8 @@
 #ifndef __LIBUKALLOCREGION_H__
 #define __LIBUKALLOCREGION_H__
 
+#include <stddef.h>
+
 #include <uk/alloc.h>
 
 #ifdef __cplusplus

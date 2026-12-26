@@ -53,8 +53,23 @@
 
 struct uk_alloc *_uk_alloc_head;
 
+#if CONFIG_HAVE_SMP
+static __spinlock alloc_list_lock = UKARCH_SPINLOCK_INITIALIZER();
+#endif
+
 int uk_alloc_register(struct uk_alloc *a)
 {
+#if CONFIG_HAVE_SMP
+	struct uk_alloc **pos = &_uk_alloc_head;
+	unsigned long irqf;
+
+	uk_alloc_smp_lock(&alloc_list_lock, irqf);
+	while (*pos)
+		pos = &(*pos)->next;
+	a->next = __NULL;
+	__atomic_store_n(pos, a, __ATOMIC_RELEASE);
+	uk_alloc_smp_unlock(&alloc_list_lock, irqf);
+#else /* !CONFIG_HAVE_SMP */
 	struct uk_alloc *this = _uk_alloc_head;
 
 	if (!_uk_alloc_head) {
@@ -67,6 +82,7 @@ int uk_alloc_register(struct uk_alloc *a)
 		this = this->next;
 	this->next = a;
 	a->next = __NULL;
+#endif /* !CONFIG_HAVE_SMP */
 	return 0;
 }
 
