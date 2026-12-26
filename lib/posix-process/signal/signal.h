@@ -329,14 +329,6 @@ void pprocess_signal_file_add(struct posix_process *pproc,
 	uk_signal_files_ctx_add(&pproc->signal->sigfiles_ctx, sigf);
 }
 
-/* Remove a signal file from a process */
-static inline
-void pprocess_signal_file_del(struct posix_process *pproc,
-			      struct uk_signal_file *sigf)
-{
-	uk_signal_files_ctx_del(&pproc->signal->sigfiles_ctx, sigf);
-}
-
 /* Notify the signal files of a process */
 static inline
 void pprocess_signal_files_notify(struct posix_process *pproc, int signum)

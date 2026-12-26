@@ -79,6 +79,29 @@ UK_TESTCASE(posix_process, coalesce_standard_signal)
 	UK_TEST_EXPECT_SNUM_EQ(probe.frees, 1);
 	pprocess_signal_pdesc_free(&process);
 }
+
+#if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
+UK_TESTCASE(posix_process, detach_signal_file_from_released_process)
+{
+	struct posix_process process = { ._a = uk_alloc_get_default() };
+	struct uk_signal_file file = { 0 };
+	int rc;
+
+	rc = pprocess_signal_pdesc_alloc(&process);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	if (rc)
+		return;
+	rc = pprocess_signal_pdesc_init(&process);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	if (rc) {
+		uk_free(process._a, process.signal);
+		return;
+	}
+	pprocess_signal_file_add(&process, &file);
+	pprocess_signal_pdesc_free(&process);
+	UK_TEST_EXPECT(uk_list_empty(&file.sigf_head));
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 uk_testsuite_register(posix_process, NULL);

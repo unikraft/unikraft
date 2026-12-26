@@ -195,15 +195,11 @@ static const struct uk_file_ops signal_file_ops = {
 
 static void signal_file_release(const struct uk_file *f, int what)
 {
-	struct posix_process *pproc;
 	struct uk_signal_file *sigf;
 
-	pproc = uk_pprocess_current();
-
 	if (what & UK_FILE_RELEASE_OBJ) {
-		/* Free */
 		sigf = uk_file_to_signal_file(f);
-		pprocess_signal_file_del(pproc, sigf);
+		uk_list_del_init(&sigf->sigf_head);
 		uk_free(sigf->a, sigf);
 	}
 }
