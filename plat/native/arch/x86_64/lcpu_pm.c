@@ -91,7 +91,7 @@ extern __uptr uk_plat_native_x86_64_start16_addr; /* target address */
 IMPORT_START16_SYM(gdt32_ptr, 2, MOV);
 IMPORT_START16_SYM(gdt32, 4, DATA);
 IMPORT_START16_SYM(lcpu_start16, 2, MOV);
-IMPORT_START16_SYM(jump_to32, 2, MOV);
+IMPORT_START16_SYM(jump_to32, 2, DATA);
 IMPORT_START16_SYM(lcpu_start32, 4, MOV);
 
 #define START16_RELOC_ENTRY(sym, sz, type)				\
@@ -124,7 +124,7 @@ static void start16_reloc_mp_init(void)
 		START16_RELOC_ENTRY(lcpu_start16, 2, MOV),
 		START16_RELOC_ENTRY(gdt32_ptr, 2, MOV),
 		START16_RELOC_ENTRY(gdt32, 4, DATA),
-		START16_RELOC_ENTRY(jump_to32, 2, MOV),
+		START16_RELOC_ENTRY(jump_to32, 2, DATA),
 		START16_RELOC_ENTRY(lcpu_start32, 4, MOV),
 	};
 	__sz i;
