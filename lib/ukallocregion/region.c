@@ -98,7 +98,7 @@ void *uk_allocregion_bump(struct uk_allocregion *ar, size_t size)
 static void *allocregion_malloc(struct uk_alloc *a, size_t size)
 {
 	UK_ASSERT(a);
-	return uk_allocregion_bump((struct uk_allocregion *)&a->priv, size);
+	return uk_allocregion_bump(ukalloc2allocregion(a), size);
 }
 
 static int allocregion_posix_memalign(struct uk_alloc *a, void **memptr,
