@@ -304,6 +304,14 @@ void uk_sched_thread_exit2(uk_thread_gc_t gc_fn, void *gc_argp) __noreturn;
  */
 void uk_sched_thread_terminate(struct uk_thread *thread);
 
+/**
+ * Terminate a thread before returning to a caller that owns its resources.
+ * A remote request waits on its caller CPU until the owner releases the thread.
+ * The caller must own termination of a live thread. For a remote thread
+ * it must have interrupts enabled and hold no locks needed by the callbacks.
+ */
+void uk_sched_thread_terminate_sync(struct uk_thread *thread);
+
 #ifdef __cplusplus
 }
 #endif

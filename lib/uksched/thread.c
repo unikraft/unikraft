@@ -1077,6 +1077,9 @@ void uk_thread_release(struct uk_thread *t)
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
+#if CONFIG_HAVE_SMP
+	_uk_sched_cancel_exit_wait(t);
+#endif
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	vas_ref = t->vas_ref;
 	t->vas_ref = NULL;
