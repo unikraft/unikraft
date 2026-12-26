@@ -66,26 +66,16 @@ void uk_signal_files_ctx_add(struct uk_signal_files_ctx *ctx,
 }
 
 /*
- * Remove signal file from context. Mask is not recalculated but instead the
- * recalculation is deferred to the next time the signal files list is
- * iterated upon.
- *
- * param ctx
- *   Context to modify
- * param sigf
- *   Signal file to remove
+ * Detach surviving files before freeing their registration context.
  */
 static inline
-void uk_signal_files_ctx_del(struct uk_signal_files_ctx *ctx __unused,
-			     struct uk_signal_file *sigf)
+void uk_signal_files_ctx_detach(struct uk_signal_files_ctx *ctx)
 {
-	/*
-	 * NOTE: We do not recalculate the mask here. Instead, as an
-	 * optimization, we defer this operation until we need to iterate
-	 * through the registered signal files which, at this moment,
-	 * is when we want to notify them against a given signal number.
-	 */
-	uk_list_del_init(&sigf->sigf_head);
+	struct uk_signal_file *file, *next;
+
+	uk_list_for_each_entry_safe(file, next, &ctx->sigfiles, sigf_head)
+		uk_list_del_init(&file->sigf_head);
+	uk_sigemptyset(&ctx->allmask);
 }
 
 /*
