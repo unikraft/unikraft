@@ -35,6 +35,10 @@
 #include <uk/alloc_impl.h>
 #include <uk/alloc_store.h>
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKALLOC_IFSTATS_PERLIB
+__uk_pcpuvar struct uk_alloc_stats_watch *_uk_alloc_stats_watch;
+#endif
+
 #if CONFIG_LIBUKALLOC_IFSTATS_GLOBAL
 struct uk_alloc_stats _uk_alloc_stats_global = { 0 };
 #if CONFIG_HAVE_SMP

@@ -213,6 +213,41 @@ _uk_alloc_stats_count_free_smp(struct uk_alloc_stats *s, __spinlock *lock,
 	do {} while (0)
 #endif /* !CONFIG_LIBUKALLOC_IFSTATS_GLOBAL */
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKALLOC_IFSTATS_PERLIB
+#include <uk/pcpuvar.h>
+
+struct uk_alloc_stats_watch {
+	struct uk_alloc *backend;
+	struct uk_alloc_stats_watch *previous;
+	struct uk_alloc_stats delta;
+};
+
+extern __uk_pcpuvar struct uk_alloc_stats_watch *_uk_alloc_stats_watch;
+
+static inline void _uk_alloc_watch_alloc(struct uk_alloc *a, void *ptr,
+					 __sz size)
+{
+	struct uk_alloc_stats_watch *watch =
+		uk_pcpuvar_current_get(_uk_alloc_stats_watch);
+
+	if (watch && watch->backend == a)
+		_uk_alloc_stats_count_alloc(&watch->delta, ptr, size);
+}
+
+static inline void _uk_alloc_watch_free(struct uk_alloc *a, void *ptr,
+					__sz size)
+{
+	struct uk_alloc_stats_watch *watch =
+		uk_pcpuvar_current_get(_uk_alloc_stats_watch);
+
+	if (watch && watch->backend == a)
+		_uk_alloc_stats_count_free(&watch->delta, ptr, size);
+}
+#else
+#define _uk_alloc_watch_alloc(a, ptr, size) do { } while (0)
+#define _uk_alloc_watch_free(a, ptr, size) do { } while (0)
+#endif
+
 /*
  * The following macros should be used to instrument an allocator for
  * statistics:
@@ -223,6 +258,7 @@ _uk_alloc_stats_count_free_smp(struct uk_alloc_stats *s, __spinlock *lock,
 		_uk_alloc_stats_alloc(&(a)->_stats, &(a)->_stats_lock,	\
 				      (ptr), (size));			\
 		_uk_alloc_stats_global_count_alloc((ptr), (size));	\
+		_uk_alloc_watch_alloc((a), (ptr), (size));		\
 	} while (0)
 #define uk_alloc_stats_count_palloc(a, ptr, num_pages)			\
 	uk_alloc_stats_count_alloc((a), (ptr),				\
@@ -240,6 +276,7 @@ _uk_alloc_stats_count_free_smp(struct uk_alloc_stats *s, __spinlock *lock,
 		_uk_alloc_stats_free(&(a)->_stats, &(a)->_stats_lock,	\
 				     (ptr), (freed_size));		\
 		_uk_alloc_stats_global_count_free((ptr), (freed_size));	\
+		_uk_alloc_watch_free((a), (ptr), (freed_size));		\
 	} while (0)
 #define uk_alloc_stats_count_pfree(a, ptr, num_pages)			\
 	uk_alloc_stats_count_free((a), (ptr),				\

@@ -53,6 +53,26 @@ static inline struct uk_alloc *_uk_alloc_get_actual_default(void)
 	return _uk_alloc_link_load(&_uk_alloc_head);
 }
 
+#if CONFIG_HAVE_SMP
+/* Keep this synchronous allocator call on the current CPU. */
+#define WATCH_STATS_START(p)						\
+	struct uk_alloc_stats_watch _watch = { .backend = (p) };	\
+	unsigned long _watch_irqf = uk_lcpu_save_irqf();		\
+	_watch.previous = uk_pcpuvar_current_get(_uk_alloc_stats_watch); \
+	uk_pcpuvar_current_set(_uk_alloc_stats_watch, &_watch)
+
+#define WATCH_STATS_END(p, nb_allocs_diff, nb_enomem_diff,		\
+			mem_use_diff, alloc_size)			\
+	do {								\
+		uk_pcpuvar_current_set(_uk_alloc_stats_watch,		\
+				       _watch.previous);		\
+		uk_lcpu_restore_irqf(_watch_irqf);			\
+		*(nb_allocs_diff) = _watch.delta.cur_nb_allocs;		\
+		*(nb_enomem_diff) = _watch.delta.nb_enomem;		\
+		*(mem_use_diff) = _watch.delta.cur_mem_use;		\
+		*(alloc_size) = _watch.delta.last_alloc_size;		\
+	} while (0)
+#else /* !CONFIG_HAVE_SMP */
 #define WATCH_STATS_START(p)						\
 	__ssz _before_mem_use;						\
 	__sz _before_nb_allocs;						\
@@ -88,13 +108,22 @@ static inline struct uk_alloc *_uk_alloc_get_actual_default(void)
 		*(alloc_size) = 0; /* there was no new allocation */	\
 	uk_preempt_enable();
 
-static inline void update_stats(struct uk_alloc_stats *stats,
+#endif /* !CONFIG_HAVE_SMP */
+
+static inline void update_stats(struct uk_alloc *a,
 				__ssz nb_allocs_diff,
 				__ssz nb_enomem_diff,
 				__ssz mem_use_diff,
 				__sz last_alloc_size)
 {
+	struct uk_alloc_stats *stats = &a->_stats;
+#if CONFIG_HAVE_SMP
+	unsigned long irqf;
+
+	uk_alloc_smp_lock(&a->_stats_lock, irqf);
+#else
 	uk_preempt_disable();
+#endif
 	if (nb_allocs_diff >= 0)
 		stats->tot_nb_allocs += nb_allocs_diff;
 	else
@@ -111,7 +140,11 @@ static inline void update_stats(struct uk_alloc_stats *stats,
 	 *       `_uk_alloc_stats_refresh_minmax()` from here.
 	 */
 	_uk_alloc_stats_refresh_minmax(stats);
+#if CONFIG_HAVE_SMP
+	uk_alloc_smp_unlock(&a->_stats_lock, irqf);
+#else
 	uk_preempt_enable();
+#endif
 }
 
 static void *wrapper_malloc(struct uk_alloc *a, __sz size)
@@ -122,7 +155,7 @@ static void *wrapper_malloc(struct uk_alloc *a, __sz size)
 	void *ret;
 
 	if (unlikely(!p)) {
-		update_stats(&a->_stats, 0, 1, 0, 0);
+		update_stats(a, 0, 1, 0, 0);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -132,7 +165,7 @@ static void *wrapper_malloc(struct uk_alloc *a, __sz size)
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
 	/* NOTE: We record `alloc_size` only when allocation was successful */
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use,
+	update_stats(a, nb_allocs, nb_enomem, mem_use,
 		     ret != NULL ? alloc_size : 0);
 	return ret;
 }
@@ -145,7 +178,7 @@ static void *wrapper_calloc(struct uk_alloc *a, __sz nmemb, __sz size)
 	void *ret;
 
 	if (unlikely(!p)) {
-		update_stats(&a->_stats, 0, 1, 0, 0);
+		update_stats(a, 0, 1, 0, 0);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -154,7 +187,7 @@ static void *wrapper_calloc(struct uk_alloc *a, __sz nmemb, __sz size)
 	ret = uk_do_calloc(p, nmemb, size);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use,
+	update_stats(a, nb_allocs, nb_enomem, mem_use,
 		     ret != NULL ? alloc_size : 0);
 	return ret;
 }
@@ -168,7 +201,7 @@ static int wrapper_posix_memalign(struct uk_alloc *a, void **memptr,
 	int ret;
 
 	if (unlikely(!p)) {
-		update_stats(&a->_stats, 0, 1, 0, 0);
+		update_stats(a, 0, 1, 0, 0);
 		return ENOMEM;
 	}
 
@@ -176,7 +209,7 @@ static int wrapper_posix_memalign(struct uk_alloc *a, void **memptr,
 	ret = uk_do_posix_memalign(p, memptr, align, size);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use,
+	update_stats(a, nb_allocs, nb_enomem, mem_use,
 		     ret == 0 ? alloc_size : 0);
 	return ret;
 }
@@ -189,7 +222,7 @@ static void *wrapper_memalign(struct uk_alloc *a, __sz align, __sz size)
 	void *ret;
 
 	if (unlikely(!p)) {
-		update_stats(&a->_stats, 0, 1, 0, 0);
+		update_stats(a, 0, 1, 0, 0);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -198,7 +231,7 @@ static void *wrapper_memalign(struct uk_alloc *a, __sz align, __sz size)
 	ret = uk_do_memalign(p, align, size);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use,
+	update_stats(a, nb_allocs, nb_enomem, mem_use,
 		     ret != NULL ? alloc_size : 0);
 	return ret;
 }
@@ -211,7 +244,7 @@ static void *wrapper_realloc(struct uk_alloc *a, void *ptr, __sz size)
 	void *ret;
 
 	if (unlikely(!p)) {
-		update_stats(&a->_stats, 0, 1, 0, 0);
+		update_stats(a, 0, 1, 0, 0);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -220,7 +253,7 @@ static void *wrapper_realloc(struct uk_alloc *a, void *ptr, __sz size)
 	ret = uk_do_realloc(p, ptr, size);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use,
+	update_stats(a, nb_allocs, nb_enomem, mem_use,
 		     ret != NULL ? alloc_size : 0);
 	return ret;
 }
@@ -237,7 +270,7 @@ static void wrapper_free(struct uk_alloc *a, void *ptr)
 	uk_do_free(p, ptr);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use, alloc_size);
+	update_stats(a, nb_allocs, nb_enomem, mem_use, alloc_size);
 }
 
 static void *wrapper_palloc(struct uk_alloc *a, unsigned long num_pages)
@@ -253,7 +286,7 @@ static void *wrapper_palloc(struct uk_alloc *a, unsigned long num_pages)
 	ret = uk_do_palloc(p, num_pages);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use,
+	update_stats(a, nb_allocs, nb_enomem, mem_use,
 		     ret != NULL ? alloc_size : 0);
 	return ret;
 }
@@ -271,7 +304,7 @@ static void wrapper_pfree(struct uk_alloc *a, void *ptr,
 	uk_do_pfree(p, ptr, num_pages);
 	WATCH_STATS_END(p, &nb_allocs, &nb_enomem, &mem_use, &alloc_size);
 
-	update_stats(&a->_stats, nb_allocs, nb_enomem, mem_use, alloc_size);
+	update_stats(a, nb_allocs, nb_enomem, mem_use, alloc_size);
 }
 
 /* The following interfaces do not change allocation statistics,
