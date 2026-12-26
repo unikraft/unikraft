@@ -33,36 +33,84 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/membarrier.h>
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #include <uk/alloc.h>
+#include <uk/arch/util.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
+#include <uk/sched_impl.h>
 #include <uk/syscall.h>
 #include <uk/wait.h>
 #include <uk/pcpuvar.h>
+#include "thread_state.h"
 
 struct uk_sched *uk_sched_head;
+
+#if CONFIG_HAVE_SMP
+static __spinlock sched_list_lock = UKARCH_SPINLOCK_INITIALIZER();
+static struct uk_sched *sched_by_lcpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+
+__isr struct uk_sched *uk_sched_get_cpu(__u64 idx)
+{
+	if (idx >= CONFIG_UKPLAT_CPU_MAXCOUNT)
+		return NULL;
+
+	return __atomic_load_n(&sched_by_lcpu[idx], __ATOMIC_ACQUIRE);
+}
+
+unsigned int uk_sched_started_count(void)
+{
+	unsigned int idx, count = 0;
+
+	for (idx = 0; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
+		if (uk_sched_get_cpu(idx))
+			count++;
+	}
+
+	return count;
+}
+
+__isr void uk_sched_kick_cpu(struct uk_sched *s)
+{
+	__u64 target = __atomic_load_n(&s->lcpu_idx, __ATOMIC_RELAXED);
+	unsigned int count = 1;
+
+	if (target == uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx) ||
+	    uk_sched_get_cpu(target) != s)
+		return;
+
+	(void)uk_lcpu_wakeup(&target, &count);
+}
+#endif /* CONFIG_HAVE_SMP */
 
 __uk_pcpuvar struct uk_thread *__uk_sched_thread_current;
 
 int uk_sched_register(struct uk_sched *s)
 {
-	struct uk_sched *this = uk_sched_head;
+	struct uk_sched *this;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
 
-	if (!uk_sched_head) {
+	ukplat_spin_lock_irqsave(&sched_list_lock, flags);
+#endif
+	this = uk_sched_head;
+
+	if (!this) {
 		uk_sched_head = s;
-		s->next = NULL;
-		return 0;
+	} else {
+		while (this->next)
+			this = this->next;
+		this->next = s;
 	}
-
-	while (this && this->next)
-		this = this->next;
-	this->next = s;
 	s->next = NULL;
+#if CONFIG_HAVE_SMP
+	ukplat_spin_unlock_irqrestore(&sched_list_lock, flags);
+#endif
 	return 0;
 }
 
@@ -206,11 +254,23 @@ int uk_sched_start(struct uk_sched *s)
 	uintptr_t tlsp;
 	uintptr_t auxsp;
 	int ret;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+	__u64 idx;
+#endif
 
 	UK_ASSERT(s);
 	UK_ASSERT(s->sched_start);
 	UK_ASSERT(!s->is_started);
 	UK_ASSERT(!uk_thread_current()); /* No other thread runs */
+
+#if CONFIG_HAVE_SMP
+	idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	if (unlikely(idx >= CONFIG_UKPLAT_CPU_MAXCOUNT))
+		return -EINVAL;
+	if (unlikely(uk_sched_get_cpu(idx)))
+		return -EBUSY;
+#endif
 
 	/* Allocate an `uk_thread` instance for current context
 	 * NOTE: We assume that if we have a TLS pointer, it points to
@@ -238,7 +298,13 @@ int uk_sched_start(struct uk_sched *s)
 	uk_pcpuvar_current_set(__uk_sched_thread_current, main_thread);
 
 	/* Add main to the scheduler's thread list */
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(s, flags);
+#endif
 	UK_TAILQ_INSERT_TAIL(&s->thread_list, main_thread, thread_list);
+#if CONFIG_HAVE_SMP
+	uk_sched_unlock_irqrestore(s, flags);
+#endif
 
 	/* Enable scheduler, like time slicing, etc. and notify that `s`
 	 * has an (already) scheduled thread
@@ -246,15 +312,29 @@ int uk_sched_start(struct uk_sched *s)
 	ret = s->sched_start(s, main_thread);
 	if (ret < 0)
 		goto err_unset_thread_current;
+#if !CONFIG_HAVE_SMP
 	s->is_started = true;
+#endif
 
 #if CONFIG_LIBUKSCHED_STATS
 	s->start_time = (__u64)ukplat_monotonic_clock();
 #endif /* CONFIG_LIBUKSCHED_STATS */
 
+#if CONFIG_HAVE_SMP
+	s->is_started = true;
+	uk_lcpu_startup_complete();
+	__atomic_store_n(&s->lcpu_idx, idx, __ATOMIC_RELAXED);
+	__atomic_store_n(&sched_by_lcpu[idx], s, __ATOMIC_RELEASE);
+#endif
+
 	return 0;
 
 err_unset_thread_current:
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(s, flags);
+	UK_TAILQ_REMOVE(&s->thread_list, main_thread, thread_list);
+	uk_sched_unlock_irqrestore(s, flags);
+#endif
 	uk_pcpuvar_current_set(__uk_sched_thread_current, NULL);
 	uk_thread_release(main_thread);
 err_out:
@@ -263,12 +343,38 @@ err_out:
 
 unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 {
-	struct uk_thread *thread, *tmp;
+	struct uk_thread *thread;
 	unsigned int num = 0;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
 
-	/* Cleanup finished threads */
+	if (unlikely(uk_sched_current() != sched))
+		return 0;
+
+	for (;;) {
+		uk_sched_lock_irqsave(sched, flags);
+		thread = UK_TAILQ_FIRST(&sched->exited_threads);
+		if (thread) {
+			UK_TAILQ_REMOVE(&sched->exited_threads, thread,
+					thread_list);
+			__atomic_store_n(&thread->sched, NULL,
+					 __ATOMIC_RELEASE);
+		}
+		uk_sched_unlock_irqrestore(sched, flags);
+		if (!thread)
+			break;
+
+		if (thread->flags & UK_THREADF_KILL_PENDING) {
+			if (uk_thread_in_waitq(thread))
+				uk_waitq_cancel(thread);
+			uk_thread_set_exited(thread);
+		}
+#else /* !CONFIG_HAVE_SMP */
+	struct uk_thread *tmp;
+
 	UK_TAILQ_FOREACH_SAFE(thread, &sched->exited_threads,
 			      thread_list, tmp) {
+#endif /* !CONFIG_HAVE_SMP */
 		UK_ASSERT(thread != uk_thread_current());
 		UK_ASSERT(uk_thread_is_exited(thread));
 
@@ -276,7 +382,9 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 			    sched, thread,
 			    thread->name ? thread->name : "<unnamed>");
 
+#if !CONFIG_HAVE_SMP
 		UK_TAILQ_REMOVE(&sched->exited_threads, thread, thread_list);
+#endif
 		if (thread->_gc_fn)
 			thread->_gc_fn(thread,  thread->_gc_argp);
 		uk_thread_release(thread);
@@ -289,8 +397,49 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+#endif
 
 	UK_ASSERT(thread);
+#if CONFIG_HAVE_SMP
+	flags = uk_lcpu_save_irqf();
+	sched = _uk_thread_lock_sched(thread);
+	if (unlikely(!sched)) {
+		uk_lcpu_restore_irqf(flags);
+		return;
+	}
+	if (thread->flags & (UK_THREADF_EXITED | UK_THREADF_EXITING |
+			     UK_THREADF_KILL_PENDING)) {
+		bool dying = (thread == uk_thread_current()) &&
+			     (thread->flags & UK_THREADF_KILL_PENDING);
+
+		ukarch_spin_unlock(&sched->lock);
+		uk_lcpu_restore_irqf(flags);
+		if (dying) {
+			sched->yield(sched);
+			UK_CRASH("Resumed a terminating thread %p\n", thread);
+		}
+		return;
+	}
+	if (sched != uk_sched_current()) {
+		/* Its scheduler can collect it once it has switched away. */
+		thread->flags |= UK_THREADF_KILL_PENDING;
+		uk_thread_set_blocked(thread);
+		sched->thread_remove(sched, thread);
+		UK_TAILQ_REMOVE(&sched->thread_list, thread, thread_list);
+		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
+				     thread_list);
+		ukarch_spin_unlock(&sched->lock);
+		uk_lcpu_restore_irqf(flags);
+		uk_waitq_wake_up(&sched->exit_waitq);
+		uk_sched_kick_cpu(sched);
+		return;
+	}
+	thread->flags |= UK_THREADF_EXITING;
+	ukarch_spin_unlock(&sched->lock);
+	uk_lcpu_restore_irqf(flags);
+#else /* !CONFIG_HAVE_SMP */
 	 /* NOTE: The following assertion can also fail on a double-termination.
 	  *       This can happen when the thread was already put on the
 	  *       exited_thread list and waits for getting garbage collected.
@@ -300,29 +449,45 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 	UK_ASSERT(thread->sched);
 
 	sched = thread->sched;
+#endif /* !CONFIG_HAVE_SMP */
 
 	uk_pr_debug("%p: thread %p (%s) terminated\n",
 		    sched, thread, thread->name ? thread->name : "<unnamed>");
 
 	if (uk_thread_in_waitq(thread))
 		uk_waitq_cancel(thread);
-	/* remove from scheduling queue */
-	uk_sched_thread_remove(thread);
-	/* causes calling termination table */
-	uk_thread_set_exited(thread);
 
 	if (thread == uk_thread_current()) {
+		/* Call the termination table while the thread is still
+		 * assigned to its scheduler because the functions can block.
+		 */
+		uk_thread_set_exited(thread);
+		uk_sched_thread_remove(thread);
+
 		/* enqueue thread for garbage collecting */
 		uk_pr_debug("%p: thread %p (%s) on gc list\n",
 			    sched, thread, thread->name ?
 					   thread->name : "<unnamed>");
+#if CONFIG_HAVE_SMP
+		uk_sched_lock_irqsave(sched, flags);
+#endif
 		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
 				     thread_list);
+#if CONFIG_HAVE_SMP
+		uk_sched_unlock_irqrestore(sched, flags);
+		uk_waitq_wake_up(&sched->exit_waitq);
+#endif
 
 		/* leave this thread */
 		sched->yield(sched); /* we won't return */
 		UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
 	} else {
+		/* The termination table runs in the context of the caller.
+		 * Make sure that the thread is not scheduled meanwhile.
+		 */
+		uk_sched_thread_remove(thread);
+		uk_thread_set_exited(thread);
+
 		/* free thread resources immediately */
 		uk_thread_release(thread);
 	}
@@ -358,21 +523,34 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 {
 	unsigned long flags;
 	int rc;
+#if CONFIG_HAVE_SMP
+	bool runnable = false;
+#endif
 
 	UK_ASSERT(s);
 	UK_ASSERT(t);
 	UK_ASSERT(!t->sched);
 
-	flags = uk_lcpu_save_irqf();
+	uk_sched_lock_irqsave(s, flags);
 
 	rc = s->thread_add(s, t);
 	if (rc < 0)
 		goto out;
 
+#if CONFIG_HAVE_SMP
+	runnable = uk_thread_is_runnable(t);
+	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
+	__atomic_store_n(&t->sched, s, __ATOMIC_RELEASE);
+#else
 	t->sched = s;
 	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
+#endif
 out:
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_unlock_irqrestore(s, flags);
+#if CONFIG_HAVE_SMP
+	if (runnable)
+		uk_sched_kick_cpu(s);
+#endif
 	return rc;
 }
 
@@ -382,13 +560,32 @@ int uk_sched_thread_remove(struct uk_thread *t)
 	struct uk_sched *s;
 
 	UK_ASSERT(t);
+#if !CONFIG_HAVE_SMP
 	UK_ASSERT(t->sched);
+#endif
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_HAVE_SMP
+	s = _uk_thread_lock_sched(t);
+	if (unlikely(!s)) {
+		uk_lcpu_restore_irqf(flags);
+		return -ENOENT;
+	}
+	if (t->flags & UK_THREADF_KILL_PENDING) {
+		ukarch_spin_unlock(&s->lock);
+		uk_lcpu_restore_irqf(flags);
+		return -ENOENT;
+	}
+	s->thread_remove(s, t);
+	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
+	__atomic_store_n(&t->sched, NULL, __ATOMIC_RELEASE);
+	ukarch_spin_unlock(&s->lock);
+#else /* !CONFIG_HAVE_SMP */
 	s = t->sched;
 	s->thread_remove(s, t);
 	t->sched = NULL;
 	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
+#endif /* !CONFIG_HAVE_SMP */
 	uk_lcpu_restore_irqf(flags);
 	return 0;
 }
@@ -402,6 +599,9 @@ UK_SYSCALL_R_DEFINE(int, sched_yield)
 void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 {
 	struct uk_thread *t, *tmp;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+#endif
 
 	if (uk_sched_current() == s) {
 		/* Let the scheduler update the thread execution time
@@ -410,6 +610,9 @@ void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 		uk_sched_yield();
 	}
 
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(s, flags);
+#endif
 	uk_printk(klvl, "sched %p:\n", s);
 	uk_sched_foreach_thread_safe(s, t, tmp) {
 		uk_printk(klvl,
@@ -426,6 +629,9 @@ void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 			  (t->flags & UK_THREADF_AUXSP)    ? 'A' : '-',
 			  (t->flags & UK_THREADF_UKTLS)    ? 'T' : '-');
 	}
+#if CONFIG_HAVE_SMP
+	uk_sched_unlock_irqrestore(s, flags);
+#endif
 }
 
 UK_SYSCALL_R_DEFINE(int, sched_getaffinity, int, pid, long, cpusetsize,
@@ -453,6 +659,71 @@ UK_SYSCALL_R_DEFINE(int, sched_setaffinity, int, pid, long, cpusetsize,
 	return 0;
 }
 
+#if CONFIG_HAVE_SMP
+struct membarrier_request {
+	unsigned int completed;
+	bool sync_core;
+};
+
+static __isr void membarrier_local(bool sync_core)
+{
+	uk_arch_mb();
+	if (!sync_core)
+		return;
+
+#if CONFIG_ARCH_X86_64
+	{
+		__u32 eax, ebx, ecx, edx;
+
+		uk_arch_x86_64_cpuid(0, 0, &eax, &ebx, &ecx, &edx);
+	}
+#elif CONFIG_ARCH_ARM_64
+	uk_arch_arm64_isb();
+#endif
+}
+
+static __isr void membarrier_ack(struct uk_lcpu_regs *regs __unused, void *arg)
+{
+	struct membarrier_request *req = arg;
+
+	membarrier_local(req->sync_core);
+	__atomic_add_fetch(&req->completed, 1, __ATOMIC_RELEASE);
+}
+
+static int membarrier_broadcast(bool sync_core)
+{
+	struct membarrier_request req = {
+		.sync_core = sync_core,
+	};
+	const struct uk_lcpu_func call = {
+		.fn = membarrier_ack,
+		.user = &req,
+	};
+	__u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT];
+	__u64 self = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	unsigned int count = 0, idx;
+	int rc = 0;
+
+	for (idx = 0; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
+		if (idx != self && uk_sched_get_cpu(idx))
+			targets[count++] = idx;
+	}
+	if (count && unlikely(uk_lcpu_irqs_disabled()))
+		return -EWOULDBLOCK;
+
+	uk_arch_mb();
+	if (count) {
+		rc = uk_lcpu_run(targets, &count, &call, 0);
+		/* Wait for replies from the CPUs queued on a partial run. */
+		while (__atomic_load_n(&req.completed,
+				       __ATOMIC_ACQUIRE) < count)
+			uk_arch_spinwait();
+	}
+	membarrier_local(sync_core);
+	return rc;
+}
+#endif /* CONFIG_HAVE_SMP */
+
 #define MEMBARRIER_SUPPORTED_CMDS (\
 	MEMBARRIER_CMD_GLOBAL | \
 	MEMBARRIER_CMD_GLOBAL_EXPEDITED | \
@@ -465,6 +736,10 @@ UK_SYSCALL_R_DEFINE(int, sched_setaffinity, int, pid, long, cpusetsize,
 UK_LLSYSCALL_R_DEFINE(int, membarrier, int, cmd, unsigned int, flags,
 		      int __unused, cpu_id)
 {
+#if CONFIG_HAVE_SMP
+	bool sync_core = cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE;
+#endif
+
 	/*
 	 * membarrier is intended as an optimized alternative to using SMP-safe
 	 * memory barriers in threads that might run in parallel.
@@ -488,8 +763,11 @@ UK_LLSYSCALL_R_DEFINE(int, membarrier, int, cmd, unsigned int, flags,
 	case MEMBARRIER_CMD_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED:
 	case MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE:
-		/* TODO: implement real cross-core barrier when SMP supported */
+#if CONFIG_HAVE_SMP
+		return membarrier_broadcast(sync_core);
+#else
 		return 0;
+#endif
 	case MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED:
 	case MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:

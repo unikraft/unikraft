@@ -30,6 +30,7 @@
 #include <uk/atomic.h>
 #include <uk/bitops/bitmap.h>
 #include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
 #include <uk/plat/time.h>
 #include <uk/intctlr.h>
 #include <uk/intctlr/limits.h>
@@ -37,6 +38,7 @@
 #include <uk/event.h>
 #include <uk/trace.h>
 #include <uk/print.h>
+#include <uk/plat/spinlock.h>
 #include <errno.h>
 #include <uk/bitops.h>
 
@@ -60,6 +62,7 @@ UK_TRACEPOINT(trace_uk_intctlr_unhandled_irq, "Unhandled irq=%lu\n",
 	      unsigned long);
 
 static unsigned long irqs_allocated[UK_BITS_TO_LONGS(ALLOCABLE_IRQ_COUNT)];
+static __spinlock irqs_alloc_lock = UKARCH_SPINLOCK_INITIALIZER();
 
 /* IRQ handlers declarations */
 struct irq_handler {
@@ -67,7 +70,7 @@ struct irq_handler {
 	void *arg;
 };
 
-static struct irq_handler irq_handlers[MAX_IRQ][MAX_HANDLERS_PER_IRQ];
+static struct irq_handler irq_handlers[MAX_IRQ + 1][MAX_HANDLERS_PER_IRQ];
 
 static inline struct irq_handler *allocate_handler(unsigned long irq)
 {
@@ -86,7 +89,8 @@ int uk_intctlr_irq_register(unsigned int irq,
 	unsigned long flags;
 
 	UK_ASSERT(func);
-	UK_ASSERT(irq <= MAX_IRQ);
+	if (unlikely(irq > MAX_IRQ))
+		return -EINVAL;
 
 	flags = uk_lcpu_save_irqf();
 	h = allocate_handler(irq);
@@ -114,7 +118,8 @@ int uk_intctlr_irq_unregister(unsigned int irq,
 	int i;
 
 	UK_ASSERT(func);
-	UK_ASSERT(irq <= MAX_IRQ);
+	if (unlikely(irq > MAX_IRQ))
+		return -EINVAL;
 
 	flags = uk_lcpu_save_irqf();
 
@@ -147,16 +152,27 @@ recheck:
  * TODO: This is a temporary solution used to identify non TSC clock
  * interrupts in order to stop waiting for interrupts with deadline.
  */
+#if CONFIG_HAVE_SMP
+extern __uk_pcpuvar unsigned long sched_have_pending_events;
+#else
 extern unsigned long sched_have_pending_events;
+#endif
 
 void uk_intctlr_irq_handle(struct uk_lcpu_except_irq_ctx *ctx)
 {
+#if CONFIG_HAVE_SMP
+	unsigned long *pending =
+		uk_pcpuvar_current_ptr_get(sched_have_pending_events);
+#else
+	unsigned long *pending = &sched_have_pending_events;
+#endif
 	struct irq_handler *h;
 	__u32 irq;
 	int i;
 
 	irq = uk_lcpu_except_irq_ctx_get_irq(ctx);
-	UK_ASSERT(irq <= MAX_IRQ);
+	if (unlikely(irq > MAX_IRQ))
+		return;
 
 	for (i = 0; i < MAX_HANDLERS_PER_IRQ; i++) {
 		if (irq_handlers[irq][i].func == NULL)
@@ -173,7 +189,7 @@ void uk_intctlr_irq_handle(struct uk_lcpu_except_irq_ctx *ctx)
 			 * the halting loop, and let it take care of
 			 * that work.
 			 */
-			uk_or_relax(&sched_have_pending_events, 1);
+			uk_or_relax(pending, 1);
 
 		if (h->func(h->arg) == 1)
 			return;
@@ -227,16 +243,23 @@ int uk_intctlr_irq_fdt_xlat(const void *fdt, int nodeoffset, __u32 index,
 int uk_intctlr_irq_alloc(unsigned int *irqs, __sz count)
 {
 	unsigned long start, idx;
+	unsigned long flags;
 
 	UK_ASSERT(irqs);
+	if (!count || count > ALLOCABLE_IRQ_COUNT)
+		return -EINVAL;
 
+	ukplat_spin_lock_irqsave(&irqs_alloc_lock, flags);
 	start = uk_bitmap_find_next_zero_area(irqs_allocated,
 					      ALLOCABLE_IRQ_COUNT, 0,
 					      count, 0);
-	if (start == ALLOCABLE_IRQ_COUNT)
+	if (start > ALLOCABLE_IRQ_COUNT - count) {
+		ukplat_spin_unlock_irqrestore(&irqs_alloc_lock, flags);
 		return -ENOSPC;
+	}
 
 	uk_bitmap_set(irqs_allocated, start, count);
+	ukplat_spin_unlock_irqrestore(&irqs_alloc_lock, flags);
 	for (idx = start; idx < (start + count); idx++) {
 		*irqs = idx + FIRST_ALLOCABLE_IRQ;
 		irqs++;
@@ -248,9 +271,11 @@ int uk_intctlr_irq_alloc(unsigned int *irqs, __sz count)
 int uk_intctlr_irq_free(unsigned int *irqs, __sz count)
 {
 	int rc = 0;
+	unsigned long flags;
 
 	UK_ASSERT(irqs);
 
+	ukplat_spin_lock_irqsave(&irqs_alloc_lock, flags);
 	for (__sz i = 0; i < count; i++) {
 		UK_ASSERT(irqs[i] >= FIRST_ALLOCABLE_IRQ &&
 			  irqs[i] <= LAST_ALLOCABLE_IRQ);
@@ -259,6 +284,7 @@ int uk_intctlr_irq_free(unsigned int *irqs, __sz count)
 					   irqs_allocated);
 		UK_ASSERT(rc);
 	}
+	ukplat_spin_unlock_irqrestore(&irqs_alloc_lock, flags);
 
 	return !rc;
 }

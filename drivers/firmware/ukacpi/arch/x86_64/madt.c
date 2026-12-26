@@ -30,6 +30,7 @@ int uk_acpi_madt_fill_cpu_idmap(void)
 	} m;
 	int bsp_found __maybe_unused = 0;
 	struct uk_acpi_madt *madt;
+	int ignored = 0;
 	__sz off, len;
 	__u64 cpu_id;
 	__u32 idx;
@@ -74,16 +75,20 @@ int uk_acpi_madt_fill_cpu_idmap(void)
 			continue;
 		}
 
+		/* Ignore cores that exceed max configured value. There are
+		 * no per-CPU variables for them. Go on to find the BSP.
+		 */
+		if (unlikely(idx >= CONFIG_UKPLAT_CPU_MAXCOUNT)) {
+			ignored = 1;
+			continue;
+		}
+
 		uk_pcpuvar_lval(idx, uk_pcpuvar_cpu_id) = cpu_id;
 		uk_pcpuvar_lval(idx, uk_pcpuvar_cpu_idx) = idx;
 		idx++;
-
-		/* Ignore cores that exceed max configured value */
-		if (unlikely(idx == CONFIG_UKPLAT_CPU_MAXCOUNT)) {
-			uk_pr_warn("Maximum number of cores exceeded.\n");
-			break;
-		}
 	}
+	if (unlikely(ignored))
+		uk_pr_warn("Maximum number of cores exceeded.\n");
 	UK_ASSERT(bsp_found);
 
 	return 0;

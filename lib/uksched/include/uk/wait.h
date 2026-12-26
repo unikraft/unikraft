@@ -75,9 +75,13 @@ void _uk_waitq_remove(struct uk_thread *thread)
 static inline
 void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 {
+#if CONFIG_HAVE_SMP
+	uk_thread_block_until(thread, deadline);
+#else
 	uk_thread_set_wakeup(thread, deadline);
 	uk_thread_set_blocked(thread);
 	uk_sched_thread_blocked(thread);
+#endif
 }
 
 /**
@@ -103,8 +107,8 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
  * after wakeup, if `condition` is still unmet, compare `deadline` with the
  * value supplied by `clock_expr` to determine whether a timeout has occurred.
  *
- * If `lock` evaluates true, it will be released before sleeping with
- * `unlock_fn` and re-acquired after wakeup with `lock_fn`.
+ * If `lock` evaluates true, release it before sleeping with `unlock_fn`.
+ * After wakeup, detach the ticket before re-acquiring it with `lock_fn`.
  */
 #define _uk_waitq_wait_until(wq, condition, deadline, clock_expr,	\
 			     lock_fn, unlock_fn, lock)			\
@@ -129,10 +133,14 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 			if ((lock))					\
 				unlock_fn((lock));			\
 			uk_sched_yield();				\
-			/* Awoken */					\
-			if ((lock))					\
-				lock_fn((lock));			\
 			_uk_waitq_lock((wq), _uk_waitq_flags);		\
+			if ((lock)) {					\
+				_uk_waitq_remove(_uk_waitq_current);	\
+				_uk_waitq_unlock((wq), _uk_waitq_flags); \
+				lock_fn((lock));			\
+				_uk_waitq_lock((wq), _uk_waitq_flags);	\
+				_uk_waitq_add((wq), _uk_waitq_current);	\
+			}						\
 			if ((condition))				\
 				break;					\
 			if ((deadline) && ((clock_expr) >= (deadline))) {\
@@ -158,8 +166,8 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
  * after wakeup compare `deadline` with the value supplied by `clock_expr` to
  * determine whether a timeout has occurred.
  *
- * If `lock` evaluates true, it will be released before sleeping with
- * `unlock_fn` and re-acquired after wakeup with `lock_fn`.
+ * If `lock` evaluates true, release it before sleeping with `unlock_fn`.
+ * After wakeup, detach the ticket before re-acquiring it with `lock_fn`.
  */
 #define _uk_waitq_wait(wq, deadline, clock_expr, lock_fn, unlock_fn, lock)\
 ({									\
@@ -174,14 +182,13 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 	if ((lock))							\
 		unlock_fn((lock));					\
 	uk_sched_yield();						\
-	/* Awoken */							\
-	if ((lock))							\
-		lock_fn((lock));					\
 	_uk_waitq_lock((wq), _uk_waitq_flags);				\
-	if ((deadline) && ((clock_expr) >= (deadline)))			\
-		_uk_waitq_timedout = 1;					\
 	_uk_waitq_remove(_uk_waitq_current);				\
 	_uk_waitq_unlock((wq), _uk_waitq_flags);			\
+	if ((lock))							\
+		lock_fn((lock));					\
+	if ((deadline) && ((clock_expr) >= (deadline)))			\
+		_uk_waitq_timedout = 1;			\
 									\
 	_uk_waitq_timedout;						\
 })

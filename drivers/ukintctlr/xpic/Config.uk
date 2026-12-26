@@ -10,4 +10,4 @@ config LIBUKINTCTLR_APIC
 	bool "Intel APIC"
 	depends on (HAVE_INTCTLR && ARCH_X86_64)
 	depends on HAVE_APIC
-	select LIBUKINTCTLR_PIC
+	select LIBUKINTCTLR_XPIC

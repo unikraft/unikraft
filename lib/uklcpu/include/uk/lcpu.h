@@ -131,6 +131,15 @@ UK_CTASSERT(UK_LCPU_MEMBERS_SIZE <= UK_LCPU_SIZE);
  */
 struct uk_lcpu *uk_lcpu_get_current(void);
 
+/**
+ * Returns the number of CPUs that the platform has found at boot. The number
+ * includes the boot CPU and is limited by CONFIG_UKPLAT_CPU_MAXCOUNT. The CPUs
+ * do not need to be started.
+ *
+ * @return number of CPUs, at least 1
+ */
+unsigned int uk_lcpu_discovered_count(void);
+
 extern __uk_pcpuvar struct uk_lcpu uk_lcpus;
 
 /**
@@ -202,6 +211,21 @@ int uk_lcpu_init(struct uk_lcpu *this_lcpu);
  * @return 0 on success, -errno otherwise
  */
 int uk_lcpu_mp_init(unsigned long run_irq, unsigned long wakeup_irq);
+
+/**
+ * Marks the start of the current CPU as finished. The CPU then only counts as
+ * busy while it handles calls of uk_lcpu_run(). uk_lcpu_idle() calls this
+ * function too. Further calls have no effect.
+ */
+void uk_lcpu_startup_complete(void);
+
+/**
+ * Finishes the start of the current CPU and waits for interrupts and for calls
+ * of uk_lcpu_run(). The CPU keeps using its current stack. An own entry
+ * function can set up TLS and an auxiliary stack before it calls this function.
+ * Must be called after uk_lcpu_init() and with interrupts disabled.
+ */
+void __noreturn uk_lcpu_idle(void);
 
 /**
  * Default entry function for secondary logical CPUs. Calls uk_lcpu_init() and
@@ -287,7 +311,7 @@ int uk_lcpu_run(const __u64 lcpuidx[], unsigned int *num,
  *
  * @return 0 on success, an errno-type error value otherwise
  */
-int uk_lcpu_wakeup(const __u64 lcpuidx[], unsigned int *num);
+__isr int uk_lcpu_wakeup(const __u64 lcpuidx[], unsigned int *num);
 #endif /* CONFIG_HAVE_SMP */
 
 struct uk_lcpu *uk_lcpu_get_current(void);

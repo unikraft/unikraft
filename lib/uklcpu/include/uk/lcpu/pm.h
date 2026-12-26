@@ -107,7 +107,8 @@ int uk_lcpu_pm_ops_register(const struct uk_lcpu_pm_ops *ops);
  *   function (e.g., cdecl calling convention). The platform may use the
  *   following stack space to execute initialization routines
  * @param entry array of entry functions, one for each logical CPU to start.
- *   Provided functions must not return.
+ *   Provided functions must not return. They run with interrupts disabled and
+ *   have to call uk_lcpu_init() before they use other functions of this library
  *   If the parameter or individual function pointers are NULL the
  *   respective logical CPUs enter a low-power wait state after startup
  * @param flags (architecture-dependent) flags that specify how to start the

@@ -106,6 +106,8 @@ int uk_intctlr_init(struct uk_alloc *alloc);
  * @param irq     Interrupt to register handler for
  * @param handler Handler function
  * @param arg     Caller data to be passed to the handler
+ * @return zero on success, -EINVAL for an out-of-range IRQ, or -ENOMEM
+ *         if no handler slots are available
  */
 int uk_intctlr_irq_register(unsigned int irq,
 			    uk_intctlr_irq_handler_func_t handler,
@@ -116,6 +118,8 @@ int uk_intctlr_irq_register(unsigned int irq,
  *
  * @param irq     Interrupt to register handler for
  * @param handler Handler function
+ * @return zero on success, -EINVAL for an out-of-range IRQ, or -ENOENT
+ *         if the handler was not registered
  */
 int uk_intctlr_irq_unregister(unsigned int irq,
 			      uk_intctlr_irq_handler_func_t handler);

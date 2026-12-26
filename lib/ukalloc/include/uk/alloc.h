@@ -40,6 +40,9 @@
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <errno.h>
+#if CONFIG_LIBUKALLOC_IFSTATS && CONFIG_HAVE_SMP
+#include <uk/arch/spinlock.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,6 +118,9 @@ struct uk_alloc {
 
 #if CONFIG_LIBUKALLOC_IFSTATS
 	struct uk_alloc_stats _stats;
+#if CONFIG_HAVE_SMP
+	__spinlock _stats_lock;
+#endif
 #endif
 
 	/* internal */
@@ -124,18 +130,27 @@ struct uk_alloc {
 
 extern struct uk_alloc *_uk_alloc_head;
 
+static inline struct uk_alloc *_uk_alloc_link_load(struct uk_alloc *const *link)
+{
+#if CONFIG_HAVE_SMP
+	return __atomic_load_n(link, __ATOMIC_ACQUIRE);
+#else
+	return *link;
+#endif
+}
+
 /* Iterate over all registered allocators */
 #define uk_alloc_foreach(iter)			\
-	for (iter = _uk_alloc_head;		\
-	     iter != __NULL;			\
-	     iter = iter->next)
+	for (iter = _uk_alloc_link_load(&_uk_alloc_head);	\
+	     iter != __NULL;				\
+	     iter = _uk_alloc_link_load(&(iter)->next))
 
 #if CONFIG_LIBUKALLOC_IFSTATS_PERLIB
 struct uk_alloc *uk_alloc_get_default(void);
 #else /* !CONFIG_LIBUKALLOC_IFSTATS_PERLIB */
 static inline struct uk_alloc *uk_alloc_get_default(void)
 {
-	return _uk_alloc_head;
+	return _uk_alloc_link_load(&_uk_alloc_head);
 }
 #endif /* !CONFIG_LIBUKALLOC_IFSTATS_PERLIB */
 
