@@ -169,6 +169,12 @@ config LIBUKBOOT_INITNOSCHED
 
 endchoice
 
+config LIBUKBOOT_AP_SCHED
+	def_bool y
+	depends on HAVE_SMP && PLAT_KVM && ARCH_X86_64
+	depends on LIBUKBOOT_INITSCHEDCOOP
+	depends on !LIBUKLCPU_SMP_TEST && !LIBUKALLOCBBUDDY_TEST
+
 config LIBUKBOOT_MAINTHREAD
 	bool "Run application main in own thread"
 	depends on LIBUKBOOT_INITSCHED && LIBUKBOOT_INITALLOC
