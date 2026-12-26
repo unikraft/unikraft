@@ -360,8 +360,15 @@ no_avx512:
 #endif /* !__AVX512F__ */
 
 #if CONFIG_HAVE_SYSCALL || (CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING)
-	/* Align the startup stack for calls and preserve the boot argument. */
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+	/* The requested stack may only be mapped in the runtime table.
+	 * %rsp still holds the offset into the per-CPU section.
+	 */
+	leaq	.Lpaging_stack_end(%rip), %rax
+	addq	%rax, %rsp
+#else
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
+#endif
 	andq	$~0xf, %rsp
 	pushq	%rsi
 	subq	$0x8, %rsp
@@ -375,6 +382,10 @@ no_avx512:
 	/* Prepare local attributes before runtime can install page tables. */
 	xorl	%edi, %edi
 	call	uk_plat_native_paging_init_cpu
+	testl	%eax, %eax
+	jnz	fail
+
+	call	ukplat_x86_64_activate_boot_pt
 	testl	%eax, %eax
 	jnz	fail
 #endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
@@ -406,9 +417,17 @@ no_avx512:
 	 */
 	jmp	*%rax
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+.pushsection .uk_pcpuvar, "aw", @progbits
+	.balign	16
+	.zero	4096
+.Lpaging_stack_end:
+.popsection
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
+
 .pushsection .rodata
 lcpu_start64_fail_msg:
-.string "\nCRIT: Failed to boot on unsupported CPU: An extension is missing.\n"
+.string "\nCRIT: Failed to initialize x86 CPU.\n"
 .popsection
 
 fail:

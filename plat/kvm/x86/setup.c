@@ -27,6 +27,27 @@
 #include <uk/plat/common/sections.h>
 #include <uk/plat/common/bootinfo.h>
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+#include <uk/plat/pal/pt.h>
+
+static __paddr_t boot_pt_pbase = UK_PAL_PADDR_INV;
+
+int ukplat_x86_64_activate_boot_pt(void)
+{
+	__paddr_t pbase = __atomic_load_n(&boot_pt_pbase, __ATOMIC_ACQUIRE);
+
+	if (unlikely(pbase == UK_PAL_PADDR_INV)) {
+		__u64 apic_base;
+
+		/* The BSP reaches the shared entry before memory setup. */
+		apic_base = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_APIC_MSR_BASE);
+		return (apic_base & UK_ARCH_X86_64_APIC_BASE_BSP) ? 0 : -EAGAIN;
+	}
+
+	return uk_pal_pt_write_base(pbase);
+}
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
+
 #if CONFIG_HAVE_SYSCALL
 /* syscall entrance provided by platform library */
 void _ukplat_syscall(void);
@@ -182,6 +203,11 @@ void _ukplat_entry(struct ukplat_bootinfo *bi)
 	rc = ukplat_mem_init();
 	if (unlikely(rc))
 		UK_CRASH("Mem init failed: %d\n", rc);
+
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+	__atomic_store_n(&boot_pt_pbase, uk_pal_pt_read_base(),
+			 __ATOMIC_RELEASE);
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
 
 #ifdef CONFIG_HAVE_SYSCALL
 	_init_syscall();
