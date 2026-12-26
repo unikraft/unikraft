@@ -25,6 +25,7 @@ config LIBUKSCHED_STATS
 
 config LIBUKSCHED_TEST
 	bool "Enable unit tests"
+	depends on LIBUKBOOT_INITSCHED
 	select LIBUKTEST
 
 endif
