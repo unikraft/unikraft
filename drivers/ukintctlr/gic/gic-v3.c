@@ -505,7 +505,7 @@ static int gicv3_handle_irq(void *data)
 		uk_pr_debug("EL1 IRQ#%"__PRIu32" caught\n", irq);
 #else /* !CONFIG_HAVE_SMP */
 		uk_pr_debug("Core %"__PRIu64": EL1 IRQ#%"__PRIu32" caught\n",
-			    ukplat_lcpu_id(), irq);
+			    uk_pcpuvar_current_get(uk_pcpuvar_cpu_id), irq);
 #endif /* CONFIG_HAVE_SMP */
 
 		/* Ensure interrupt processing starts only after ACK */
