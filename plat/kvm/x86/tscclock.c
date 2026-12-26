@@ -56,6 +56,7 @@
 
 #include <uk/arch/util.h>
 #include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
 #include <uk/plat/time.h>
 #include <uk/timeconv.h>
 #include <uk/print.h>
@@ -386,14 +387,25 @@ static void tscclock_cpu_block(__u64 until)
 	uk_lcpu_halt_irq();
 }
 
+#if CONFIG_HAVE_SMP
+__uk_pcpuvar unsigned long sched_have_pending_events;
+#else
 unsigned long sched_have_pending_events;
+#endif
 
 void time_block_until(__snsec until)
 {
+#if CONFIG_HAVE_SMP
+	unsigned long *pending =
+		uk_pcpuvar_current_ptr_get(sched_have_pending_events);
+#else
+	unsigned long *pending = &sched_have_pending_events;
+#endif
+
 	while ((__snsec) ukplat_monotonic_clock() < until) {
 		tscclock_cpu_block(until);
 
-		if (uk_and_relax(&sched_have_pending_events, 0))
+		if (uk_and_relax(pending, 0))
 			break;
 	}
 }
