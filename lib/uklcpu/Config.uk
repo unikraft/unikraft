@@ -18,6 +18,12 @@ config LIBUKLCPU_WAKEUP_IRQ
 	default 6 if ARCH_ARM_64
 	depends on ARCH_ARM_64
 
+config LIBUKLCPU_SMP_TEST
+	bool "Test x86 secondary CPU startup"
+	depends on ARCH_X86_64 && KVM_VMM_QEMU && HAVE_SYSCALL
+	select LIBUKTEST
+	default n
+
 endif
 
 endif

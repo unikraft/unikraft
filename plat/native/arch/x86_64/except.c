@@ -733,3 +733,66 @@ __isr int uk_plat_native_except_init(void)
 
 	return 0;
 }
+
+#if CONFIG_LIBUKPLAT_NATIVE_EXCEPT_TEST
+#include <uk/test.h>
+
+static int nested_test_result;
+static __bool nested_test_armed;
+
+static int test_nested_depth(void *arg)
+{
+	const struct uk_plat_native_except_err_ctx *ctx = arg;
+	struct uk_arch_x86_64_seg_gate_desc64 *idt;
+	__u8 saved[IDT_IST_SAVE_LEN];
+	unsigned int idx, i;
+
+	if (!nested_test_armed || ctx->trapnr != UK_ARCH_X86_64_TRAPNUM_INT3)
+		return UK_EVENT_NOT_HANDLED;
+
+	idx = uk_lcpu_get_current_idx_in_except();
+	idt = cpu_idt[idx];
+	for (i = 0; i < IDT_IST_SAVE_LEN; i++)
+		saved[i] = idt[i].ist;
+
+	do {
+		uk_plat_native_except_push_nested();
+		if (idt_ist_disable_nesting[idx] != 1)
+			break;
+		uk_plat_native_except_push_nested();
+		if (idt_ist_disable_nesting[idx] != 2)
+			break;
+		uk_plat_native_except_pop_nested();
+		if (idt_ist_disable_nesting[idx] != 1 ||
+		    idt[UK_ARCH_X86_64_TRAPNUM_INT3].ist != 0)
+			break;
+		uk_plat_native_except_pop_nested();
+		if (idt_ist_disable_nesting[idx] != 0)
+			break;
+		for (i = 0; i < IDT_IST_SAVE_LEN; i++)
+			if (idt[i].ist != saved[i])
+				break;
+		if (i == IDT_IST_SAVE_LEN)
+			nested_test_result = 0;
+	} while (0);
+
+	idt_ist_disable_nesting[idx] = 0;
+	for (i = 0; i < IDT_IST_SAVE_LEN; i++)
+		idt[i].ist = saved[i];
+	return UK_EVENT_HANDLED;
+}
+
+UK_EVENT_HANDLER_PRIO(UK_PLAT_NATIVE_EXCEPT_EVENT_DEBUG, test_nested_depth,
+		      UK_PRIO_EARLIEST);
+
+UK_TESTCASE(x86_nested_except, restores_ist_on_outer_pop)
+{
+	nested_test_result = -EIO;
+	nested_test_armed = 1;
+	__asm__ volatile ("int3" : : : "memory");
+	nested_test_armed = 0;
+	UK_TEST_EXPECT_ZERO(nested_test_result);
+}
+
+uk_testsuite_late_prio(x86_nested_except, NULL, 8);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_EXCEPT_TEST */
