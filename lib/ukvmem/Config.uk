@@ -90,4 +90,23 @@ config LIBUKVMEM_TEST
 	select LIBUKTEST
 	select LIBUKNOFAULT
 
+config LIBUKVMEM_SMPSTRESS_TEST
+	bool "Enable multi-core TLB/VMA stress tests"
+	depends on LIBUKSCHED
+	select LIBUKTEST
+	select LIBUKNOFAULT
+	default n
+	help
+		Enable cross-CPU TLB-shootdown, concurrent VMA churn, and
+		frame-reuse stress tests (test_vmem_smpstress.c). Cases skip
+		cleanly when fewer than two schedulers are active.
+
+config LIBUKVMEM_SMPSTRESS_SOAK_SECS
+	int "Duration in seconds for the multi-core VMA soak test (0 = skip)"
+	depends on LIBUKVMEM_SMPSTRESS_TEST
+	default 0
+	help
+		Run duration for test_5_soak in test_vmem_smpstress.c. Set to
+		0 to skip the soak test during quick regression runs.
+
 endif
