@@ -49,6 +49,31 @@ static void signal_free(struct uk_alloc *a, void *ptr)
 	uk_free(probe->backing, ptr);
 }
 
+UK_TESTCASE(posix_process, thread_signal_allocator)
+{
+	struct signal_alloc_probe probe = {
+		.allocator = { .malloc = signal_alloc, .free = signal_free },
+	};
+	struct posix_thread thread = {
+		.tid = UK_PID_INIT,
+		._a = &probe.allocator,
+	};
+	int rc;
+
+	thread.process = pid2pprocess(thread.tid);
+	UK_TEST_EXPECT_NOT_NULL(thread.process);
+	if (!thread.process)
+		return;
+	probe.backing = thread.process->_a;
+	rc = pprocess_signal_tdesc_alloc(&thread);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	if (rc)
+		return;
+	pprocess_signal_tdesc_init(&thread);
+	pprocess_signal_tdesc_free(&thread);
+	UK_TEST_EXPECT_SNUM_EQ(probe.frees, 1);
+}
+
 UK_TESTCASE(posix_process, coalesce_standard_signal)
 {
 	struct signal_alloc_probe probe = {
