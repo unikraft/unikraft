@@ -11,6 +11,7 @@
 #include <uk/essentials.h>
 #include <uk/pt.h>
 
+#if !CONFIG_HAVE_SMP
 /* Physical address of the page table hierarchy that is configured in
  * hardware, as far as this library knows. We only perform TLB maintenance
  * for the active hierarchy. If the platform has not told us which hierarchy
@@ -18,6 +19,7 @@
  * TLB at all.
  */
 static __paddr_t pt_active_pbase = UK_PAL_PADDR_INV;
+#endif /* !CONFIG_HAVE_SMP */
 
 /* The attributes that can be changed on a live mapping without a
  * break-before-make.
@@ -66,7 +68,9 @@ int uk_pt_init_active(struct uk_pt *pt)
 	if (unlikely(rc))
 		return rc;
 
+#if !CONFIG_HAVE_SMP
 	pt_active_pbase = pt_pbase;
+#endif /* !CONFIG_HAVE_SMP */
 
 	return 0;
 }
@@ -82,7 +86,9 @@ int uk_pt_activate(struct uk_pt *pt)
 	if (unlikely(rc))
 		return rc;
 
+#if !CONFIG_HAVE_SMP
 	pt_active_pbase = pt->_pbase;
+#endif /* !CONFIG_HAVE_SMP */
 
 	return 0;
 }
@@ -91,7 +97,12 @@ int uk_pt_isactive(struct uk_pt *pt)
 {
 	UK_ASSERT(pt);
 
+#if CONFIG_HAVE_SMP
+	return pt->_pbase != UK_PAL_PADDR_INV &&
+	       pt->_pbase == uk_pal_pt_read_base();
+#else /* !CONFIG_HAVE_SMP */
 	return (pt->_pbase == pt_active_pbase);
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 void uk_pt_flush_entry(struct uk_pt *pt, __vaddr_t vaddr)
