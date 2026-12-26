@@ -45,6 +45,7 @@ extern "C" {
 
 struct uk_sched;
 struct uk_thread;
+struct uk_sched_exit_wait;
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
@@ -83,6 +84,8 @@ struct uk_thread {
 #if CONFIG_HAVE_SMP
 	uk_thread_leave_t _leave_fn;
 	void *_leave_arg;
+	__u64 _exit_wait_id;
+	struct uk_sched_exit_wait *_waiting_for_exit;
 #endif
 
 	uk_thread_dtor_t dtor;		/**< User provided destructor */

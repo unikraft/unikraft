@@ -34,6 +34,7 @@
  */
 
 #include <errno.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/membarrier.h>
@@ -43,6 +44,7 @@
 #include <uk/arch.h>
 #include <uk/arch/util.h>
 #include <uk/lcpu.h>
+#include <uk/list.h>
 #include <uk/sched.h>
 #include <uk/sched_impl.h>
 #include <uk/syscall.h>
@@ -361,12 +363,70 @@ err_out:
 	return ret;
 }
 
+#if CONFIG_HAVE_SMP
+struct uk_sched_exit_wait {
+	struct uk_list_head entry;
+	__u64 id;
+	bool done;
+};
+
+static UK_LIST_HEAD(exit_waiters);
+static __spinlock exit_waiters_lock = UKARCH_SPINLOCK_INITIALIZER();
+static __u64 next_exit_wait_id;
+
+/* The target scheduler lock keeps the request in place until it can reap. */
+static __u64 sched_register_exit_wait(struct uk_sched_exit_wait *wait)
+{
+	struct uk_thread *caller = uk_thread_current();
+	unsigned long flags;
+
+	UK_ASSERT(!caller->_waiting_for_exit);
+	ukplat_spin_lock_irqsave(&exit_waiters_lock, flags);
+	if (++next_exit_wait_id == 0)
+		next_exit_wait_id++;
+	wait->id = next_exit_wait_id;
+	caller->_waiting_for_exit = wait;
+	uk_list_add(&wait->entry, &exit_waiters);
+	ukplat_spin_unlock_irqrestore(&exit_waiters_lock, flags);
+	return wait->id;
+}
+
+void _uk_sched_cancel_exit_wait(struct uk_thread *caller)
+{
+	unsigned long flags;
+
+	if (!caller->_waiting_for_exit)
+		return;
+
+	ukplat_spin_lock_irqsave(&exit_waiters_lock, flags);
+	uk_list_del(&caller->_waiting_for_exit->entry);
+	caller->_waiting_for_exit = NULL;
+	ukplat_spin_unlock_irqrestore(&exit_waiters_lock, flags);
+}
+
+static void sched_complete_exit_wait(__u64 id)
+{
+	struct uk_sched_exit_wait *wait;
+	unsigned long flags;
+
+	ukplat_spin_lock_irqsave(&exit_waiters_lock, flags);
+	uk_list_for_each_entry(wait, &exit_waiters, entry) {
+		if (wait->id == id) {
+			__atomic_store_n(&wait->done, true, __ATOMIC_RELEASE);
+			break;
+		}
+	}
+	ukplat_spin_unlock_irqrestore(&exit_waiters_lock, flags);
+}
+#endif /* CONFIG_HAVE_SMP */
+
 unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 {
 	struct uk_thread *thread;
 	unsigned int num = 0;
 #if CONFIG_HAVE_SMP
 	unsigned long flags;
+	__u64 exit_wait_id;
 
 	if (unlikely(uk_sched_current() != sched))
 		return 0;
@@ -407,7 +467,14 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 #endif
 		if (thread->_gc_fn)
 			thread->_gc_fn(thread,  thread->_gc_argp);
+#if CONFIG_HAVE_SMP
+		exit_wait_id = thread->_exit_wait_id;
+#endif
 		uk_thread_release(thread);
+#if CONFIG_HAVE_SMP
+		if (exit_wait_id)
+			sched_complete_exit_wait(exit_wait_id);
+#endif
 		++num;
 	}
 
@@ -449,7 +516,8 @@ static void __noreturn sched_thread_leave_aux(__u64 arg)
 }
 #endif /* CONFIG_HAVE_SMP */
 
-void uk_sched_thread_terminate(struct uk_thread *thread)
+static void sched_thread_terminate(struct uk_thread *thread,
+				   bool sync __maybe_unused)
 {
 	struct uk_sched *sched;
 #if CONFIG_HAVE_SMP
@@ -478,7 +546,11 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		return;
 	}
 	if (sched != uk_sched_current()) {
+		struct uk_sched_exit_wait wait = { 0 };
+
 		/* Its scheduler can collect it once it has switched away. */
+		if (sync)
+			thread->_exit_wait_id = sched_register_exit_wait(&wait);
 		thread->flags |= UK_THREADF_KILL_PENDING;
 		uk_thread_set_blocked(thread);
 		sched->thread_remove(sched, thread);
@@ -489,6 +561,11 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		uk_lcpu_restore_irqf(flags);
 		uk_waitq_wake_up(&sched->exit_waitq);
 		uk_sched_kick_cpu(sched);
+		if (sync) {
+			while (!__atomic_load_n(&wait.done, __ATOMIC_ACQUIRE))
+				uk_sched_yield();
+			_uk_sched_cancel_exit_wait(uk_thread_current());
+		}
 		return;
 	}
 	thread->flags |= UK_THREADF_EXITING;
@@ -538,6 +615,16 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 	uk_sched_thread_remove(thread);
 	uk_thread_set_exited(thread);
 	uk_thread_release(thread);
+}
+
+void uk_sched_thread_terminate(struct uk_thread *thread)
+{
+	sched_thread_terminate(thread, false);
+}
+
+void uk_sched_thread_terminate_sync(struct uk_thread *thread)
+{
+	sched_thread_terminate(thread, true);
 }
 
 /* This function has the __noreturn attribute set */

@@ -8,6 +8,8 @@
 #if CONFIG_HAVE_SMP
 #include <uk/sched.h>
 
+void _uk_sched_cancel_exit_wait(struct uk_thread *caller);
+
 /* Local IRQs are disabled. The caller owns an unbound thread. */
 static inline struct uk_sched *_uk_thread_lock_sched(struct uk_thread *t)
 {

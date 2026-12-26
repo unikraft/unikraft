@@ -1019,6 +1019,9 @@ void uk_thread_release(struct uk_thread *t)
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
+#if CONFIG_HAVE_SMP
+	_uk_sched_cancel_exit_wait(t);
+#endif
 	uk_thread_set_exited(t);
 
 	/* Take copies of associated allocation information.
