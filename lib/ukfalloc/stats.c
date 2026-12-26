@@ -52,7 +52,11 @@ static int get_free_memory(void *cookie, __u64 *out)
 
 	fa = (struct uk_falloc *)cookie;
 
+#if CONFIG_HAVE_SMP
+	*out = uk_load_n_relax(&fa->free_memory);
+#else
 	*out = fa->free_memory;
+#endif
 
 	return 0;
 }
@@ -66,7 +70,11 @@ static int get_total_memory(void *cookie, __u64 *out)
 
 	fa = (struct uk_falloc *)cookie;
 
+#if CONFIG_HAVE_SMP
+	*out = uk_load_n_relax(&fa->total_memory);
+#else
 	*out = fa->total_memory;
+#endif
 
 	return 0;
 }
@@ -82,7 +90,11 @@ static const struct uk_store_entry *dyn_entries[] = {
 int _uk_falloc_init_stats(struct uk_falloc *fa)
 {
 	struct uk_store_object *obj = NULL;
+#if CONFIG_HAVE_SMP
+	__u64 obj_id = __atomic_fetch_add(&falloc_id, 1, __ATOMIC_RELAXED);
+#else
 	__u64 obj_id = falloc_id++;
+#endif
 	struct uk_alloc *a;
 	char *obj_name;
 	int rc;
