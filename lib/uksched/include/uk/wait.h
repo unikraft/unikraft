@@ -75,9 +75,13 @@ void _uk_waitq_remove(struct uk_thread *thread)
 static inline
 void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 {
+#if CONFIG_HAVE_SMP
+	uk_thread_block_until(thread, deadline);
+#else
 	uk_thread_set_wakeup(thread, deadline);
 	uk_thread_set_blocked(thread);
 	uk_sched_thread_blocked(thread);
+#endif
 }
 
 /**

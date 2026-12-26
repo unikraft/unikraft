@@ -43,6 +43,9 @@
 #include <uk/arch/types.h>
 #include <uk/essentials.h>
 #include <errno.h>
+#if CONFIG_HAVE_SMP
+#include <uk/plat/spinlock.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,6 +101,9 @@ struct uk_sched {
 	uk_sched_start_t sched_start;
 
 	/* internal */
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+#endif
 	bool is_started;
 	struct uk_thread_list thread_list;
 	struct uk_thread_list exited_threads;

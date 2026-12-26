@@ -5,17 +5,53 @@
 
 #include <uk/thread.h>
 
+#if CONFIG_HAVE_SMP
+#include <uk/sched.h>
+
+/* Local IRQs are disabled. The caller owns an unbound thread. */
+static inline struct uk_sched *_uk_thread_lock_sched(struct uk_thread *t)
+{
+	struct uk_sched *s;
+
+	for (;;) {
+		s = __atomic_load_n(&t->sched, __ATOMIC_ACQUIRE);
+		if (!s)
+			return NULL;
+
+		ukarch_spin_lock(&s->lock);
+		if (s == __atomic_load_n(&t->sched, __ATOMIC_RELAXED))
+			return s;
+		ukarch_spin_unlock(&s->lock);
+	}
+}
+#endif /* CONFIG_HAVE_SMP */
+
 /* The caller holds its local IRQ guard and supplies its notification path. */
 static inline void
 _uk_thread_wake_transition(struct uk_thread *thread,
 			   void (*notify)(struct uk_thread *))
 {
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s = _uk_thread_lock_sched(thread);
+
+	if (uk_thread_is_exited(thread))
+		goto out;
+#endif
 	if (!uk_thread_is_runnable(thread)) {
 		uk_thread_set_runnable(thread);
+#if CONFIG_HAVE_SMP
+		if (s)
+#else
 		if (thread->sched)
+#endif
 			notify(thread);
 	}
 	thread->wakeup_time = 0LL;
+#if CONFIG_HAVE_SMP
+out:
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+#endif
 }
 
 #endif /* __UKSCHED_THREAD_STATE_H__ */
