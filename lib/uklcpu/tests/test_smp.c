@@ -22,6 +22,10 @@ struct startup_probe {
 	__uptr tlsp;
 	__uptr auxsp;
 	__u64 idt_base;
+#if CONFIG_LIBUKPLAT_NATIVE_PAGING
+	__u64 efer;
+	__u64 pat;
+#endif
 };
 
 static struct startup_probe probes[CONFIG_UKPLAT_CPU_MAXCOUNT];
@@ -72,6 +76,10 @@ static void __noreturn secondary_entry(struct uk_lcpu *lcpu)
 	uk_lcpu_tlsp_set(probe->tlsp);
 	uk_lcpu_init_auxsp(probe->auxsp, probe->tlsp);
 	probe->idt_base = read_idt_base();
+#if CONFIG_LIBUKPLAT_NATIVE_PAGING
+	probe->efer = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_EFER);
+	probe->pat = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_PAT);
+#endif
 	if (!probe->result)
 		probe->result = check_context(probe);
 	__atomic_store_n(&probe->ready, 1, __ATOMIC_RELEASE);
@@ -128,6 +136,9 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 		return;
 
 	probes[0].idt_base = read_idt_base();
+#if CONFIG_LIBUKPLAT_NATIVE_PAGING
+	probes[0].pat = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_PAT);
+#endif
 	syscall_star = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_STAR);
 	syscall_lstar = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_LSTAR);
 	syscall_mask = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_SYSCALL_MASK);
@@ -161,6 +172,10 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 		for (j = 0; j < i; j++)
 			UK_TEST_EXPECT_SNUM_NQ(probes[j].idt_base,
 					       probes[i].idt_base);
+#if CONFIG_LIBUKPLAT_NATIVE_PAGING
+		UK_TEST_EXPECT(probes[i].efer & UK_ARCH_X86_64_EFER_NXE);
+		UK_TEST_EXPECT_SNUM_EQ(probes[i].pat, probes[0].pat);
+#endif
 		count = 1;
 		rc = uk_lcpu_run(&targets[i - 1], &count, &call,
 				 UK_LCPU_RFLG_DONOTBLOCK);
