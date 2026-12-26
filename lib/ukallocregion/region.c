@@ -151,6 +151,12 @@ size_t uk_allocregion_availmem(const struct uk_allocregion *ar)
 	return (uintptr_t)ar->heap_pos - (uintptr_t)ar->heap_base;
 }
 
+struct uk_alloc *uk_allocregion2ukalloc(const struct uk_allocregion *ar)
+{
+	UK_ASSERT(ar);
+	return (struct uk_alloc *)&ar->a;
+}
+
 static ssize_t allocregion_availmem(struct uk_alloc *a)
 {
 	UK_ASSERT(a);
