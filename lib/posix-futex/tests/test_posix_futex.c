@@ -41,12 +41,6 @@
 #include <uk/syscall.h>
 #include <uk/sched.h>
 
-#if defined(__X86_32__) || defined(__x86_64__)
-#define NR_FUTEX	202
-#elif (defined __ARM_32__) || (defined __ARM_64__)
-#define NR_FUTEX	240
-#endif
-
 struct test_args {
 	uint32_t num_iterations;
 	uint32_t val;
@@ -101,7 +95,7 @@ static int futex(uint32_t *uaddr, int futex_op, uint32_t val,
 		 const struct timespec *timeout, uint32_t *uaddr2,
 		 uint32_t val3)
 {
-	return uk_syscall(NR_FUTEX, uaddr, futex_op, val, timeout, uaddr2,
+	return uk_syscall(SYS_futex, uaddr, futex_op, val, timeout, uaddr2,
 			  val3);
 }
 
