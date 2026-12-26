@@ -120,6 +120,10 @@ int pprocess_clone_begin(struct posix_process *process)
 	flags = pprocess_lock_acquire();
 	if (process->exiting)
 		rc = -ESRCH;
+#if CONFIG_HAVE_SMP
+	else if (process->executing)
+		rc = -EAGAIN;
+#endif
 	else
 		process->clones++;
 	pprocess_lock_release(flags);
@@ -170,15 +174,18 @@ struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 bool pprocess_claim_process_exit(struct posix_process *pprocess)
 {
 	unsigned long flags;
-	bool claimed = false;
+	bool claimed;
 
 	UK_ASSERT(pprocess);
 
 	flags = pprocess_lock_acquire();
-	if (!pprocess->exiting && pprocess->state == POSIX_PROCESS_RUNNING) {
+	claimed = !pprocess->exiting &&
+		  pprocess->state == POSIX_PROCESS_RUNNING;
+#if CONFIG_HAVE_SMP
+	claimed = claimed && !pprocess->executing;
+#endif
+	if (claimed)
 		pprocess->exiting = true;
-		claimed = true;
-	}
 	pprocess_lock_release(flags);
 	return claimed;
 }

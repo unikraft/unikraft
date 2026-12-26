@@ -166,6 +166,7 @@ pprocess_find_unclaimed(struct posix_process *process, struct uk_thread *keep)
 	return NULL;
 }
 
+/* The cooperative scheduler completes remote exits at a scheduling point. */
 void pprocess_terminate_threads(struct posix_process *process,
 				struct uk_thread *keep,
 				enum posix_thread_state state)
