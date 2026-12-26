@@ -224,14 +224,49 @@ static void signal_wake_waiters_locked(struct posix_process *proc)
 	}
 }
 
-int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
+static int signal_process_target(pid_t pid, int signum, siginfo_t *siginfo,
+				 bool single)
 {
-	struct uk_alloc *a = uk_alloc_get_default();
 	struct posix_process *proc;
 	struct uk_signal *sig;
 	unsigned long flags;
-	pid_t first, last, target;
 	int rc = 0;
+
+	flags = pprocess_lock_acquire();
+	proc = pid2pprocess(pid);
+	if (!proc || !signal_check_perm(proc)) {
+		pprocess_lock_release(flags);
+		if (!single)
+			return 0;
+		return proc ? -EPERM : -ESRCH;
+	}
+	if (!signum || pprocess_signal_should_drop(proc, signum)) {
+		pprocess_lock_release(flags);
+		return 0;
+	}
+	pprocess_get(proc);
+	pprocess_lock_release(flags);
+
+	/* Allocate outside the lock, then check the PID again. */
+	sig = signal_prepare(proc->_a, signum, siginfo);
+	flags = pprocess_lock_acquire();
+	if (pid2pprocess(pid) != proc) {
+		rc = single ? -ESRCH : 0;
+	} else if (!pprocess_signal_should_drop(proc, signum)) {
+		rc = signal_send_locked(proc, NULL, sig);
+		if (rc >= 0 && single)
+			signal_wake_waiters_locked(proc);
+	}
+	pprocess_lock_release(flags);
+	rc = signal_send_finish(proc, sig, signum, rc);
+	pprocess_put(proc);
+	return rc;
+}
+
+int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
+{
+	pid_t target;
+	int rc;
 
 	if (unlikely(signum != 0 && !IS_VALID(signum)))
 		return -EINVAL;
@@ -246,33 +281,16 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 		pid = -1;
 	}
 
-	if (pid == -1) {
-		first = UK_PID_INIT;
-		last = CONFIG_LIBPOSIX_PROCESS_MAX_PID;
-	} else {
-		first = pid;
-		last = pid;
-	}
+	if (pid != -1)
+		return signal_process_target(pid, signum, siginfo, true);
 
-	for (target = first; ; target++) {
-		sig = signum ? signal_prepare(a, signum, siginfo) : NULL;
-		flags = pprocess_lock_acquire();
-		proc = pid2pprocess(target);
-		if (!proc) {
-			rc = pid == -1 ? 0 : -ESRCH;
-		} else if (!signal_check_perm(proc)) {
-			rc = pid == -1 ? 0 : -EPERM;
-		} else if (signum &&
-			   !pprocess_signal_should_drop(proc, signum)) {
-			rc = signal_send_locked(proc, NULL, sig);
-			if (rc >= 0 && pid != -1)
-				signal_wake_waiters_locked(proc);
-		}
-		pprocess_lock_release(flags);
-		rc = signal_send_finish(proc, sig, signum, rc);
-		if (rc || target == last)
+	for (target = UK_PID_INIT; target <= CONFIG_LIBPOSIX_PROCESS_MAX_PID;
+	     target++) {
+		rc = signal_process_target(target, signum, siginfo, false);
+		if (rc)
 			return rc;
 	}
+	return 0;
 }
 
 int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,

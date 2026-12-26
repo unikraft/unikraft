@@ -203,6 +203,23 @@ UK_TESTCASE(posix_process, signal_zero_preserves_queue)
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
 	UK_TEST_EXPECT_SNUM_EQ(state->queued_count, queued);
 }
+
+#if CONFIG_LIBUKALLOC_IFSTATS && !CONFIG_HAVE_SMP
+UK_TESTCASE(posix_process, ignored_signal_broadcast_allocations)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct uk_alloc_stats before, after;
+	long all, group;
+
+	uk_alloc_stats_get(a, &before);
+	all = uk_syscall_do_kill(-1, SIGWINCH);
+	group = uk_syscall_do_kill(0, SIGWINCH);
+	uk_alloc_stats_get(a, &after);
+	UK_TEST_EXPECT_SNUM_EQ(all, 0);
+	UK_TEST_EXPECT_SNUM_EQ(group, 0);
+	UK_TEST_EXPECT_SNUM_EQ(after.tot_nb_allocs - before.tot_nb_allocs, 0);
+}
+#endif /* CONFIG_LIBUKALLOC_IFSTATS && !CONFIG_HAVE_SMP */
 #endif /* CONFIG_LIBSYSCALL_SHIM */
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
