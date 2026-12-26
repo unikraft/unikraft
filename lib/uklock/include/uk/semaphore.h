@@ -53,6 +53,25 @@ struct uk_semaphore {
 
 void uk_semaphore_init(struct uk_semaphore *s, long count);
 
+static inline int _uk_semaphore_available(struct uk_semaphore *s)
+{
+#if CONFIG_HAVE_SMP
+	return __atomic_load_n(&s->count, __ATOMIC_RELAXED) > 0;
+#else
+	return s->count > 0;
+#endif
+}
+
+/* The caller holds the count lock. Waiters can sample the count directly. */
+static inline void _uk_semaphore_set_count(struct uk_semaphore *s, long count)
+{
+#if CONFIG_HAVE_SMP
+	__atomic_store_n(&s->count, count, __ATOMIC_RELAXED);
+#else
+	s->count = count;
+#endif
+}
+
 static inline void uk_semaphore_down(struct uk_semaphore *s)
 {
 	unsigned long irqf;
@@ -60,13 +79,13 @@ static inline void uk_semaphore_down(struct uk_semaphore *s)
 	UK_ASSERT(s);
 
 	for (;;) {
-		uk_waitq_wait_event(&s->wait, s->count > 0);
+		uk_waitq_wait_event(&s->wait, _uk_semaphore_available(s));
 		uk_spin_lock_irqsave(&(s->sl), irqf);
 		if (s->count > 0)
 			break;
 		uk_spin_unlock_irqrestore(&(s->sl), irqf);
 	}
-	--s->count;
+	_uk_semaphore_set_count(s, s->count - 1);
 #ifdef UK_SEMAPHORE_DEBUG
 	uk_pr_debug("Decreased semaphore %p to %ld\n", s, s->count);
 #endif
@@ -81,18 +100,30 @@ static inline long uk_semaphore_down_all(struct uk_semaphore *s)
 	UK_ASSERT(s);
 
 	for (;;) {
-		uk_waitq_wait_event(&s->wait, s->count > 0);
+		uk_waitq_wait_event(&s->wait, _uk_semaphore_available(s));
+#if CONFIG_HAVE_SMP
+		uk_spin_lock_irqsave(&s->sl, irqf);
+#else
 		irqf = uk_lcpu_save_irqf();
+#endif
 		if (s->count > 0)
 			break;
+#if CONFIG_HAVE_SMP
+		uk_spin_unlock_irqrestore(&s->sl, irqf);
+#else
 		uk_lcpu_restore_irqf(irqf);
+#endif
 	}
 	count = s->count;
-	s->count = 0;
+	_uk_semaphore_set_count(s, 0);
 #ifdef UK_SEMAPHORE_DEBUG
 	uk_pr_debug("Decreased semaphore %p to %ld\n", s, s->count);
 #endif
+#if CONFIG_HAVE_SMP
+	uk_spin_unlock_irqrestore(&s->sl, irqf);
+#else
 	uk_lcpu_restore_irqf(irqf);
+#endif
 
 	return count;
 }
@@ -107,7 +138,7 @@ static inline int uk_semaphore_down_try(struct uk_semaphore *s)
 	uk_spin_lock_irqsave(&(s->sl), irqf);
 	if (s->count > 0) {
 		ret = 1;
-		--s->count;
+		_uk_semaphore_set_count(s, s->count - 1);
 #ifdef UK_SEMAPHORE_DEBUG
 		uk_pr_debug("Decreased semaphore %p to %ld\n",
 			    s, s->count);
@@ -130,7 +161,9 @@ static inline __nsec uk_semaphore_down_to(struct uk_semaphore *s,
 	deadline = then + timeout;
 
 	for (;;) {
-		uk_waitq_wait_event_deadline(&s->wait, s->count > 0, deadline);
+		uk_waitq_wait_event_deadline(&s->wait,
+					     _uk_semaphore_available(s),
+					     deadline);
 		uk_spin_lock_irqsave(&(s->sl), irqf);
 		if (s->count > 0 || (deadline &&
 				     ukplat_monotonic_clock() >= deadline))
@@ -138,7 +171,7 @@ static inline __nsec uk_semaphore_down_to(struct uk_semaphore *s,
 		uk_spin_unlock_irqrestore(&(s->sl), irqf);
 	}
 	if (s->count > 0) {
-		s->count--;
+		_uk_semaphore_set_count(s, s->count - 1);
 #ifdef UK_SEMAPHORE_DEBUG
 		uk_pr_debug("Decreased semaphore %p to %ld\n",
 			    s, s->count);
@@ -161,7 +194,7 @@ static inline void uk_semaphore_up(struct uk_semaphore *s)
 	UK_ASSERT(s);
 
 	uk_spin_lock_irqsave(&(s->sl), irqf);
-	++s->count;
+	_uk_semaphore_set_count(s, s->count + 1);
 #ifdef UK_SEMAPHORE_DEBUG
 	uk_pr_debug("Increased semaphore %p to %ld\n",
 		    s, s->count);
