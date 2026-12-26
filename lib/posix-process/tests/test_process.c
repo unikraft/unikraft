@@ -161,7 +161,7 @@ UK_TESTCASE(posix_process, thread_signal_pending)
 	sig = pprocess_signal_dequeue(process, thread, SIGUSR1);
 	UK_TEST_EXPECT_NOT_NULL(sig);
 	if (sig)
-		uk_signal_free(thread->_a, sig);
+		uk_signal_free(sig);
 
 	/* The process must still accept the same signal */
 	rc = pprocess_signal_send(process, SIGUSR1, NULL);
@@ -169,7 +169,7 @@ UK_TESTCASE(posix_process, thread_signal_pending)
 	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued + 1);
 	sig = pprocess_signal_dequeue(process, NULL, SIGUSR1);
 	if (sig)
-		uk_signal_free(process->_a, sig);
+		uk_signal_free(sig);
 	RESET_PENDING(process->signal->sigqueue, SIGUSR1);
 
 	/* SIGKILL must be visible to every thread of the process */
@@ -178,7 +178,7 @@ UK_TESTCASE(posix_process, thread_signal_pending)
 	UK_TEST_EXPECT(IS_PENDING(process->signal->sigqueue, SIGKILL));
 	sig = pprocess_signal_dequeue(process, thread, SIGKILL);
 	if (sig)
-		uk_signal_free(thread->_a, sig);
+		uk_signal_free(sig);
 	RESET_PENDING(process->signal->sigqueue, SIGKILL);
 	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued);
 }

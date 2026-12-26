@@ -17,6 +17,7 @@
 #include <uk/arch/ctx.h>
 #include <uk/plat/spinlock.h>
 #include <uk/process.h>
+#include <uk/refcount.h>
 #include <uk/semaphore.h>
 #include <uk/thread.h>
 #if CONFIG_LIBPOSIX_PROCESS_BRK
@@ -66,6 +67,7 @@ struct posix_process {
 	struct uk_list_head child_list_entry;
 	struct uk_list_head threads;
 	struct uk_alloc *_a;
+	__atomic refs;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
@@ -140,6 +142,12 @@ extern __uk_tls struct posix_thread *pthread_self;
 #define uk_pprocess_current()						\
 	uk_pthread_current()->process
 
+static inline void pprocess_get(struct posix_process *process)
+{
+	uk_refcount_acquire(&process->refs);
+}
+
+void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);
 struct uk_thread *tid2ukthread(pid_t tid);
 struct posix_thread *tid2pthread(pid_t tid);

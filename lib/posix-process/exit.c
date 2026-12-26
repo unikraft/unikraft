@@ -155,6 +155,7 @@ bool pprocess_try_exit(struct posix_process *pprocess,
 	struct posix_process *parent_process;
 	struct posix_thread *pt, *ptn;
 	__bool nowait = false;
+	unsigned long flags;
 	int ret __maybe_unused;
 
 	UK_ASSERT(state == POSIX_PROCESS_EXITED ||
@@ -170,7 +171,11 @@ bool pprocess_try_exit(struct posix_process *pprocess,
 	uk_pr_debug("pid %d: exit process\n", pprocess->pid);
 
 	/* May be NULL if init terminated early */
+	flags = pprocess_lock_acquire();
 	parent_process = pprocess->parent;
+	if (parent_process)
+		pprocess_get(parent_process);
+	pprocess_lock_release(flags);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	/* As this will be signaling the parent on behalf of the current
@@ -255,6 +260,8 @@ bool pprocess_try_exit(struct posix_process *pprocess,
 	} else if (nowait) { /* release now */
 		pprocess_release(pprocess);
 	}
+	if (parent_process)
+		pprocess_put(parent_process);
 	return true;
 }
 

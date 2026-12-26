@@ -4,6 +4,7 @@
  * You may not use this file except in compliance with the License.
  */
 
+#include <stdbool.h>
 #include <string.h>
 #include <sys/signalfd.h>
 #include <poll.h>
@@ -22,7 +23,99 @@
 
 #include <signal.h>
 
+#include <uk/plat/spinlock.h>
+
 #include "signal.h"
+
+/* Protect file membership separately from the blocking file notifications. */
+static __spinlock sigfiles_lock = UKARCH_SPINLOCK_INITIALIZER();
+
+static void signal_files_update_mask(struct uk_signal_files_ctx *ctx)
+{
+	struct uk_signal_file *file;
+	uk_sigset_t mask = 0;
+
+	uk_list_for_each_entry(file, &ctx->sigfiles, sigf_head)
+		mask |= __atomic_load_n(&file->mask, __ATOMIC_RELAXED);
+	__atomic_store_n(&ctx->allmask, mask, __ATOMIC_RELEASE);
+}
+
+void uk_signal_files_ctx_add(struct uk_signal_files_ctx *ctx,
+			     struct uk_signal_file *sigf)
+{
+	unsigned long flags;
+
+	ukplat_spin_lock_irqsave(&sigfiles_lock, flags);
+	sigf->ctx = ctx;
+	sigf->sequence = ++ctx->sequence;
+	uk_list_add_tail(&sigf->sigf_head, &ctx->sigfiles);
+	signal_files_update_mask(ctx);
+	ukplat_spin_unlock_irqrestore(&sigfiles_lock, flags);
+}
+
+void uk_signal_files_ctx_detach(struct uk_signal_files_ctx *ctx)
+{
+	struct uk_signal_file *file, *next;
+	unsigned long flags;
+
+	ukplat_spin_lock_irqsave(&sigfiles_lock, flags);
+	uk_list_for_each_entry_safe(file, next, &ctx->sigfiles, sigf_head) {
+		uk_list_del_init(&file->sigf_head);
+		file->ctx = NULL;
+	}
+	__atomic_store_n(&ctx->allmask, 0, __ATOMIC_RELEASE);
+	ukplat_spin_unlock_irqrestore(&sigfiles_lock, flags);
+}
+
+void uk_signal_files_ctx_notify(struct uk_signal_files_ctx *ctx, int signum)
+{
+	const struct uk_file *batch[8];
+	struct uk_signal_file *file;
+	uk_sigset_t mask;
+	unsigned long flags;
+	__u64 last, cursor = 0;
+	unsigned int i, count;
+
+	if (!uk_signal_files_ctx_is_set(ctx, signum))
+		return;
+
+	ukplat_spin_lock_irqsave(&sigfiles_lock, flags);
+	last = ctx->sequence;
+	ukplat_spin_unlock_irqrestore(&sigfiles_lock, flags);
+
+	do {
+		count = 0;
+		ukplat_spin_lock_irqsave(&sigfiles_lock, flags);
+		uk_list_for_each_entry(file, &ctx->sigfiles, sigf_head) {
+			if (file->sequence <= cursor)
+				continue;
+			if (file->sequence > last)
+				break;
+			cursor = file->sequence;
+			mask = __atomic_load_n(&file->mask, __ATOMIC_RELAXED);
+			if (!uk_sigismember(&mask, signum))
+				continue;
+			if (!uk_file_try_acquire(&file->f))
+				continue;
+			batch[count++] = &file->f;
+			if (count == ARRAY_SIZE(batch))
+				break;
+		}
+		ukplat_spin_unlock_irqrestore(&sigfiles_lock, flags);
+
+		for (i = 0; i < count; i++) {
+			uk_file_event_set(batch[i], UKFD_POLLIN);
+			uk_file_release(batch[i]);
+		}
+	} while (count == ARRAY_SIZE(batch));
+}
+
+static bool signal_file_watches(const struct uk_signal_file *sigf, int signum)
+{
+	uk_sigset_t mask = __atomic_load_n(&sigf->mask, __ATOMIC_ACQUIRE);
+
+	return uk_sigismember(&mask, signum);
+}
 
 /* Volume ID string used to identify signal files */
 static const char SIGNAL_VOLID[] = "signal_vol";
@@ -54,7 +147,7 @@ static uk_pollevent signal_file_poll(const struct uk_file *f, uk_pollevent mask)
 	pproc = uk_pprocess_current();
 
 	pprocess_signal_foreach(sn)
-		if (uk_sigismember(&sigf->mask, sn) &&
+		if (signal_file_watches(sigf, sn) &&
 		    (IS_PENDING(pthread->signal->sigqueue, sn) ||
 		     IS_PENDING(pproc->signal->sigqueue, sn)))
 			return UKFD_POLLIN;
@@ -147,7 +240,7 @@ static ssize_t signal_file_read(const struct uk_file *f,
 	iovi = 0;
 	cur = 0;
 	pprocess_signal_foreach(sn) {
-		if (!uk_sigismember(&sigf->mask, sn))
+		if (!signal_file_watches(sigf, sn))
 			continue;
 
 		/*
@@ -167,7 +260,7 @@ static ssize_t signal_file_read(const struct uk_file *f,
 			continue;
 
 		si_to_ssi(&sig->siginfo, &ssi);
-		uk_signal_free(pthread->_a, sig);
+		uk_signal_free(sig);
 		iovlen_wr += uk_iov_scatter(iov, iovcnt,
 					    (const char *)&ssi, sizeof(ssi),
 					    &iovi, &cur);
@@ -196,12 +289,22 @@ static const struct uk_file_ops signal_file_ops = {
 static void signal_file_release(const struct uk_file *f, int what)
 {
 	struct uk_signal_file *sigf;
+	struct uk_signal_files_ctx *ctx;
+	unsigned long flags;
 
-	if (what & UK_FILE_RELEASE_OBJ) {
-		sigf = uk_file_to_signal_file(f);
+	if (!(what & UK_FILE_RELEASE_OBJ))
+		return;
+
+	sigf = uk_file_to_signal_file(f);
+	ukplat_spin_lock_irqsave(&sigfiles_lock, flags);
+	ctx = sigf->ctx;
+	if (ctx) {
 		uk_list_del_init(&sigf->sigf_head);
-		uk_free(sigf->a, sigf);
+		sigf->ctx = NULL;
+		signal_files_update_mask(ctx);
 	}
+	ukplat_spin_unlock_irqrestore(&sigfiles_lock, flags);
+	uk_free(sigf->a, sigf);
 }
 
 const struct uk_file *signal_file_create(struct uk_alloc *a,
@@ -269,11 +372,9 @@ static int signalfd_create(const uk_sigset_t *mask, int flags)
 static int signalfd_set_mask(int fd, const uk_sigset_t *new_mask)
 {
 	struct uk_signal_file *sigf;
-	struct posix_process *pproc;
 	struct uk_ofile *of;
-
-	pproc = uk_pprocess_current();
-	UK_ASSERT(pproc);
+	uk_sigset_t mask;
+	unsigned long flags;
 
 	of = uk_fdtab_get(fd);
 	if (unlikely(!of))
@@ -286,12 +387,15 @@ static int signalfd_set_mask(int fd, const uk_sigset_t *new_mask)
 	 * signal file descriptor; these signals are silently ignored if
 	 * specified in mask.
 	 */
-	uk_sigcopyset(&sigf->mask, new_mask);
-	uk_sigdelset(&sigf->mask, SIGKILL);
-	uk_sigdelset(&sigf->mask, SIGSTOP);
+	mask = *new_mask;
+	uk_sigdelset(&mask, SIGKILL);
+	uk_sigdelset(&mask, SIGSTOP);
 
-	/* Make sure we don't miss any newly added signals */
-	uk_sigorset(&pproc->signal->sigfiles_ctx.allmask, &sigf->mask);
+	ukplat_spin_lock_irqsave(&sigfiles_lock, flags);
+	__atomic_store_n(&sigf->mask, mask, __ATOMIC_RELEASE);
+	if (sigf->ctx)
+		signal_files_update_mask(sigf->ctx);
+	ukplat_spin_unlock_irqrestore(&sigfiles_lock, flags);
 
 	uk_ofile_release(of);
 
