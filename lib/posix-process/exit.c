@@ -125,6 +125,7 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 	/* Raise event */
 	event_data.thread = pthread->thread;
 	event_data.tid = pthread->tid;
+	event_data.clone_aborted = pthread->clone_aborted;
 	pprocess_raise_ptexit_event(&event_data);
 
 	/* Wake up parent if it was blocking on vfork */

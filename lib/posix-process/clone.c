@@ -42,6 +42,7 @@
 #include <uk/arch/ctx.h>
 #include <uk/lcpu.h>
 #include <uk/plat/config.h>
+#include <uk/plat/common/sections.h>
 #include <uk/process.h>
 #include <uk/print.h>
 #include <uk/syscall.h>
@@ -130,7 +131,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	struct posix_thread *pthread;
 	struct uk_thread *child = NULL;
 	struct uk_thread *t;
-	struct uk_sched *s;
+	struct uk_sched *s, *target;
 	pid_t child_tid;
 	pid_t child_pid;
 	__u64 stack_size;
@@ -392,22 +393,37 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	clone_setup_child_ctx(execenv, child, (__uptr)stack);
 
-	uk_thread_set_runnable(child);
+	target = s;
+#if CONFIG_HAVE_SMP && CONFIG_ARCH_X86_64
+	if ((flags & CLONE_THREAD) && !(flags & CLONE_VFORK)) {
+		__uptr pc = uk_lcpu_regs_get(execenv->regs, PC);
 
-	/* Assign the child to the scheduler */
-	ret = uk_sched_thread_add(s, child);
+		if (pc >= __TEXT && pc < __ETEXT)
+			target = uk_sched_select_round_robin(s);
+	}
+#endif
+
+	/* Keep the remote child blocked until its TID stores commit. */
+	if (target == s)
+		uk_thread_set_runnable(child);
+
+	ret = uk_sched_thread_add(target, child);
 	if (unlikely(ret)) {
 		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
 			  child_tid, ret);
 		goto err_free_child;
 	}
 
-	/* Can't fail past this point, update user parameters */
 	if (flags & CLONE_CHILD_SETTID)
-		*((pid_t *)cl_args->child_tid) = child_tid;
+		__atomic_store_n((pid_t *)cl_args->child_tid, child_tid,
+				 __ATOMIC_RELEASE);
 
 	if (flags & CLONE_PARENT_SETTID)
-		*((pid_t *)cl_args->parent_tid) = child_tid;
+		__atomic_store_n((pid_t *)cl_args->parent_tid, child_tid,
+				 __ATOMIC_RELEASE);
+
+	if (target != s)
+		uk_thread_wake(child);
 
 	/* Set the return value depending on whether
 	 * a thread or a process is created.
@@ -435,7 +451,10 @@ out:
 	return ret;
 
 err_free_child:
-	/* also issues exit events */
+	/* Exit handlers must distinguish rollback from a published TID. */
+	pthread = uk_thread_uktls_var(child, pthread_self);
+	if (pthread)
+		pthread->clone_aborted = true;
 	uk_thread_release(child);
 err_out:
 	return ret;
