@@ -26,6 +26,7 @@
  *
  * Setting pthread to NULL signifies that the signal
  * targets the process.
+ * Return 1 when queued, 0 when coalesced, or a negative error.
  */
 static int pprocess_signal_enqueue(struct posix_process *pproc,
 				   struct posix_thread *pthread,
@@ -54,7 +55,13 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 		uk_list_add_tail(&sig->list_head,
 				 &pthread->signal->sigqueue.list_head[signum]);
-		SET_PENDING(pproc->signal->sigqueue, signum);
+		SET_PENDING(pthread->signal->sigqueue, signum);
+
+		/* SIGKILL ends the whole process, whichever thread returns
+		 * from a system call first.
+		 */
+		if (signum == SIGKILL)
+			SET_PENDING(pproc->signal->sigqueue, signum);
 	} else {
 		/* Standard signals can be queued once */
 		if (signum < SIGRTMIN && IS_PENDING(pproc->signal->sigqueue, signum))
@@ -70,7 +77,7 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 	pproc->signal->queued_count++;
 
-	return 0;
+	return 1;
 }
 
 struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
@@ -189,11 +196,11 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 		set_siginfo_kill(signum, &sig->siginfo);
 
 	rc = pprocess_signal_enqueue(proc, NULL, sig);
-	if (unlikely(rc)) {
-		/* issue a warning as this may be temporary */
-		uk_pr_warn("Could not queue signal\n");
+	if (rc <= 0) {
+		if (unlikely(rc < 0))
+			uk_pr_warn("Could not queue signal\n");
 		uk_signal_free(proc->_a, sig);
-		return -EAGAIN;
+		return rc;
 	}
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
@@ -231,6 +238,9 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	 *              calling process has permissions to signal.
 	 */
 	if (pid == -1) {
+		if (!signum)
+			return 0;
+
 		uk_pprocess_foreach(pproc) {
 			if (!signal_check_perm(pproc))
 				continue;
@@ -281,9 +291,14 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 	struct uk_signal *sig;
 	int rc;
 
+	if (signum && !IS_VALID(signum))
+		return -EINVAL;
+
 	pthread = tid2pthread(tid);
 	if (unlikely(!pthread))
 		return -EINVAL;
+	if (!signum)
+		return 0;
 
 	pproc = tid2pprocess(tid);
 	UK_ASSERT(pproc);
@@ -300,9 +315,9 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 		set_siginfo_kill(signum, &sig->siginfo);
 
 	rc = pprocess_signal_enqueue(pproc, pthread, sig);
-	if (unlikely(rc)) {
-		/* issue a warning as this may be temporary */
-		uk_pr_warn("Could not queue signal\n");
+	if (rc <= 0) {
+		if (unlikely(rc < 0))
+			uk_pr_warn("Could not queue signal\n");
 		uk_signal_free(pthread->_a, sig);
 		return rc;
 	}
@@ -415,6 +430,9 @@ void pprocess_signal_pdesc_free(struct posix_process *process)
 
 	pprocess_signal_sigaction_release(process->signal->sigaction);
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
+	uk_signal_files_ctx_detach(&process->signal->sigfiles_ctx);
+#endif
 	uk_free(process->_a, process->signal);
 }
 
