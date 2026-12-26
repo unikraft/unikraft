@@ -245,7 +245,8 @@ static __noreturn void idle_thread_fn(void *argp)
 #if CONFIG_HAVE_SMP
 		runnable = uk_sched_thread_gc(&c->sched) > 0;
 		ukarch_spin_lock(&c->sched.lock);
-		runnable = runnable || !UK_TAILQ_EMPTY(&c->run_queue);
+		runnable = runnable || !UK_TAILQ_EMPTY(&c->run_queue) ||
+			   !UK_TAILQ_EMPTY(&c->sched.exited_threads);
 		wake_up_time = c->idle_return_time;
 		ukarch_spin_unlock(&c->sched.lock);
 		if (runnable) {

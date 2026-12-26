@@ -208,6 +208,9 @@ int uk_sched_start(struct uk_sched *s)
 	uintptr_t tlsp;
 	uintptr_t auxsp;
 	int ret;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+#endif
 
 	UK_ASSERT(s);
 	UK_ASSERT(s->sched_start);
@@ -240,7 +243,13 @@ int uk_sched_start(struct uk_sched *s)
 	uk_pcpuvar_current_set(__uk_sched_thread_current, main_thread);
 
 	/* Add main to the scheduler's thread list */
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(s, flags);
+#endif
 	UK_TAILQ_INSERT_TAIL(&s->thread_list, main_thread, thread_list);
+#if CONFIG_HAVE_SMP
+	uk_sched_unlock_irqrestore(s, flags);
+#endif
 
 	/* Enable scheduler, like time slicing, etc. and notify that `s`
 	 * has an (already) scheduled thread
@@ -257,6 +266,11 @@ int uk_sched_start(struct uk_sched *s)
 	return 0;
 
 err_unset_thread_current:
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(s, flags);
+	UK_TAILQ_REMOVE(&s->thread_list, main_thread, thread_list);
+	uk_sched_unlock_irqrestore(s, flags);
+#endif
 	uk_pcpuvar_current_set(__uk_sched_thread_current, NULL);
 	uk_thread_release(main_thread);
 err_out:
@@ -265,12 +279,28 @@ err_out:
 
 unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 {
-	struct uk_thread *thread, *tmp;
+	struct uk_thread *thread;
 	unsigned int num = 0;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
 
-	/* Cleanup finished threads */
+	UK_ASSERT(uk_sched_current() == sched);
+
+	for (;;) {
+		uk_sched_lock_irqsave(sched, flags);
+		thread = UK_TAILQ_FIRST(&sched->exited_threads);
+		if (thread)
+			UK_TAILQ_REMOVE(&sched->exited_threads, thread,
+					thread_list);
+		uk_sched_unlock_irqrestore(sched, flags);
+		if (!thread)
+			break;
+#else /* !CONFIG_HAVE_SMP */
+	struct uk_thread *tmp;
+
 	UK_TAILQ_FOREACH_SAFE(thread, &sched->exited_threads,
 			      thread_list, tmp) {
+#endif /* !CONFIG_HAVE_SMP */
 		UK_ASSERT(thread != uk_thread_current());
 		UK_ASSERT(uk_thread_is_exited(thread));
 
@@ -278,7 +308,9 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 			    sched, thread,
 			    thread->name ? thread->name : "<unnamed>");
 
+#if !CONFIG_HAVE_SMP
 		UK_TAILQ_REMOVE(&sched->exited_threads, thread, thread_list);
+#endif
 		if (thread->_gc_fn)
 			thread->_gc_fn(thread,  thread->_gc_argp);
 		uk_thread_release(thread);
@@ -291,6 +323,9 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+#endif
 
 	UK_ASSERT(thread);
 	 /* NOTE: The following assertion can also fail on a double-termination.
@@ -320,8 +355,14 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		uk_pr_debug("%p: thread %p (%s) on gc list\n",
 			    sched, thread, thread->name ?
 					   thread->name : "<unnamed>");
+#if CONFIG_HAVE_SMP
+		uk_sched_lock_irqsave(sched, flags);
+#endif
 		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
 				     thread_list);
+#if CONFIG_HAVE_SMP
+		uk_sched_unlock_irqrestore(sched, flags);
+#endif
 
 		/* leave this thread */
 		sched->yield(sched); /* we won't return */
@@ -429,6 +470,9 @@ UK_SYSCALL_R_DEFINE(int, sched_yield)
 void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 {
 	struct uk_thread *t, *tmp;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+#endif
 
 	if (uk_sched_current() == s) {
 		/* Let the scheduler update the thread execution time
@@ -437,6 +481,9 @@ void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 		uk_sched_yield();
 	}
 
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(s, flags);
+#endif
 	uk_printk(klvl, "sched %p:\n", s);
 	uk_sched_foreach_thread_safe(s, t, tmp) {
 		uk_printk(klvl,
@@ -453,6 +500,9 @@ void uk_sched_dumpk_threads(int klvl, struct uk_sched *s)
 			  (t->flags & UK_THREADF_AUXSP)    ? 'A' : '-',
 			  (t->flags & UK_THREADF_UKTLS)    ? 'T' : '-');
 	}
+#if CONFIG_HAVE_SMP
+	uk_sched_unlock_irqrestore(s, flags);
+#endif
 }
 
 UK_SYSCALL_R_DEFINE(int, sched_getaffinity, int, pid, long, cpusetsize,
