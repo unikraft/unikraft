@@ -246,9 +246,11 @@ static void gicv3_sgi_gen(__u8 sgintid, __u64 cpuid)
 	}
 	sgi_register |= 1U << (aff0 % 16);
 
-	/* Generate interrupt */
 	dist_lock(gicv3_drv);
+	/* Complete prior stores before the SGI system-register write. */
+	uk_arch_arm64_dsb(ishst);
 	UK_ARCH_ARM64_SYSREG_WRITE64(ICC_SGI1R_EL1, sgi_register);
+	uk_arch_arm64_isb();
 	dist_unlock(gicv3_drv);
 }
 

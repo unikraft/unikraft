@@ -170,6 +170,9 @@ static void gicv2_sgi_gen(__u32 sgintid, enum sgi_filter targetfilter,
 	/* Set SGI INITID field */
 	val |= sgintid;
 
+	/* Order prior stores before the SGI-generating MMIO write. */
+	uk_arch_arm64_dmb(ishst);
+
 	/* Generate SGI */
 	dist_lock(gicv2_drv);
 	write_gicd32(GICD_SGIR, val);
