@@ -213,6 +213,14 @@ int uk_lcpu_init(struct uk_lcpu *this_lcpu);
 int uk_lcpu_mp_init(unsigned long run_irq, unsigned long wakeup_irq);
 
 /**
+ * Finishes the start of the current CPU and waits for interrupts and for calls
+ * of uk_lcpu_run(). The CPU keeps using its current stack. An own entry
+ * function can set up TLS and an auxiliary stack before it calls this function.
+ * Must be called after uk_lcpu_init() and with interrupts disabled.
+ */
+void __noreturn uk_lcpu_idle(void);
+
+/**
  * Default entry function for secondary logical CPUs. Calls uk_lcpu_init() and
  * if the logical CPU's startup arguments supply an entry function, the
  * original stack pointer is restored and execution continues in the
