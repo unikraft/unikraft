@@ -731,8 +731,10 @@ long uk_syscall6(long nr, long arg1, long arg2, long arg3,
 /* Raw system call, returns negative codes on errors */
 long uk_syscall_r(long nr, ...);
 long uk_vsyscall_r(long nr, va_list arg);
+/* Dispatch a syscall from a saved Linux register frame. */
 long uk_syscall6_r_e(struct ukarch_execenv *execenv);
 long uk_syscall6_do_e(struct ukarch_execenv *execenv);
+/* Dispatch a syscall using the C ABI. Clone and vfork require a saved frame. */
 long uk_syscall6_r(long nr, long arg1, long arg2, long arg3,
 		   long arg4, long arg5, long arg6);
 

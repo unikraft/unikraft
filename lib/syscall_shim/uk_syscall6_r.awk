@@ -1,13 +1,10 @@
 BEGIN {
-	max_args = 6
 	print "/* Auto generated file. DO NOT EDIT */\n\n"
 
 	print "#include <uk/print.h>"
 	print "#include <uk/syscall.h>"
 	print "#include <uk/bits/syscall_linuxabi.h>\n"
 
-	print "UK_SYSCALL_EXECENV_PROLOGUE_DEFINE(uk_syscall6_r, uk_syscall6_r_e,"
-	print "\t\t\t\t14, long, nr, long, arg1, long, arg2, long, arg3, long, arg4, long, arg5, long, arg6)";
 	print "\nlong __used uk_syscall6_r_e(struct ukarch_execenv *execenv)"
 	print "{"
 	print "\tlong ret;"
@@ -20,6 +17,11 @@ BEGIN {
 	uk_syscall_r = "uk_syscall_r_" name
 	uk_syscall_r_e = "uk_syscall_r_e_" name
 	args_nr = $2 + 0
+	# These two calls need the return context of the original caller.
+	if ($2 !~ /e$/ || (name != "clone" && name != "vfork")) {
+		c_names[++c_count] = name
+		c_args[c_count] = args_nr
+	}
 	printf "\n#ifdef HAVE_uk_syscall_%s\n", name;
 	printf "\tcase %s:\n", sys_name;
 	printf "\n#ifdef HAVE_uk_syscall_e_%s\n", name;
@@ -43,5 +45,30 @@ END {
 	printf "\t}\n"
 	printf "\treturn ret;\n"
 	printf "}\n"
-	printf "\n"
+
+	print "\nlong uk_syscall6_r(long nr, long arg1 __maybe_unused,"
+	print "\t\t   long arg2 __maybe_unused, long arg3 __maybe_unused,"
+	print "\t\t   long arg4 __maybe_unused, long arg5 __maybe_unused,"
+	print "\t\t   long arg6 __maybe_unused)"
+	print "{"
+	print "\tswitch (nr) {"
+	for (i = 1; i <= c_count; i++) {
+		name = c_names[i]
+		args_nr = c_args[i]
+		printf "#ifdef HAVE_uk_syscall_%s\n", name
+		printf "\tcase SYS_%s:\n", name
+		printf "\t\treturn uk_syscall_r_%s(", name
+		for (arg = 1; arg < args_nr; arg++)
+			printf "arg%d, ", arg
+		if (args_nr > 0)
+			printf "arg%d", args_nr
+		print ");"
+		printf "#endif /* HAVE_uk_syscall_%s */\n", name
+	}
+	print "\tdefault:"
+	print "\t\tuk_pr_debug(\"syscall \\\"%s\\\" is not available\\n\","
+	print "\t\t\t    uk_syscall_name(nr));"
+	print "\t\treturn -ENOSYS;"
+	print "\t}"
+	print "}"
 }

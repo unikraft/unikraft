@@ -5,6 +5,12 @@ menuconfig LIBSYSCALL_SHIM
 	select LIBUKLCPU
 
 if LIBSYSCALL_SHIM
+	config LIBSYSCALL_SHIM_TEST
+		bool "Enable unit tests"
+		default n
+		select LIBUKTEST
+		select LIBPOSIX_SYSINFO
+
 	# Hidden configuration option that can be set by libc's in order to
 	# switch off the generation of libc-style wrapper symbols
 	config LIBSYSCALL_SHIM_NOWRAPPER
