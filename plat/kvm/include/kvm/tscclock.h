@@ -41,6 +41,7 @@ __u64 tscclock_monotonic(void);
 __u64 tscclock_epochoffset(void);
 
 #if CONFIG_HAVE_SMP
+unsigned int tscclock_irq(void);
 __isr void tscclock_timer_irq(void);
 #endif
 
