@@ -58,6 +58,9 @@
 
 struct uk_allocregion {
 	struct uk_alloc a;
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+#endif
 	void *heap_pos;
 	void *heap_base;
 };
@@ -68,13 +71,21 @@ struct uk_allocregion *ukalloc2allocregion(struct uk_alloc *a)
 	return __containerof(a, struct uk_allocregion, a);
 }
 
+static inline size_t allocregion_remaining(const struct uk_allocregion *ar)
+{
+	return (uintptr_t)ar->heap_pos - (uintptr_t)ar->heap_base;
+}
+
 static void *allocregion_do_bump(struct uk_allocregion *ar, size_t size,
 				 size_t align)
 {
+	unsigned long irqf;
+	void *ptr = NULL;
 	uintptr_t pos;
 
-	if (unlikely(uk_allocregion_availmem(ar) < size))
-		goto err_enomem;
+	uk_alloc_smp_lock(&ar->lock, irqf);
+	if (unlikely(allocregion_remaining(ar) < size))
+		goto out;
 
 	/* return aligned pointers: this is a requirement for some
 	 * embedded systems archs, and more generally good for performance
@@ -83,15 +94,15 @@ static void *allocregion_do_bump(struct uk_allocregion *ar, size_t size,
 
 	/* The alignment can move the start below the region */
 	if (unlikely(pos < (uintptr_t)ar->heap_base))
-		goto err_enomem;
+		goto out;
 
-	ar->heap_pos = (void *)pos;
-	uk_alloc_stats_count_alloc(&ar->a, ar->heap_pos, size);
-	return ar->heap_pos;
+	ptr = (void *)pos;
+	ar->heap_pos = ptr;
 
-err_enomem:
-	uk_alloc_stats_count_enomem(&ar->a, size);
-	return NULL;
+out:
+	uk_alloc_stats_count_alloc(&ar->a, ptr, size);
+	uk_alloc_smp_unlock(&ar->lock, irqf);
+	return ptr;
 }
 
 void *uk_allocregion_bump(struct uk_allocregion *ar, size_t size)
@@ -147,8 +158,14 @@ static void allocregion_free(struct uk_alloc *a __maybe_unused,
  */
 size_t uk_allocregion_availmem(const struct uk_allocregion *ar)
 {
+	unsigned long irqf;
+	size_t remaining;
+
 	UK_ASSERT(ar);
-	return (uintptr_t)ar->heap_pos - (uintptr_t)ar->heap_base;
+	uk_alloc_smp_lock((__spinlock *)&ar->lock, irqf);
+	remaining = allocregion_remaining(ar);
+	uk_alloc_smp_unlock((__spinlock *)&ar->lock, irqf);
+	return remaining;
 }
 
 struct uk_alloc *uk_allocregion2ukalloc(const struct uk_allocregion *ar)
@@ -193,6 +210,7 @@ struct uk_allocregion *uk_allocregion_init(void *base, size_t len)
 
 	ar->heap_pos  = (void *)((uintptr_t)base + len);
 	ar->heap_base = (void *)((uintptr_t)base + sizeof(*ar));
+	uk_alloc_smp_lock_init(&ar->lock);
 
 	/* use exclusively "compat" wrappers for calloc, realloc, memalign,
 	 * palloc and pfree as those do not add additional metadata.
