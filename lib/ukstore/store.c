@@ -87,13 +87,13 @@ static __spinlock dynamic_heads_lock = UK_SPINLOCK_INITIALIZER();
 		new_object_entry = object->a->malloc(object->a,		\
 					sizeof(*new_object_entry));	\
 		if (!new_object_entry)					\
-			return ERR2PTR(ENOMEM);				\
+			return ERR2PTR(-ENOMEM);			\
 									\
 		new_object_entry->entry.name = object->a->malloc(	\
 			object->a, sizeof(*name) * (strlen(name) + 1));	\
 		if (!new_object_entry->entry.name) {			\
 			object->a->free(object->a, new_object_entry);	\
-			return ERR2PTR(ENOMEM);				\
+			return ERR2PTR(-ENOMEM);			\
 		}							\
 		strcpy(new_object_entry->entry.name, name);		\
 		new_object_entry->entry.id = entry_id;			\
@@ -161,28 +161,26 @@ static void release_entry(const struct uk_store_entry *entry)
 static void free_object(struct uk_store_object *object)
 {
 	struct uk_store_object_entry *iter, *sec;
-	const struct uk_store_entry *entry;
+	struct uk_alloc *a = object->a;
 
-	object->a->free(object->a, object->name);
-
+	/* The entries take the allocator from their object */
 	uk_list_for_each_entry_safe(iter, sec,
-				&object->entry_head, list_head) {
-		uk_list_del(&iter->list_head);
-		iter->object = NULL;
-		entry = &iter->entry;
-		release_entry(entry);
-	}
+				&object->entry_head, list_head)
+		release_entry(&iter->entry);
+
+	a->free(a, object->name);
+	a->free(a, object);
 }
 
 static struct uk_store_object *get_obj_by_id(unsigned int lib_id, __u64 obj_id)
 {
-	struct uk_store_object *obj = NULL;
+	struct uk_store_object *obj;
 
 	uk_list_for_each_entry(obj, &dynamic_heads[lib_id], object_head)
 		if (obj->id == obj_id)
-			break;
+			return obj;
 
-	return obj;
+	return NULL;
 }
 
 struct uk_store_object *
@@ -197,12 +195,12 @@ uk_store_obj_alloc(struct uk_alloc *a, __u64 id, const char *name,
 
 	new_object = a->malloc(a, sizeof(*new_object));
 	if (!new_object)
-		return ERR2PTR(ENOMEM);
+		return ERR2PTR(-ENOMEM);
 
 	new_object->name = a->malloc(a, sizeof(*name) * (strlen(name) + 1));
 	if (!new_object->name) {
 		a->free(a, new_object);
-		return ERR2PTR(ENOMEM);
+		return ERR2PTR(-ENOMEM);
 	}
 
 	strcpy(new_object->name, name);
@@ -220,79 +218,85 @@ uk_store_obj_alloc(struct uk_alloc *a, __u64 id, const char *name,
 		e = entries[i];
 		switch (e->type) {
 		case UK_STORE_ENTRY_TYPE(s8):
-			_uk_store_create_dynamic_entry_s8(new_object,
-							  e->id,
-							  e->name,
-							  e->get.s8,
-							  e->set.s8);
+			e = _uk_store_create_dynamic_entry_s8(new_object,
+							      e->id,
+							      e->name,
+							      e->get.s8,
+							      e->set.s8);
 			break;
 		case UK_STORE_ENTRY_TYPE(u8):
-			_uk_store_create_dynamic_entry_u8(new_object,
-							  e->id,
-							  e->name,
-							  e->get.u8,
-							  e->set.u8);
+			e = _uk_store_create_dynamic_entry_u8(new_object,
+							      e->id,
+							      e->name,
+							      e->get.u8,
+							      e->set.u8);
 			break;
 		case UK_STORE_ENTRY_TYPE(s16):
-			_uk_store_create_dynamic_entry_s16(new_object,
-							   e->id,
-							   e->name,
-							   e->get.s16,
-							   e->set.s16);
+			e = _uk_store_create_dynamic_entry_s16(new_object,
+							       e->id,
+							       e->name,
+							       e->get.s16,
+							       e->set.s16);
 			break;
 		case UK_STORE_ENTRY_TYPE(u16):
-			_uk_store_create_dynamic_entry_u16(new_object,
-							   e->id,
-							   e->name,
-							   e->get.u16,
-							   e->set.u16);
+			e = _uk_store_create_dynamic_entry_u16(new_object,
+							       e->id,
+							       e->name,
+							       e->get.u16,
+							       e->set.u16);
 			break;
 		case UK_STORE_ENTRY_TYPE(s32):
-			_uk_store_create_dynamic_entry_s32(new_object,
-							   e->id,
-							   e->name,
-							   e->get.s32,
-							   e->set.s32);
+			e = _uk_store_create_dynamic_entry_s32(new_object,
+							       e->id,
+							       e->name,
+							       e->get.s32,
+							       e->set.s32);
 			break;
 		case UK_STORE_ENTRY_TYPE(u32):
-			_uk_store_create_dynamic_entry_u32(new_object,
-							   e->id,
-							   e->name,
-							   e->get.u32,
-							   e->set.u32);
+			e = _uk_store_create_dynamic_entry_u32(new_object,
+							       e->id,
+							       e->name,
+							       e->get.u32,
+							       e->set.u32);
 			break;
 		case UK_STORE_ENTRY_TYPE(s64):
-			_uk_store_create_dynamic_entry_s64(new_object,
-							   e->id,
-							   e->name,
-							   e->get.s64,
-							   e->set.s64);
+			e = _uk_store_create_dynamic_entry_s64(new_object,
+							       e->id,
+							       e->name,
+							       e->get.s64,
+							       e->set.s64);
 			break;
 		case UK_STORE_ENTRY_TYPE(u64):
-			_uk_store_create_dynamic_entry_u64(new_object,
-							   e->id,
-							   e->name,
-							   e->get.u64,
-							   e->set.u64);
+			e = _uk_store_create_dynamic_entry_u64(new_object,
+							       e->id,
+							       e->name,
+							       e->get.u64,
+							       e->set.u64);
 			break;
 
 		case UK_STORE_ENTRY_TYPE(uptr):
-			_uk_store_create_dynamic_entry_uptr(new_object,
-							    e->id,
-							    e->name,
-							    e->get.uptr,
-							    e->set.uptr);
+			e = _uk_store_create_dynamic_entry_uptr(new_object,
+								e->id,
+								e->name,
+								e->get.uptr,
+								e->set.uptr);
 			break;
 		case UK_STORE_ENTRY_TYPE(charp):
-			_uk_store_create_dynamic_entry_charp(new_object,
-							     e->id,
-							     e->name,
-							     e->get.charp,
-							     e->set.charp);
+			e = _uk_store_create_dynamic_entry_charp(new_object,
+								 e->id,
+								 e->name,
+								 e->get.charp,
+								 e->set.charp);
 			break;
 		default:
-			return ERR2PTR(EINVAL);
+			e = ERR2PTR(-EINVAL);
+			break;
 		};
+
+		if (unlikely(PTRISERR(e))) {
+			free_object(new_object);
+			return ERR2PTR(PTR2ERR(e));
+		}
 	}
 
 	return new_object;
@@ -376,16 +380,13 @@ const struct uk_store_entry *uk_store_static_entry_get(__u16 libid,
 const struct uk_store_entry *
 uk_store_obj_entry_get(struct uk_store_object *object, __u64 entry_id)
 {
-	struct uk_store_object_entry *res = NULL;
+	struct uk_store_object_entry *res;
 
 	UK_ASSERT(object);
 
 	uk_list_for_each_entry(res, &object->entry_head, list_head)
 		if (res->entry.id == entry_id)
-			break;
-
-	if (res)
-		return &res->entry;
+			return &res->entry;
 
 	return NULL;
 }

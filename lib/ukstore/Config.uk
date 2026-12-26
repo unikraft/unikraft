@@ -1,7 +1,16 @@
-config LIBUKSTORE
+menuconfig LIBUKSTORE
 	bool "ukstore: Run-time configuring and monitoring"
 	select LIBNOLIBC if !HAVE_LIBC
 	select LIBUKDEBUG
 	select LIBUKLIBID
 	select LIBUKLOCK
 	default n
+
+if LIBUKSTORE
+
+config LIBUKSTORE_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
+endif
