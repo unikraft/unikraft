@@ -6,6 +6,7 @@
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 #include <uk/alloc.h>
+#include <uk/syscall.h>
 
 #include "../signal/signal.h"
 #endif
@@ -79,6 +80,51 @@ UK_TESTCASE(posix_process, coalesce_standard_signal)
 	UK_TEST_EXPECT_SNUM_EQ(probe.frees, 1);
 	pprocess_signal_pdesc_free(&process);
 }
+
+#if CONFIG_LIBSYSCALL_SHIM
+UK_TESTCASE(posix_process, thread_signal_pending)
+{
+	struct posix_thread *thread = tid2pthread(UK_PID_INIT);
+	struct posix_process *process;
+	struct uk_signal *sig;
+	unsigned int queued;
+	long rc;
+
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		return;
+	process = thread->process;
+	queued = process->signal->queued_count;
+
+	rc = uk_syscall_do_tkill(thread->tid, SIGUSR1);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT(IS_PENDING(thread->signal->sigqueue, SIGUSR1));
+	UK_TEST_EXPECT(!IS_PENDING(process->signal->sigqueue, SIGUSR1));
+	sig = pprocess_signal_dequeue(process, thread, SIGUSR1);
+	UK_TEST_EXPECT_NOT_NULL(sig);
+	if (sig)
+		uk_signal_free(thread->_a, sig);
+
+	/* The process must still accept the same signal */
+	rc = pprocess_signal_send(process, SIGUSR1, NULL);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued + 1);
+	sig = pprocess_signal_dequeue(process, NULL, SIGUSR1);
+	if (sig)
+		uk_signal_free(process->_a, sig);
+	RESET_PENDING(process->signal->sigqueue, SIGUSR1);
+
+	/* SIGKILL must be visible to every thread of the process */
+	rc = uk_syscall_do_tkill(thread->tid, SIGKILL);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT(IS_PENDING(process->signal->sigqueue, SIGKILL));
+	sig = pprocess_signal_dequeue(process, thread, SIGKILL);
+	if (sig)
+		uk_signal_free(thread->_a, sig);
+	RESET_PENDING(process->signal->sigqueue, SIGKILL);
+	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued);
+}
+#endif /* CONFIG_LIBSYSCALL_SHIM */
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 UK_TESTCASE(posix_process, detach_signal_file_from_released_process)
