@@ -26,6 +26,7 @@
  *
  * Setting pthread to NULL signifies that the signal
  * targets the process.
+ * Return 1 when queued, 0 when coalesced, or a negative error.
  */
 static int pprocess_signal_enqueue(struct posix_process *pproc,
 				   struct posix_thread *pthread,
@@ -70,7 +71,7 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 	pproc->signal->queued_count++;
 
-	return 0;
+	return 1;
 }
 
 struct uk_signal *pprocess_signal_dequeue(struct posix_process *pproc,
@@ -189,11 +190,11 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 		set_siginfo_kill(signum, &sig->siginfo);
 
 	rc = pprocess_signal_enqueue(proc, NULL, sig);
-	if (unlikely(rc)) {
-		/* issue a warning as this may be temporary */
-		uk_pr_warn("Could not queue signal\n");
+	if (rc <= 0) {
+		if (unlikely(rc < 0))
+			uk_pr_warn("Could not queue signal\n");
 		uk_signal_free(proc->_a, sig);
-		return -EAGAIN;
+		return rc;
 	}
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
@@ -300,9 +301,9 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 		set_siginfo_kill(signum, &sig->siginfo);
 
 	rc = pprocess_signal_enqueue(pproc, pthread, sig);
-	if (unlikely(rc)) {
-		/* issue a warning as this may be temporary */
-		uk_pr_warn("Could not queue signal\n");
+	if (rc <= 0) {
+		if (unlikely(rc < 0))
+			uk_pr_warn("Could not queue signal\n");
 		uk_signal_free(pthread->_a, sig);
 		return rc;
 	}
