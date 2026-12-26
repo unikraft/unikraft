@@ -69,15 +69,8 @@ switch_ctx:
  */
 static int pprocess_cleanup(struct posix_process *pprocess)
 {
-	struct posix_thread *pt, *ptn;
-
-	/* Kill all threads of this process except current */
-	uk_pprocess_foreach_pthread(pprocess, pt, ptn) {
-		if (pt->thread == uk_thread_current())
-			continue;
-		pprocess_exit_pthread(pt, POSIX_THREAD_EXITED, 0);
-	}
-
+	pprocess_terminate_threads(pprocess, uk_thread_current(),
+				   POSIX_THREAD_EXITED);
 	return 0;
 }
 

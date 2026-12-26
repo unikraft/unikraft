@@ -127,8 +127,9 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 {
 	struct posix_process_clone_event_data clone_event;
 	struct posix_process *child_process __maybe_unused;
-	struct posix_process *pprocess;
+	struct posix_process *pprocess = NULL;
 	struct posix_thread *pthread;
+	bool clone_started = false;
 	struct uk_thread *child = NULL;
 	struct uk_thread *t;
 	struct uk_sched *s, *target;
@@ -248,6 +249,13 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		}
 	}
 
+	pprocess = uk_pprocess_current();
+	UK_ASSERT(pprocess);
+	ret = pprocess_clone_begin(pprocess);
+	if (ret < 0)
+		goto err_out;
+	clone_started = true;
+
 	if ((flags & CLONE_SETTLS)
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	    && (uk_lcpu_sysctx_get(execenv->sysctx, TLSP) == 0x0)
@@ -341,9 +349,6 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		    (void *) child->tlsp,
 		    (child->tlsp != child->uktlsp) ? "custom" : "Unikraft");
 
-	pprocess = uk_pprocess_current();
-	UK_ASSERT(pprocess);
-
 	if (cl_args->flags & CLONE_THREAD) {
 		pthread = pprocess_create_pthread(pprocess, child);
 		if (unlikely(PTRISERR(pthread))) {
@@ -370,6 +375,9 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		goto err_free_child;
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 	}
+	pthread = uk_thread_uktls_var(child, pthread_self);
+	pthread->vfork = !!(flags & CLONE_VFORK);
+
 	child_tid = ukthread2tid(child);
 	child_pid = ukthread2pid(child);
 
@@ -424,6 +432,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	if (target != s)
 		uk_thread_wake(child);
+	pprocess_clone_end(pprocess);
 
 	/* Set the return value depending on whether
 	 * a thread or a process is created.
@@ -457,6 +466,8 @@ err_free_child:
 		pthread->clone_aborted = true;
 	uk_thread_release(child);
 err_out:
+	if (clone_started)
+		pprocess_clone_end(pprocess);
 	return ret;
 }
 
