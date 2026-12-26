@@ -55,7 +55,13 @@ static int pprocess_signal_enqueue(struct posix_process *pproc,
 
 		uk_list_add_tail(&sig->list_head,
 				 &pthread->signal->sigqueue.list_head[signum]);
-		SET_PENDING(pproc->signal->sigqueue, signum);
+		SET_PENDING(pthread->signal->sigqueue, signum);
+
+		/* SIGKILL ends the whole process, whichever thread returns
+		 * from a system call first.
+		 */
+		if (signum == SIGKILL)
+			SET_PENDING(pproc->signal->sigqueue, signum);
 	} else {
 		/* Standard signals can be queued once */
 		if (signum < SIGRTMIN && IS_PENDING(pproc->signal->sigqueue, signum))
