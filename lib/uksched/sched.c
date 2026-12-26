@@ -41,9 +41,11 @@
 #include <uk/alloc.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
+#include <uk/sched_impl.h>
 #include <uk/syscall.h>
 #include <uk/wait.h>
 #include <uk/pcpuvar.h>
+#include "thread_state.h"
 
 struct uk_sched *uk_sched_head;
 
@@ -371,16 +373,21 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 	UK_ASSERT(t);
 	UK_ASSERT(!t->sched);
 
-	flags = uk_lcpu_save_irqf();
+	uk_sched_lock_irqsave(s, flags);
 
 	rc = s->thread_add(s, t);
 	if (rc < 0)
 		goto out;
 
+#if CONFIG_HAVE_SMP
+	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
+	__atomic_store_n(&t->sched, s, __ATOMIC_RELEASE);
+#else
 	t->sched = s;
 	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
+#endif
 out:
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_unlock_irqrestore(s, flags);
 	return rc;
 }
 
@@ -393,10 +400,22 @@ int uk_sched_thread_remove(struct uk_thread *t)
 	UK_ASSERT(t->sched);
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_HAVE_SMP
+	s = _uk_thread_lock_sched(t);
+	if (unlikely(!s)) {
+		uk_lcpu_restore_irqf(flags);
+		return -ENOENT;
+	}
+	s->thread_remove(s, t);
+	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
+	__atomic_store_n(&t->sched, NULL, __ATOMIC_RELEASE);
+	ukarch_spin_unlock(&s->lock);
+#else /* !CONFIG_HAVE_SMP */
 	s = t->sched;
 	s->thread_remove(s, t);
 	t->sched = NULL;
 	UK_TAILQ_REMOVE(&s->thread_list, t, thread_list);
+#endif /* !CONFIG_HAVE_SMP */
 	uk_lcpu_restore_irqf(flags);
 	return 0;
 }

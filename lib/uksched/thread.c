@@ -1040,16 +1040,31 @@ void uk_thread_release(struct uk_thread *t)
 void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 {
 	unsigned long flags;
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s;
+#endif
 
 	UK_ASSERT(thread);
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_HAVE_SMP
+	s = _uk_thread_lock_sched(thread);
+	if (!uk_thread_is_exited(thread)) {
+		thread->wakeup_time = until;
+		uk_thread_set_blocked(thread);
+		if (s)
+			uk_sched_thread_blocked(thread);
+	}
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+#else /* !CONFIG_HAVE_SMP */
 	thread->wakeup_time = until;
 	if (uk_thread_is_runnable(thread)) {
 		uk_thread_set_blocked(thread);
 		if (thread->sched)
 			uk_sched_thread_blocked(thread);
 	}
+#endif /* !CONFIG_HAVE_SMP */
 	uk_lcpu_restore_irqf(flags);
 }
 
