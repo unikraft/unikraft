@@ -124,6 +124,29 @@ UK_TESTCASE(posix_process, thread_signal_pending)
 	RESET_PENDING(process->signal->sigqueue, SIGKILL);
 	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued);
 }
+
+UK_TESTCASE(posix_process, signal_zero_preserves_queue)
+{
+	struct posix_thread *thread = tid2pthread(UK_PID_INIT);
+	struct uk_signal_pdesc *state;
+	unsigned int queued;
+	long rc;
+
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		return;
+	state = thread->process->signal;
+	queued = state->queued_count;
+	rc = uk_syscall_do_tkill(thread->tid, 0);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	rc = uk_syscall_do_tkill(thread->tid, SIGRTMAX + 1);
+	UK_TEST_EXPECT_SNUM_EQ(rc, -EINVAL);
+	rc = uk_syscall_do_kill(0, 0);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	rc = uk_syscall_do_kill(-1, 0);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ(state->queued_count, queued);
+}
 #endif /* CONFIG_LIBSYSCALL_SHIM */
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD

@@ -238,6 +238,9 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 	 *              calling process has permissions to signal.
 	 */
 	if (pid == -1) {
+		if (!signum)
+			return 0;
+
 		uk_pprocess_foreach(pproc) {
 			if (!signal_check_perm(pproc))
 				continue;
@@ -288,9 +291,14 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 	struct uk_signal *sig;
 	int rc;
 
+	if (signum && !IS_VALID(signum))
+		return -EINVAL;
+
 	pthread = tid2pthread(tid);
 	if (unlikely(!pthread))
 		return -EINVAL;
+	if (!signum)
+		return 0;
 
 	pproc = tid2pprocess(tid);
 	UK_ASSERT(pproc);
