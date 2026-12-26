@@ -47,7 +47,6 @@
 
 #include <linux/futex.h>
 #include <uk/syscall.h>
-#include <uk/arch.h>
 #include <uk/atomic.h>
 #include <uk/thread.h>
 #include <uk/list.h>
@@ -59,7 +58,6 @@
 #include <uk/print.h>
 #include <uk/plat/spinlock.h>
 #include <uk/lcpu.h>
-#include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #if CONFIG_LIBPOSIX_FUTEX_TEST
 #include <uk/alloc.h>
@@ -410,8 +408,7 @@ static int pthread_exit_handler(void *arg)
 		return 0;
 
 #if CONFIG_HAVE_SMP
-	if (child == uk_thread_current() && child->auxsp &&
-	    !SP_IN_AUXSP(uk_arch_read_sp(), child->auxsp)) {
+	if (child != uk_thread_current() || child->auxsp) {
 		uk_thread_set_leave_fn(child, futex_clear_child_tid, clear_ref);
 		return 0;
 	}

@@ -511,9 +511,11 @@ static void __noreturn sched_thread_leave(struct uk_thread *thread)
 static void __noreturn sched_thread_leave_aux(__u64 arg)
 {
 	struct uk_thread *thread = (struct uk_thread *)arg;
+	uk_thread_leave_t fn = thread->_leave_fn;
 
 	uk_lcpu_tlsp_set(0);
-	thread->_leave_fn(thread->_leave_arg);
+	thread->_leave_fn = NULL;
+	fn(thread->_leave_arg);
 	sched_thread_leave(thread);
 }
 #endif /* CONFIG_HAVE_SMP */
@@ -601,8 +603,8 @@ static void sched_thread_terminate(struct uk_thread *thread,
 			struct ukarch_auxspcb *auxspcb;
 			__uptr sp;
 
-			UK_ASSERT(!SP_IN_AUXSP(uk_arch_read_sp(),
-					       thread->auxsp));
+			if (SP_IN_AUXSP(uk_arch_read_sp(), thread->auxsp))
+				sched_thread_leave_aux((__uptr)thread);
 			auxspcb = ukarch_auxsp_get_cb(thread->auxsp);
 			sp = ukarch_auxspcb_get_curr_fp(auxspcb);
 			uk_arch_jump_to_with_arg(sp,

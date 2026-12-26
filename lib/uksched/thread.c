@@ -1072,6 +1072,10 @@ void uk_thread_release(struct uk_thread *t)
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	struct uk_vas *vas_ref;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+#if CONFIG_HAVE_SMP
+	uk_thread_leave_t leave_fn;
+	void *leave_arg;
+#endif
 
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
@@ -1098,6 +1102,10 @@ void uk_thread_release(struct uk_thread *t)
 	auxstack = t->_mem.auxstack;
 	tls_a = t->_mem.uktls_a;
 	tls = t->_mem.uktls;
+#if CONFIG_HAVE_SMP
+	leave_fn = t->_leave_fn;
+	leave_arg = t->_leave_arg;
+#endif
 
 #if CONFIG_LIBUKSCHED_TCB_INIT
 	if (tls_a && tls)
@@ -1105,6 +1113,10 @@ void uk_thread_release(struct uk_thread *t)
 #endif /* CONFIG_LIBUKSCHED_TCB_INIT */
 	if (t->dtor)
 		t->dtor(t);
+#if CONFIG_HAVE_SMP
+	if (leave_fn)
+		leave_fn(leave_arg);
+#endif
 
 	/* Free memory that was allocated by us */
 	if (tls_a   && tls)
