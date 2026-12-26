@@ -268,7 +268,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
 				do_deliver(thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
+				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
 			}
@@ -283,7 +283,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
 				do_deliver(this_thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
+				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
 			}
@@ -315,7 +315,7 @@ static int deliver_pending_thread(struct posix_thread *thread,
 
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum))) {
 			do_deliver(thread, sig, execenv);
-			uk_signal_free(thread->_a, sig);
+			uk_signal_free(sig);
 			handled++;
 		}
 	}

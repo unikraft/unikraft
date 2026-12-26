@@ -70,14 +70,6 @@
 	 (KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_DFL &&	\
 	  UK_BIT(_signum) & SIGACT_IGN_MASK))
 
-/* Allocate and return `struct uk_signal` or NULL */
-#define uk_signal_alloc(_alloc)						\
-	uk_zalloc(_alloc, sizeof(struct uk_signal))
-
-/* Free a previously allocated `struct uk_signal` */
-#define uk_signal_free(_alloc, _sig)					\
-	uk_free(_alloc, _sig)
-
 /* Helper to get pointer to kern_sigaction from process,
  * for a given signal
  */
@@ -126,7 +118,23 @@ struct uk_sigaction {
 struct uk_signal {
 	siginfo_t siginfo;
 	struct uk_list_head list_head;
+	struct uk_alloc *alloc;
 };
+
+static inline struct uk_signal *uk_signal_alloc(struct uk_alloc *alloc)
+{
+	struct uk_signal *sig = uk_zalloc(alloc, sizeof(*sig));
+
+	if (sig)
+		sig->alloc = alloc;
+	return sig;
+}
+
+static inline void uk_signal_free(struct uk_signal *sig)
+{
+	if (sig)
+		uk_free(sig->alloc, sig);
+}
 
 /* Descriptor of a signal queue.
  *

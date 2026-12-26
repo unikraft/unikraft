@@ -306,6 +306,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 		ret = -ENOMEM;
 		goto err_out;
 	}
+	uk_refcount_init(&pprocess->refs, 1);
 	pprocess->_a = a;
 	UK_INIT_LIST_HEAD(&pprocess->threads);
 	UK_INIT_LIST_HEAD(&pprocess->children);
@@ -566,6 +567,17 @@ void pprocess_release(struct posix_process *pprocess)
 		pprocess_lock_release(flags);
 	}
 
+	pprocess_put(pprocess);
+}
+
+void pprocess_put(struct posix_process *pprocess)
+{
+	pid_t pid;
+
+	if (!uk_refcount_release(&pprocess->refs))
+		return;
+
+	pid = pprocess->pid;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	pprocess_signal_pdesc_free(pprocess);
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */

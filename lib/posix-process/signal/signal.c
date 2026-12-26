@@ -145,14 +145,14 @@ void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
 
 	if (IS_PENDING(proc->signal->sigqueue, signum)) {
 		while ((sig = pprocess_signal_dequeue(proc, NULL, signum)))
-			uk_signal_free(proc->_a, sig);
+			uk_signal_free(sig);
 	}
 
 	uk_pprocess_foreach_pthread(proc, thread, threadn) {
 		if (!IS_PENDING(thread->signal->sigqueue, signum))
 			continue;
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum)))
-			uk_signal_free(thread->_a, sig);
+			uk_signal_free(sig);
 	}
 }
 
@@ -199,7 +199,7 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	if (rc <= 0) {
 		if (unlikely(rc < 0))
 			uk_pr_warn("Could not queue signal\n");
-		uk_signal_free(proc->_a, sig);
+		uk_signal_free(sig);
 		return rc;
 	}
 
@@ -318,7 +318,7 @@ int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo)
 	if (rc <= 0) {
 		if (unlikely(rc < 0))
 			uk_pr_warn("Could not queue signal\n");
-		uk_signal_free(pthread->_a, sig);
+		uk_signal_free(sig);
 		return rc;
 	}
 
@@ -426,10 +426,9 @@ void pprocess_signal_pdesc_free(struct posix_process *process)
 
 	pprocess_signal_foreach(signum)
 		while ((sig = pprocess_signal_dequeue(process, NULL, signum)))
-			uk_signal_free(process->_a, sig);
+			uk_signal_free(sig);
 
 	pprocess_signal_sigaction_release(process->signal->sigaction);
-
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 	uk_signal_files_ctx_detach(&process->signal->sigfiles_ctx);
 #endif
@@ -450,7 +449,7 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread)
 
 	pprocess_signal_foreach(signum)
 		while ((sig = pprocess_signal_dequeue(pproc, thread, signum)))
-			uk_signal_free(thread->_a, sig);
+			uk_signal_free(sig);
 
 	uk_free(thread->_a, thread->signal);
 }

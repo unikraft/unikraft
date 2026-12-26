@@ -9,8 +9,11 @@
 #endif
 
 #include <stdbool.h>
+#include <uk/arch/types.h>
 #include <uk/file.h>
 #include <uk/posix-fd.h>
+
+struct uk_signal_files_ctx;
 
 /* Signal file structure combining file operations with signal handling */
 struct uk_signal_file {
@@ -26,6 +29,8 @@ struct uk_signal_file {
 	uk_sigset_t mask;
 	/* List head for tracking in signal context */
 	struct uk_list_head sigf_head;
+	struct uk_signal_files_ctx *ctx;
+	__u64 sequence;
 };
 
 /* Context for managing multiple signal files */
@@ -34,6 +39,7 @@ struct uk_signal_files_ctx {
 	uk_sigset_t allmask;
 	/* List head for tracking signal files */
 	struct uk_list_head sigfiles;
+	__u64 sequence;
 };
 
 /*
@@ -47,83 +53,20 @@ void uk_signal_files_ctx_init(struct uk_signal_files_ctx *ctx)
 {
 	UK_INIT_LIST_HEAD(&ctx->sigfiles);
 	uk_sigemptyset(&ctx->allmask);
+	ctx->sequence = 0;
 }
 
-/*
- * Add signal file to context and update combined mask
- *
- * param ctx
- *   Context to modify
- * param sigf
- *   Signal file to add
- */
-static inline
 void uk_signal_files_ctx_add(struct uk_signal_files_ctx *ctx,
-			     struct uk_signal_file *sigf)
+			     struct uk_signal_file *sigf);
+void uk_signal_files_ctx_detach(struct uk_signal_files_ctx *ctx);
+void uk_signal_files_ctx_notify(struct uk_signal_files_ctx *ctx, int signum);
+
+static inline bool
+uk_signal_files_ctx_is_set(struct uk_signal_files_ctx *ctx, int signum)
 {
-	uk_sigorset(&ctx->allmask, &sigf->mask);
-	uk_list_add_tail(&sigf->sigf_head, &ctx->sigfiles);
-}
+	uk_sigset_t mask = __atomic_load_n(&ctx->allmask, __ATOMIC_ACQUIRE);
 
-/*
- * Detach surviving files before freeing their registration context.
- */
-static inline
-void uk_signal_files_ctx_detach(struct uk_signal_files_ctx *ctx)
-{
-	struct uk_signal_file *file, *next;
-
-	uk_list_for_each_entry_safe(file, next, &ctx->sigfiles, sigf_head)
-		uk_list_del_init(&file->sigf_head);
-	uk_sigemptyset(&ctx->allmask);
-}
-
-/*
- * Check if a signal is present in the combined mask
- *
- * param ctx
- *   Context to check
- * param signum
- *   Signal number to check
- *
- * @return
- *   True if signal is in mask, false otherwise
- */
-static inline
-bool uk_signal_files_ctx_is_set(struct uk_signal_files_ctx *ctx, int signum)
-{
-	return (bool)uk_sigismember(&ctx->allmask, signum);
-}
-
-/*
- * Notify all signal files that monitor a given signal number. At the same time,
- * as an optimization, also recalculate the mask since we are iterating over
- * all signal files anyway.
- *
- * param ctx
- *   Context whose signal files to notify
- * param signum
- *   Signal number to check against for monitoring signal files
- */
-static inline
-void uk_signal_files_ctx_notify(struct uk_signal_files_ctx *ctx,
-				int signum)
-{
-	struct uk_signal_file *it;
-	uk_sigset_t allmask;
-
-	uk_sigemptyset(&allmask);
-
-	uk_list_for_each_entry(it, &ctx->sigfiles, sigf_head) {
-		uk_sigorset(&allmask, &it->mask);
-
-		if (!uk_sigismember(&it->mask, signum))
-			continue;
-
-		uk_file_event_set(&it->f, UKFD_POLLIN);
-	}
-
-	uk_sigcopyset(&ctx->allmask, &allmask);
+	return uk_sigismember(&mask, signum);
 }
 
 /*
