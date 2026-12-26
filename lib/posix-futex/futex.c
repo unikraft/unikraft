@@ -143,7 +143,7 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 	uk_list_for_each_safe(itr, tmp, &futex_list) {
 		f_tmp = uk_list_entry(itr, struct uk_futex, list_node);
 
-		if (f_tmp->uaddr == uaddr && f_tmp->thread == current) {
+		if (f_tmp == &f) {
 			/* Remove the thread from the futex list */
 			uk_list_del(&f_tmp->list_node);
 			uk_spin_unlock(&futex_list_lock);
