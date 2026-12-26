@@ -47,6 +47,7 @@
 
 #include <linux/futex.h>
 #include <uk/syscall.h>
+#include <uk/arch.h>
 #include <uk/atomic.h>
 #include <uk/thread.h>
 #include <uk/list.h>
@@ -58,6 +59,7 @@
 #include <uk/print.h>
 #include <uk/plat/spinlock.h>
 #include <uk/lcpu.h>
+#include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #if CONFIG_LIBPOSIX_FUTEX_TEST
 #include <uk/alloc.h>
@@ -370,6 +372,14 @@ UK_LLSYSCALL_R_DEFINE(pid_t, set_tid_address, pid_t *, tid_ref)
 	return self_tid;
 }
 
+static void futex_clear_child_tid(void *arg)
+{
+	pid_t *tid = arg;
+
+	uk_store_n(tid, 0);
+	futex_wake((__u32 *)tid, 1);
+}
+
 static int pthread_exit_handler(void *arg)
 {
 	unsigned long irqf;
@@ -394,12 +404,20 @@ static int pthread_exit_handler(void *arg)
 			break; /* a thread can wait on one futex */
 		}
 	}
-	if (clear_ref) {
-		uk_store_n(clear_ref, 0);
-		futex_wake_locked((uint32_t *)clear_ref, 1);
-	}
 	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
 
+	if (!clear_ref)
+		return 0;
+
+#if CONFIG_HAVE_SMP
+	if (child == uk_thread_current() && child->auxsp &&
+	    !SP_IN_AUXSP(uk_arch_read_sp(), child->auxsp)) {
+		uk_thread_set_leave_fn(child, futex_clear_child_tid, clear_ref);
+		return 0;
+	}
+#endif /* CONFIG_HAVE_SMP */
+
+	futex_clear_child_tid(clear_ref);
 	return 0;
 }
 
