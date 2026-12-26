@@ -70,24 +70,29 @@ static void pprocess_reparent_children(struct posix_process *pprocess)
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
-static inline int signal_exit(struct posix_process *pprocess)
+static inline int signal_exit(struct posix_process *parent,
+			      const struct posix_process *child)
 {
 	struct kern_sigaction *ks;
 	__u64 exit_signal;
+	siginfo_t si = {
+		.si_code = SI_USER,
+		.si_pid = child->pid,
+	};
 
-	UK_ASSERT(pprocess);
-	UK_ASSERT(pprocess->signal);
+	UK_ASSERT(parent);
+	UK_ASSERT(parent->signal);
 
-	if (pprocess->exit_signal)
-		exit_signal = pprocess->exit_signal;
+	if (parent->exit_signal)
+		exit_signal = parent->exit_signal;
 	else
 		exit_signal = SIGCHLD;
 
-	ks = KERN_SIGACTION(pprocess, exit_signal);
+	ks = KERN_SIGACTION(parent, exit_signal);
 	if (ks->ks_handler == SIG_IGN || ks->ks_flags & SA_NOCLDWAIT)
 		return 1;
 
-	return pprocess_signal_send(pprocess, exit_signal, NULL);
+	return pprocess_signal_send(parent, exit_signal, &si);
 }
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
@@ -240,13 +245,8 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 	pprocess_lock_release(flags);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
-	/* As this will be signaling the parent on behalf of the current
-	 * pthread, we must do this before we terminate the pthreads, in
-	 * case we are called from _exit(), exit_group() (i.e. operate on
-	 * current).
-	 */
 	if (parent_process) {
-		ret = signal_exit(parent_process);
+		ret = signal_exit(parent_process, pprocess);
 		if (ret > 0) {
 			/* From exit(2): "If the parent has set SA_NOCLDWAIT, or
 			 * has set the SIGCHLD handler to SIG_IGN, the status is
