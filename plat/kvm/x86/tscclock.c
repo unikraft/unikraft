@@ -101,8 +101,11 @@ static __u64 rtc_epochoffset;
  * TSC clock specific.
  */
 
-/* Base time values at the last call to tscclock_monotonic(). */
+#if !CONFIG_HAVE_SMP
+/* Updated together with tsc_base on a single CPU. */
 static __u64 time_base;
+#endif
+/* On SMP this remains the calibration origin for all CPUs. */
 static __u64 tsc_base;
 
 /* Multiplier for converting TSC ticks to nsecs. (0.32) fixed point. */
@@ -201,7 +204,16 @@ static __u64 rtc_gettimeofday(void)
  */
 __u64 tscclock_monotonic(void)
 {
-	__u64 tsc_now, tsc_delta;
+	__u64 tsc_now;
+#if CONFIG_HAVE_SMP
+	uk_arch_x86_64_rmb();
+	tsc_now = uk_arch_x86_64_rdtsc();
+	if (unlikely(tsc_now < tsc_base))
+		return 0;
+
+	return uk_arch_x86_64_mul64_32(tsc_now - tsc_base, tsc_mult);
+#else /* !CONFIG_HAVE_SMP */
+	__u64 tsc_delta;
 
 	/*
 	 * Update time_base (monotonic time) and tsc_base (TSC time).
@@ -214,6 +226,7 @@ __u64 tscclock_monotonic(void)
 	tsc_base = tsc_now;
 
 	return time_base;
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 /*
@@ -284,6 +297,9 @@ int tscclock_init(void)
 	 * Monotonic time begins at tsc_base (first read of TSC before
 	 * calibration).
 	 */
+#if CONFIG_HAVE_SMP
+	rtc_epochoffset = rtc_boot - tscclock_monotonic();
+#else /* !CONFIG_HAVE_SMP */
 	tscclock_monotonic();
 
 	/*
@@ -291,6 +307,7 @@ int tscclock_init(void)
 	 * time at boot.
 	 */
 	rtc_epochoffset = rtc_boot - time_base;
+#endif /* !CONFIG_HAVE_SMP */
 
 	/*
 	 * Initialise i8254 timer channel 0 to mode 4 (one shot).
