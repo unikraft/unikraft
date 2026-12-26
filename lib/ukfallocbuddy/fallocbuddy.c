@@ -641,6 +641,15 @@ static inline struct bfa_zone *bfa_paddr_to_zone(struct buddy_framealloc *bfa,
 	return __NULL;
 }
 
+static inline void bfa_set_counter(__sz *counter, __sz value)
+{
+#if CONFIG_HAVE_SMP
+	uk_store_n_relax(counter, value);
+#else
+	*counter = value;
+#endif
+}
+
 static inline void bfa_fl_add_tail(struct buddy_framealloc *bfa,
 				   struct bfa_memblock *mb)
 {
@@ -648,7 +657,8 @@ static inline void bfa_fl_add_tail(struct buddy_framealloc *bfa,
 	bfa->free_list_map |= (1 << mb->level);
 
 	UK_ASSERT(mb->level < BFA_LEVELS);
-	bfa->fa.free_memory += BFA_Lx_SIZE(mb->level);
+	bfa_set_counter(&bfa->fa.free_memory,
+			bfa->fa.free_memory + BFA_Lx_SIZE(mb->level));
 
 	uk_falloc_stats_global_memfree_incr(BFA_Lx_SIZE(mb->level));
 }
@@ -660,7 +670,8 @@ static inline void bfa_fl_add(struct buddy_framealloc *bfa,
 	bfa->free_list_map |= (1 << mb->level);
 
 	UK_ASSERT(mb->level < BFA_LEVELS);
-	bfa->fa.free_memory += BFA_Lx_SIZE(mb->level);
+	bfa_set_counter(&bfa->fa.free_memory,
+			bfa->fa.free_memory + BFA_Lx_SIZE(mb->level));
 
 	uk_falloc_stats_global_memfree_incr(BFA_Lx_SIZE(mb->level));
 }
@@ -674,7 +685,8 @@ static inline void bfa_fl_del(struct buddy_framealloc *bfa,
 
 	UK_ASSERT(mb->level < BFA_LEVELS);
 	UK_ASSERT(bfa->fa.free_memory >= BFA_Lx_SIZE(mb->level));
-	bfa->fa.free_memory -= BFA_Lx_SIZE(mb->level);
+	bfa_set_counter(&bfa->fa.free_memory,
+			bfa->fa.free_memory - BFA_Lx_SIZE(mb->level));
 
 	uk_falloc_stats_global_memfree_decr(BFA_Lx_SIZE(mb->level));
 
@@ -1498,7 +1510,7 @@ static int bfa_do_addmem(struct buddy_framealloc *bfa, void *metadata,
 
 	/* Add zone to zone list */
 	bfa_zone_add(bfa, zone);
-	bfa->fa.total_memory += len;
+	bfa_set_counter(&bfa->fa.total_memory, bfa->fa.total_memory + len);
 
 	uk_falloc_stats_global_memtotal_incr(len);
 
