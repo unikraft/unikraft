@@ -149,24 +149,12 @@ ENTRY(lcpu_start16)
 	mov_start16	gdt32_ptr, %ax, 2
 	lgdt	(%eax)
 
-	/* ljmp encoding has 5 opcodes, thus 40 bits, which in our case
-	 * represent:
-	 * [39:31] = 0xea - the identifier opcode of ljmp itself
-	 * [31:15] = intersegment 2 byte immediate address to place into %eip
-	 * [15: 0] = value to be placed into code segment register
-	 * Thus, since we do not know the address of jump_to32 at runtime, we
-	 * will generate a reloc symbol to be resolved.
-	 * When we get to this point we would place into %eax the address
-	 * of jump_to32. For the ljmp to jump to this address we replace the
-	 * initial RELOC16(jump_to32) value with jump_to32 by patching at
-	 * runtime the [31:15] fields of ljmp - known to be at an offset
-	 * of -4 bytes ([15: 0] + [31:15]) from jump_to32, since this
-	 * address corresponds to the very next instruction in memory
-	 * after our ljmp.
+	/* Encode the far jump by hand: its offset gets relocated together with
+	 * the other start16 symbols.
 	 */
-	mov_start16	jump_to32, %ax, 2
-	movw	%ax, -4(%eax)
-	ljmp	$(gdt32_cs - gdt32), $START16_PLACEHOLDER
+	.byte	0xea
+	data_start16	short, jump_to32, 2
+	.word	(gdt32_cs - gdt32)
 
 .code32
 .globl jump_to32
@@ -370,6 +358,22 @@ no_pku:
 	LCPU_ENABLE_AVX512 no_avx512
 no_avx512:
 #endif /* !__AVX512F__ */
+
+#if CONFIG_HAVE_SYSCALL
+	/* Program this CPU's SYSCALL/SYSRET MSRs before entering the runtime
+	 * entry point. Keep the caller-owned startup stack aligned and preserve
+	 * the boot argument in %rsi.
+	 */
+	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
+	andq	$~0xf, %rsp
+	pushq	%rsi
+	subq	$0x8, %rsp
+	call	ukplat_x86_64_syscall_init_cpu
+	addq	$0x8, %rsp
+	popq	%rsi
+	testl	%eax, %eax
+	jnz	fail
+#endif /* CONFIG_HAVE_SYSCALL */
 
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SARG_SYM), %rdi
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SENTRY_SYM), %rax
