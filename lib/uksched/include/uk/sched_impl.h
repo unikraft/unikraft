@@ -43,6 +43,7 @@
 #define __UK_SCHED_IMPL_H__
 
 #include <uk/sched.h>
+#include <uk/wait.h>
 
 #if CONFIG_LIBUKSCHED_STATS
 #include <string.h>
@@ -61,6 +62,7 @@ static inline void uk_sched_init_smp(struct uk_sched *s)
 {
 	ukarch_spin_init(&s->lock);
 	s->lcpu_idx = CONFIG_UKPLAT_CPU_MAXCOUNT;
+	uk_waitq_init(&s->exit_waitq);
 }
 
 #define uk_sched_lock_irqsave(s, flags) \
@@ -107,7 +109,7 @@ static inline void uk_sched_init_smp(struct uk_sched *s)
 	} while (0)
 
 /**
- * Releases self-exited threads (garbage collection)
+ * Releases terminated threads on the owning scheduler.
  *
  * @return
  *   - (0): No work was done

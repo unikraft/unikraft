@@ -174,6 +174,11 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
  */
 #define UK_THREADF_QUEUEABLE  (0x020)
 
+#if CONFIG_HAVE_SMP
+#define UK_THREADF_EXITING     (0x040)
+#define UK_THREADF_KILL_PENDING (0x080)
+#endif
+
 #define uk_thread_is_exited(t)   ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t) (!uk_thread_is_exited(t) \
 				  && ((t)->flags & UK_THREADF_RUNNABLE))

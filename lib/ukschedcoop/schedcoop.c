@@ -217,6 +217,30 @@ static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 #endif /* !CONFIG_HAVE_SMP */
 }
 
+#if CONFIG_HAVE_SMP
+static bool schedcoop_has_exited_threads(struct uk_sched *s)
+{
+	unsigned long flags;
+	bool pending;
+
+	uk_sched_lock_irqsave(s, flags);
+	pending = !UK_TAILQ_EMPTY(&s->exited_threads);
+	uk_sched_unlock_irqrestore(s, flags);
+	return pending;
+}
+
+static __noreturn void schedcoop_reaper_fn(void *arg)
+{
+	struct uk_sched *s = arg;
+
+	for (;;) {
+		uk_waitq_wait_event(&s->exit_waitq,
+				    schedcoop_has_exited_threads(s));
+		uk_sched_thread_gc(s);
+	}
+}
+#endif /* CONFIG_HAVE_SMP */
+
 static __noreturn void idle_thread_fn(void *argp)
 {
 	struct schedcoop *c = (struct schedcoop *) argp;
@@ -231,26 +255,14 @@ static __noreturn void idle_thread_fn(void *argp)
 	for (;;) {
 		flags = uk_lcpu_save_irqf();
 
-		/*
-		 * FIXME: We assume that `uk_sched_thread_gc()` is non-blocking
-		 *        because we implement a cooperative scheduler. However,
-		 *        this assumption may not be true depending on the
-		 *        destructor functions that are assigned to the threads
-		 *        and are called by `uk_sched_thred_gc()`.
-		 *	  Also check if in the meantime we got a runnable
-		 *	  thread.
-		 * NOTE:  This idle thread must be non-blocking so that the
-		 *        scheduler has always something to schedule.
-		 */
 #if CONFIG_HAVE_SMP
-		runnable = uk_sched_thread_gc(&c->sched) > 0;
 		ukarch_spin_lock(&c->sched.lock);
-		runnable = runnable || !UK_TAILQ_EMPTY(&c->run_queue) ||
-			   !UK_TAILQ_EMPTY(&c->sched.exited_threads);
+		runnable = !UK_TAILQ_EMPTY(&c->run_queue);
 		wake_up_time = c->idle_return_time;
 		ukarch_spin_unlock(&c->sched.lock);
 		if (runnable) {
 #else
+		/* The UP idle thread must only run nonblocking GC callbacks. */
 		if (uk_sched_thread_gc(&c->sched) > 0 ||
 		    UK_TAILQ_FIRST(&c->run_queue)) {
 #endif
@@ -346,6 +358,9 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 				     struct uk_alloc *tls_a)
 {
 	struct schedcoop *c = NULL;
+#if CONFIG_HAVE_SMP
+	struct uk_thread *reaper;
+#endif
 	int rc;
 
 	uk_pr_info("Initializing cooperative scheduler\n");
@@ -369,6 +384,14 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 	if (rc < 0)
 		goto err_free_c;
 
+#if CONFIG_HAVE_SMP
+	reaper = uk_thread_create_fn1(a, schedcoop_reaper_fn, &c->sched,
+				      sa, STACK_SIZE, auxsa, AUXSTACK_SIZE,
+				      a, false, "reaper", NULL, NULL);
+	if (!reaper)
+		goto err_release_idle;
+#endif
+
 	c->idle.sched = &c->sched;
 
 	uk_sched_init(&c->sched,
@@ -382,10 +405,22 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 			schedcoop_idle_thread,
 			a, sa, auxsa, tls_a);
 
+#if CONFIG_HAVE_SMP
+	reaper->sched = &c->sched;
+	schedcoop_runq_add(c, reaper);
+	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, reaper, thread_list);
+	c->sched.reaper = reaper;
+#endif
+
 	/* Add idle thread to the scheduler's thread list */
 	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, &c->idle, thread_list);
 
 	return &c->sched;
+
+#if CONFIG_HAVE_SMP
+err_release_idle:
+	uk_thread_release(&c->idle);
+#endif
 
 err_free_c:
 	uk_free(a, c);

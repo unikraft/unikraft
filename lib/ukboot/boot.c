@@ -205,13 +205,15 @@ static void boot_prefault_stack(void *stack, __sz len)
 		UK_CRASH("Failed to pre-map boot stack (%d)\n", rc);
 }
 
-static void boot_prefault_idle_stacks(struct uk_sched *sched)
+static void boot_prefault_scheduler_stacks(struct uk_sched *sched)
 {
 	const struct uk_thread *idle = uk_sched_idle_thread(sched, 0);
 
 	UK_ASSERT(idle);
 	boot_prefault_stack(idle->_mem.stack, STACK_SIZE);
 	boot_prefault_stack(idle->_mem.auxstack, AUXSTACK_SIZE);
+	boot_prefault_stack(sched->reaper->_mem.stack, STACK_SIZE);
+	boot_prefault_stack(sched->reaper->_mem.auxstack, AUXSTACK_SIZE);
 }
 #endif /* CONFIG_LIBUKVMEM */
 
@@ -233,7 +235,7 @@ static void boot_start_ap_schedulers(struct uk_alloc *a, struct uk_alloc *sa,
 		UK_CRASH("Found %u CPUs beyond the configured limit\n", cpus);
 
 #if CONFIG_LIBUKVMEM
-	boot_prefault_idle_stacks(bsp);
+	boot_prefault_scheduler_stacks(bsp);
 #endif
 
 	for (i = 1; i < cpus; i++) {
@@ -259,7 +261,7 @@ static void boot_start_ap_schedulers(struct uk_alloc *a, struct uk_alloc *sa,
 		if (unlikely(!ap->sched))
 			UK_CRASH("Failed to create scheduler for CPU %u\n", i);
 #if CONFIG_LIBUKVMEM
-		boot_prefault_idle_stacks(ap->sched);
+		boot_prefault_scheduler_stacks(ap->sched);
 #endif
 
 		targets[i - 1] = i;

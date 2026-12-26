@@ -35,7 +35,7 @@ _uk_thread_wake_transition(struct uk_thread *thread,
 	struct uk_sched *s = _uk_thread_lock_sched(thread);
 	bool woken = false;
 
-	if (uk_thread_is_exited(thread))
+	if (thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING))
 		goto out;
 #endif
 	if (!uk_thread_is_runnable(thread)) {

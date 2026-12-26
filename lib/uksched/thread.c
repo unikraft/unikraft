@@ -221,11 +221,25 @@ static int _uk_thread_call_termtab(struct uk_thread *child)
 /* Handles to exit state transition and calls termtab */
 void uk_thread_set_exited(struct uk_thread *t)
 {
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s;
+	unsigned long flags;
+#endif
+
 	if (uk_thread_is_exited(t))
 		return;
 
 	_uk_thread_call_termtab(t);
+#if CONFIG_HAVE_SMP
+	flags = uk_lcpu_save_irqf();
+	s = _uk_thread_lock_sched(t);
+#endif
 	t->flags |= UK_THREADF_EXITED;
+#if CONFIG_HAVE_SMP
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+	uk_lcpu_restore_irqf(flags);
+#endif
 }
 
 static void _uk_thread_struct_init(struct uk_thread *t,
@@ -1049,7 +1063,7 @@ void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 	flags = uk_lcpu_save_irqf();
 #if CONFIG_HAVE_SMP
 	s = _uk_thread_lock_sched(thread);
-	if (!uk_thread_is_exited(thread)) {
+	if (!(thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING))) {
 		thread->wakeup_time = until;
 		uk_thread_set_blocked(thread);
 		if (s)
