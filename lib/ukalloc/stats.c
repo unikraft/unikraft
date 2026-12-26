@@ -37,6 +37,9 @@
 
 #if CONFIG_LIBUKALLOC_IFSTATS_GLOBAL
 struct uk_alloc_stats _uk_alloc_stats_global = { 0 };
+#if CONFIG_HAVE_SMP
+__spinlock _uk_alloc_stats_global_lock = UKARCH_SPINLOCK_INITIALIZER();
+#endif
 #endif
 
 void uk_alloc_stats_get(struct uk_alloc *a,
@@ -45,9 +48,19 @@ void uk_alloc_stats_get(struct uk_alloc *a,
 	UK_ASSERT(a);
 	UK_ASSERT(dst);
 
+#if CONFIG_HAVE_SMP
+	unsigned long irqf;
+
+	uk_alloc_smp_lock(&a->_stats_lock, irqf);
+#else
 	uk_preempt_disable();
+#endif
 	memcpy(dst, &a->_stats, sizeof(*dst));
+#if CONFIG_HAVE_SMP
+	uk_alloc_smp_unlock(&a->_stats_lock, irqf);
+#else
 	uk_preempt_enable();
+#endif
 }
 
 static int get_cur_mem_free(void *cookie __unused, __u64 *out)
@@ -63,14 +76,34 @@ void uk_alloc_stats_get_global(struct uk_alloc_stats *dst)
 {
 	UK_ASSERT(dst);
 
+#if CONFIG_HAVE_SMP
+	unsigned long irqf;
+
+	uk_alloc_smp_lock(&_uk_alloc_stats_global_lock, irqf);
+#else
 	uk_preempt_disable();
+#endif
 	memcpy(dst, &_uk_alloc_stats_global, sizeof(*dst));
+#if CONFIG_HAVE_SMP
+	uk_alloc_smp_unlock(&_uk_alloc_stats_global_lock, irqf);
+#else
 	uk_preempt_enable();
+#endif
 }
+
+#if CONFIG_HAVE_SMP
+#define GLOBAL_STAT(member) ({ \
+	struct uk_alloc_stats snapshot; \
+	uk_alloc_stats_get_global(&snapshot); \
+	snapshot.member; \
+})
+#else
+#define GLOBAL_STAT(member) (_uk_alloc_stats_global.member)
+#endif
 
 static int get_last_alloc_size(void *cookie __unused, __u64 *out)
 {
-	*out = (__u64) _uk_alloc_stats_global.last_alloc_size;
+	*out = (__u64)GLOBAL_STAT(last_alloc_size);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_LAST_ALLOC_SIZE, last_alloc_size, u64,
@@ -78,7 +111,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_LAST_ALLOC_SIZE, last_alloc_size, u64,
 
 static int get_max_alloc_size(void *cookie __unused, __u64 *out)
 {
-	*out = (__u64) _uk_alloc_stats_global.max_alloc_size;
+	*out = (__u64)GLOBAL_STAT(max_alloc_size);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MAX_ALLOC_SIZE, max_alloc_size, u64,
@@ -86,7 +119,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MAX_ALLOC_SIZE, max_alloc_size, u64,
 
 static int get_min_alloc_size(void *cookie __unused, __u64 *out)
 {
-	*out = (__u64) _uk_alloc_stats_global.min_alloc_size;
+	*out = (__u64)GLOBAL_STAT(min_alloc_size);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MIN_ALLOC_SIZE, min_alloc_size, u64,
@@ -94,7 +127,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MIN_ALLOC_SIZE, min_alloc_size, u64,
 
 static int get_tot_nb_allocs(void *cookie __unused, __u64 *out)
 {
-	*out = (__u64) _uk_alloc_stats_global.tot_nb_allocs;
+	*out = (__u64)GLOBAL_STAT(tot_nb_allocs);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_TOTAL_NUM_ALLOCS, tot_nb_allocs, u64,
@@ -102,7 +135,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_TOTAL_NUM_ALLOCS, tot_nb_allocs, u64,
 
 static int get_tot_nb_frees(void *cookie __unused, __u64 *out)
 {
-	*out = (__u64) _uk_alloc_stats_global.tot_nb_frees;
+	*out = (__u64)GLOBAL_STAT(tot_nb_frees);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_TOTAL_NUM_FREES, tot_nb_frees, u64,
@@ -110,7 +143,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_TOTAL_NUM_FREES, tot_nb_frees, u64,
 
 static int get_cur_nb_allocs(void *cookie __unused, __s64 *out)
 {
-	*out = (__s64) _uk_alloc_stats_global.cur_nb_allocs;
+	*out = (__s64)GLOBAL_STAT(cur_nb_allocs);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_CUR_NUM_ALLOCS, cur_nb_allocs, s64,
@@ -118,7 +151,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_CUR_NUM_ALLOCS, cur_nb_allocs, s64,
 
 static int get_max_nb_allocs(void *cookie __unused, __s64 *out)
 {
-	*out = (__s64) _uk_alloc_stats_global.max_nb_allocs;
+	*out = (__s64)GLOBAL_STAT(max_nb_allocs);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MAX_NUM_ALLOCS, max_nb_allocs, s64,
@@ -126,7 +159,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MAX_NUM_ALLOCS, max_nb_allocs, s64,
 
 static int get_cur_mem_use(void *cookie __unused, __s64 *out)
 {
-	*out = (__s64) _uk_alloc_stats_global.cur_mem_use;
+	*out = (__s64)GLOBAL_STAT(cur_mem_use);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_CUR_MEM_USE, cur_mem_use, s64,
@@ -134,7 +167,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_CUR_MEM_USE, cur_mem_use, s64,
 
 static int get_max_mem_use(void *cookie __unused, __s64 *out)
 {
-	*out = (__s64) _uk_alloc_stats_global.max_mem_use;
+	*out = (__s64)GLOBAL_STAT(max_mem_use);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MAX_MEM_USE, max_mem_use, s64,
@@ -142,7 +175,7 @@ UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_MAX_MEM_USE, max_mem_use, s64,
 
 static int get_nb_enomem(void *cookie __unused, __u64 *out)
 {
-	*out = (__u64) _uk_alloc_stats_global.nb_enomem;
+	*out = (__u64)GLOBAL_STAT(nb_enomem);
 	return 0;
 }
 UK_STORE_STATIC_ENTRY(UK_ALLOC_STATS_NUM_ENOMEM, nb_enomem, u64,

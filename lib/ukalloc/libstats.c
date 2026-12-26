@@ -324,6 +324,9 @@ static struct uk_alloc _uk_alloc_lib_default = {
 	.addmem         = wrapper_addmem,
 
 	._stats         = { 0 },
+#if CONFIG_HAVE_SMP
+	._stats_lock    = UKARCH_SPINLOCK_INITIALIZER(),
+#endif
 };
 
 static __used __section(".uk_alloc_libstats") __align(8)
