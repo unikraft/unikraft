@@ -1135,6 +1135,9 @@ retry:
 			 * have an unrecoverable error and the address range
 			 * will be empty!
 			 */
+#if CONFIG_HAVE_SMP
+			vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
+#endif /* CONFIG_HAVE_SMP */
 			goto unlock;
 		}
 	}
