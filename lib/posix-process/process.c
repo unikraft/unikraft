@@ -104,6 +104,45 @@ static void release_tid(pid_t tid)
 	pprocess_lock_release(flags);
 }
 
+static void pprocess_notify_threads_drained(struct posix_process *process)
+{
+	while (process->thread_waiters) {
+		process->thread_waiters--;
+		uk_semaphore_up(&process->threads_drained);
+	}
+}
+
+int pprocess_clone_begin(struct posix_process *process)
+{
+	unsigned long flags;
+	int rc = 0;
+
+	flags = pprocess_lock_acquire();
+	if (process->exiting)
+		rc = -ESRCH;
+	else
+		process->clones++;
+	pprocess_lock_release(flags);
+	return rc;
+}
+
+void pprocess_clone_end(struct posix_process *process)
+{
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	UK_ASSERT(process->clones);
+	if (--process->clones == 0)
+		pprocess_notify_threads_drained(process);
+	pprocess_lock_release(flags);
+}
+
+void pprocess_claim_pthread_locked(struct posix_thread *pthread)
+{
+	uk_list_del_init(&pthread->thread_list_entry);
+	pthread->process->thread_exits++;
+}
+
 struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 						 bool *became_empty)
 {
@@ -116,9 +155,11 @@ struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 	pthread = uk_thread_uktls_var(thread, pthread_self);
 	if (pthread && !uk_list_empty(&pthread->thread_list_entry)) {
 		pprocess = pthread->process;
-		uk_list_del_init(&pthread->thread_list_entry);
+		pprocess_claim_pthread_locked(pthread);
 		*became_empty = !pprocess->exiting &&
 				uk_list_empty(&pprocess->threads);
+		if (*became_empty)
+			pprocess->exiting = true;
 	} else {
 		pthread = NULL;
 	}
@@ -231,18 +272,20 @@ err_out:
  */
 void pprocess_release_pthread(struct posix_thread *pthread)
 {
+	struct posix_process *process;
 	unsigned long flags;
 
 	UK_ASSERT(pthread);
 	UK_ASSERT(pthread->_a);
 	UK_ASSERT(pthread->process);
+	process = pthread->process;
 
 	uk_pr_debug("pid %d: Release tid %d\n",
 		    pthread->process->pid, pthread->tid);
 
 	flags = pprocess_lock_acquire();
 	uk_thread_uktls_var(pthread->thread, pthread_self) = NULL;
-	uk_list_del_init(&pthread->thread_list_entry);
+	UK_ASSERT(uk_list_empty(&pthread->thread_list_entry));
 	__atomic_store_n(&tid_thread[pthread->tid], NULL, __ATOMIC_RELEASE);
 #if CONFIG_HAVE_SMP
 	if (!pid_process[pthread->tid])
@@ -254,6 +297,12 @@ void pprocess_release_pthread(struct posix_thread *pthread)
 	pprocess_signal_tdesc_free(pthread);
 #endif
 	uk_free(pthread->_a, pthread);
+
+	flags = pprocess_lock_acquire();
+	UK_ASSERT(process->thread_exits);
+	if (--process->thread_exits == 0)
+		pprocess_notify_threads_drained(process);
+	pprocess_lock_release(flags);
 }
 
 int uk_posix_process_create_pthread(struct uk_thread *thread)
@@ -332,6 +381,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 
 	uk_semaphore_init(&pprocess->wait_semaphore, 0);
 	uk_semaphore_init(&pprocess->exit_semaphore, 0);
+	uk_semaphore_init(&pprocess->threads_drained, 0);
 
 	/* Check if we have a pthread structure already for this thread
 	 * or if we need to allocate one
@@ -642,8 +692,8 @@ static void posix_thread_fini(struct uk_thread *thread)
 	pprocess_exit_pthread(pthread, POSIX_THREAD_EXITED, 0);
 
 	/* If last thread, also release the process */
-	if (became_empty &&
-	    pprocess_try_exit(pprocess, POSIX_PROCESS_EXITED, 0)) {
+	if (became_empty) {
+		pprocess_finish_group_exit(pprocess, POSIX_PROCESS_EXITED, 0);
 		/* UK_PID_INIT cannot be waited, release here */
 		if (pprocess->pid == UK_PID_INIT)
 			pprocess_release(pprocess);

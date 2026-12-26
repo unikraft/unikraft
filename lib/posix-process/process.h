@@ -73,6 +73,10 @@ struct posix_process {
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	struct uk_semaphore wait_semaphore;
 	struct uk_semaphore exit_semaphore;
+	struct uk_semaphore threads_drained;
+	unsigned int thread_exits;
+	unsigned int thread_waiters;
+	unsigned int clones;
 	enum posix_process_state state;
 	bool exiting;
 	__u64 exit_signal;
@@ -100,6 +104,8 @@ struct posix_thread {
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	pid_t wait_pid;
+	enum posix_thread_state exit_request;
+	bool vfork;
 	bool clone_aborted;
 
 	/* TODO: Mutex */
@@ -158,6 +164,15 @@ pid_t ukthread2pid(struct uk_thread *thread);
 
 struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 						 bool *became_empty);
+int pprocess_clone_begin(struct posix_process *process);
+void pprocess_clone_end(struct posix_process *process);
+void pprocess_claim_pthread_locked(struct posix_thread *pthread);
+void pprocess_terminate_threads(struct posix_process *process,
+				struct uk_thread *keep,
+				enum posix_thread_state state);
+void pprocess_finish_group_exit(struct posix_process *process,
+				enum posix_process_state state,
+				int exit_status);
 bool pprocess_claim_process_exit(struct posix_process *pprocess);
 bool pprocess_try_exit(struct posix_process *process,
 		       enum posix_process_state state,
