@@ -40,6 +40,7 @@
 #include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #include <uk/alloc.h>
+#include <uk/arch.h>
 #include <uk/arch/util.h>
 #include <uk/lcpu.h>
 #include <uk/sched.h>
@@ -394,6 +395,41 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 	return num;
 }
 
+static void __noreturn sched_thread_leave(struct uk_thread *thread)
+{
+	struct uk_sched *sched = thread->sched;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
+#endif
+
+	uk_sched_thread_remove(thread);
+
+	uk_pr_debug("%p: thread %p (%s) on gc list\n",
+		    sched, thread, thread->name ? thread->name : "<unnamed>");
+#if CONFIG_HAVE_SMP
+	uk_sched_lock_irqsave(sched, flags);
+#endif
+	UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread, thread_list);
+#if CONFIG_HAVE_SMP
+	uk_sched_unlock_irqrestore(sched, flags);
+	uk_waitq_wake_up(&sched->exit_waitq);
+#endif
+
+	sched->yield(sched);
+	UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
+}
+
+#if CONFIG_HAVE_SMP
+static void __noreturn sched_thread_leave_aux(__u64 arg)
+{
+	struct uk_thread *thread = (struct uk_thread *)arg;
+
+	uk_lcpu_tlsp_set(0);
+	thread->_leave_fn(thread->_leave_arg);
+	sched_thread_leave(thread);
+}
+#endif /* CONFIG_HAVE_SMP */
+
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
@@ -462,35 +498,27 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		 * assigned to its scheduler because the functions can block.
 		 */
 		uk_thread_set_exited(thread);
-		uk_sched_thread_remove(thread);
-
-		/* enqueue thread for garbage collecting */
-		uk_pr_debug("%p: thread %p (%s) on gc list\n",
-			    sched, thread, thread->name ?
-					   thread->name : "<unnamed>");
 #if CONFIG_HAVE_SMP
-		uk_sched_lock_irqsave(sched, flags);
-#endif
-		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
-				     thread_list);
-#if CONFIG_HAVE_SMP
-		uk_sched_unlock_irqrestore(sched, flags);
-		uk_waitq_wake_up(&sched->exit_waitq);
-#endif
+		if (thread->_leave_fn) {
+			struct ukarch_auxspcb *auxspcb;
+			__uptr sp;
 
-		/* leave this thread */
-		sched->yield(sched); /* we won't return */
-		UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
-	} else {
-		/* The termination table runs in the context of the caller.
-		 * Make sure that the thread is not scheduled meanwhile.
-		 */
-		uk_sched_thread_remove(thread);
-		uk_thread_set_exited(thread);
-
-		/* free thread resources immediately */
-		uk_thread_release(thread);
+			UK_ASSERT(!SP_IN_AUXSP(uk_arch_read_sp(),
+					       thread->auxsp));
+			auxspcb = ukarch_auxsp_get_cb(thread->auxsp);
+			sp = ukarch_auxspcb_get_curr_fp(auxspcb);
+			uk_arch_jump_to_with_arg(sp,
+						 (__uptr)sched_thread_leave_aux,
+						 (__uptr)thread);
+		}
+#endif
+		sched_thread_leave(thread);
 	}
+
+	/* Same-scheduler targets cannot run while their exit hooks run. */
+	uk_sched_thread_remove(thread);
+	uk_thread_set_exited(thread);
+	uk_thread_release(thread);
 }
 
 /* This function has the __noreturn attribute set */
