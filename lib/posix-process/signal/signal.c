@@ -445,7 +445,7 @@ void pprocess_signal_tdesc_free(struct posix_thread *thread)
 	UK_ASSERT(thread);
 	UK_ASSERT(thread->signal);
 
-	pproc = tid2pprocess(thread->tid);
+	pproc = thread->process;
 	UK_ASSERT(pproc);
 
 	pprocess_signal_foreach(signum)
