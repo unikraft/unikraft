@@ -161,17 +161,15 @@ static void release_entry(const struct uk_store_entry *entry)
 static void free_object(struct uk_store_object *object)
 {
 	struct uk_store_object_entry *iter, *sec;
-	const struct uk_store_entry *entry;
+	struct uk_alloc *a = object->a;
 
-	object->a->free(object->a, object->name);
-
+	/* The entries take the allocator from their object */
 	uk_list_for_each_entry_safe(iter, sec,
-				&object->entry_head, list_head) {
-		uk_list_del(&iter->list_head);
-		iter->object = NULL;
-		entry = &iter->entry;
-		release_entry(entry);
-	}
+				&object->entry_head, list_head)
+		release_entry(&iter->entry);
+
+	a->free(a, object->name);
+	a->free(a, object);
 }
 
 static struct uk_store_object *get_obj_by_id(unsigned int lib_id, __u64 obj_id)
