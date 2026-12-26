@@ -15,6 +15,11 @@ config LIBPOSIX_PROCESS_MAX_PID
 	range 1 32767
 	default 31
 
+config LIBPOSIX_PROCESS_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
 menuconfig LIBPOSIX_PROCESS_BRK
 	bool "brk() system call and sbrk() libc function"
 	select LIBUKALLOC
