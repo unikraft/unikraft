@@ -406,7 +406,7 @@ static int pthread_exit_handler(void *arg)
 	}
 	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
 
-	if (!clear_ref)
+	if (!clear_ref || event_data->clone_aborted)
 		return 0;
 
 #if CONFIG_HAVE_SMP

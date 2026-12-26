@@ -76,6 +76,25 @@ unsigned int uk_sched_started_count(void)
 	return count;
 }
 
+struct uk_sched *uk_sched_select_round_robin(struct uk_sched *fallback)
+{
+	static unsigned int cursor;
+	unsigned int count, pick, idx;
+	struct uk_sched *sched;
+
+	count = uk_sched_started_count();
+	if (count <= 1)
+		return fallback;
+
+	pick = __atomic_fetch_add(&cursor, 1, __ATOMIC_RELAXED) % count;
+	for (idx = 0; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
+		sched = uk_sched_get_cpu(idx);
+		if (sched && !pick--)
+			return sched;
+	}
+	return fallback;
+}
+
 __isr void uk_sched_kick_cpu(struct uk_sched *s)
 {
 	__u64 target = __atomic_load_n(&s->lcpu_idx, __ATOMIC_RELAXED);
