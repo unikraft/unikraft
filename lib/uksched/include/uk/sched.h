@@ -141,6 +141,7 @@ int uk_sched_thread_remove(struct uk_thread *t);
 #if CONFIG_HAVE_SMP
 /* Return the scheduler after it has started on the specified logical CPU. */
 __isr struct uk_sched *uk_sched_get_cpu(__u64 idx);
+unsigned int uk_sched_started_count(void);
 __isr void uk_sched_kick_cpu(struct uk_sched *s);
 #endif /* CONFIG_HAVE_SMP */
 

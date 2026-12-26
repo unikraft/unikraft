@@ -63,6 +63,18 @@ __isr struct uk_sched *uk_sched_get_cpu(__u64 idx)
 	return __atomic_load_n(&sched_by_lcpu[idx], __ATOMIC_ACQUIRE);
 }
 
+unsigned int uk_sched_started_count(void)
+{
+	unsigned int idx, count = 0;
+
+	for (idx = 0; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
+		if (uk_sched_get_cpu(idx))
+			count++;
+	}
+
+	return count;
+}
+
 __isr void uk_sched_kick_cpu(struct uk_sched *s)
 {
 	__u64 target = __atomic_load_n(&s->lcpu_idx, __ATOMIC_RELAXED);
