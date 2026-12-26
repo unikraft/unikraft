@@ -131,6 +131,15 @@ UK_CTASSERT(UK_LCPU_MEMBERS_SIZE <= UK_LCPU_SIZE);
  */
 struct uk_lcpu *uk_lcpu_get_current(void);
 
+/**
+ * Returns the number of CPUs that the platform has found at boot. The number
+ * includes the boot CPU and is limited by CONFIG_UKPLAT_CPU_MAXCOUNT. The CPUs
+ * do not need to be started.
+ *
+ * @return number of CPUs, at least 1
+ */
+unsigned int uk_lcpu_discovered_count(void);
+
 extern __uk_pcpuvar struct uk_lcpu uk_lcpus;
 
 /**
