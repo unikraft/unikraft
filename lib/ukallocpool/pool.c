@@ -68,6 +68,9 @@
 
 struct uk_allocpool {
 	struct uk_alloc self;
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+#endif
 
 	struct uk_list_head free_obj;
 	unsigned int free_obj_count;
@@ -154,22 +157,28 @@ static inline void *_try_take_free_obj(struct uk_allocpool *p)
 static void pool_free(struct uk_alloc *a, void *ptr)
 {
 	struct uk_allocpool *p = ukalloc2pool(a);
+	unsigned long irqf;
 
 	if (likely(ptr)) {
+		uk_alloc_smp_lock(&p->lock, irqf);
 		_prepend_free_obj(p, ptr);
 		uk_alloc_stats_count_free(a, ptr, p->obj_len);
+		uk_alloc_smp_unlock(&p->lock, irqf);
 	}
 }
 
 static void *pool_malloc(struct uk_alloc *a, __sz size __maybe_unused)
 {
 	struct uk_allocpool *p = ukalloc2pool(a);
+	unsigned long irqf;
 	void *obj;
 
 	UK_ASSERT(size <= p->obj_len);
 
+	uk_alloc_smp_lock(&p->lock, irqf);
 	obj = _try_take_free_obj(p);
 	uk_alloc_stats_count_alloc(a, obj, p->obj_len);
+	uk_alloc_smp_unlock(&p->lock, irqf);
 	return obj;
 }
 
@@ -178,35 +187,43 @@ static int pool_posix_memalign(struct uk_alloc *a, void **memptr,
 			       __sz size __maybe_unused)
 {
 	struct uk_allocpool *p = ukalloc2pool(a);
+	unsigned long irqf;
 
 	UK_ASSERT(size <= p->obj_len);
 	UK_ASSERT(p->obj_align % align == 0);
 
+	uk_alloc_smp_lock(&p->lock, irqf);
 	*memptr = _try_take_free_obj(p);
 	uk_alloc_stats_count_alloc(a, *memptr, p->obj_len);
+	uk_alloc_smp_unlock(&p->lock, irqf);
 	return (likely(*memptr)) ? 0 : ENOMEM;
 }
 
 void *uk_allocpool_take(struct uk_allocpool *p)
 {
+	unsigned long irqf;
 	void *obj;
 
 	UK_ASSERT(p);
 
+	uk_alloc_smp_lock(&p->lock, irqf);
 	obj = _try_take_free_obj(p);
 	uk_alloc_stats_count_alloc(allocpool2ukalloc(p),
 				   obj, p->obj_len);
+	uk_alloc_smp_unlock(&p->lock, irqf);
 	return obj;
 }
 
 unsigned int uk_allocpool_take_batch(struct uk_allocpool *p,
 				     void *obj[], unsigned int count)
 {
+	unsigned long irqf;
 	unsigned int i;
 
 	UK_ASSERT(p);
 	UK_ASSERT(obj);
 
+	uk_alloc_smp_lock(&p->lock, irqf);
 	for (i = 0; i < count; ++i) {
 		obj[i] = _try_take_free_obj(p);
 		uk_alloc_stats_count_alloc(allocpool2ukalloc(p),
@@ -214,39 +231,47 @@ unsigned int uk_allocpool_take_batch(struct uk_allocpool *p,
 		if (unlikely(!obj[i]))
 			break;
 	}
+	uk_alloc_smp_unlock(&p->lock, irqf);
 
 	return i;
 }
 
 void uk_allocpool_return(struct uk_allocpool *p, void *obj)
 {
+	unsigned long irqf;
+
 	UK_ASSERT(p);
 
+	uk_alloc_smp_lock(&p->lock, irqf);
 	_prepend_free_obj(p, obj);
 	uk_alloc_stats_count_free(allocpool2ukalloc(p),
 				  obj, p->obj_len);
+	uk_alloc_smp_unlock(&p->lock, irqf);
 }
 
 void uk_allocpool_return_batch(struct uk_allocpool *p,
 			       void *obj[], unsigned int count)
 {
+	unsigned long irqf;
 	unsigned int i;
 
 	UK_ASSERT(p);
 	UK_ASSERT(obj);
 
+	uk_alloc_smp_lock(&p->lock, irqf);
 	for (i = 0; i < count; ++i) {
 		_prepend_free_obj(p, obj[i]);
 		uk_alloc_stats_count_free(allocpool2ukalloc(p),
 					  obj[i], p->obj_len);
 	}
+	uk_alloc_smp_unlock(&p->lock, irqf);
 }
 
 static __ssz pool_availmem(struct uk_alloc *a)
 {
 	struct uk_allocpool *p = ukalloc2pool(a);
 
-	return (__ssz)(p->free_obj_count * p->obj_len);
+	return (__ssz)(uk_allocpool_availcount(p) * p->obj_len);
 }
 
 static __ssz pool_maxalloc(struct uk_alloc *a)
@@ -273,7 +298,13 @@ __sz uk_allocpool_reqmem(unsigned int obj_count, __sz obj_len,
 
 unsigned int uk_allocpool_availcount(struct uk_allocpool *p)
 {
-	return p->free_obj_count;
+	unsigned long irqf;
+	unsigned int count;
+
+	uk_alloc_smp_lock(&p->lock, irqf);
+	count = p->free_obj_count;
+	uk_alloc_smp_unlock(&p->lock, irqf);
+	return count;
 }
 
 unsigned int uk_allocpool_maxcount(struct uk_allocpool *p)
@@ -327,6 +358,7 @@ struct uk_allocpool *uk_allocpool_init(void *base, __sz len,
 
 	p->free_obj_count = p->obj_count;
 	UK_INIT_LIST_HEAD(&p->free_obj);
+	uk_alloc_smp_lock_init(&p->lock);
 
 	p->obj_len         = obj_alen;
 	p->obj_align       = obj_align;
