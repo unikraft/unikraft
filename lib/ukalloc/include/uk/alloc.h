@@ -40,6 +40,9 @@
 #include <uk/assert.h>
 #include <uk/essentials.h>
 #include <errno.h>
+#if CONFIG_LIBUKALLOC_IFSTATS && CONFIG_HAVE_SMP
+#include <uk/arch/spinlock.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,6 +118,9 @@ struct uk_alloc {
 
 #if CONFIG_LIBUKALLOC_IFSTATS
 	struct uk_alloc_stats _stats;
+#if CONFIG_HAVE_SMP
+	__spinlock _stats_lock;
+#endif
 #endif
 
 	/* internal */

@@ -98,6 +98,9 @@ long uk_alloc_pmaxalloc_compat(struct uk_alloc *a);
 
 #if CONFIG_LIBUKALLOC_IFSTATS_GLOBAL
 extern struct uk_alloc_stats _uk_alloc_stats_global;
+#if CONFIG_HAVE_SMP
+extern __spinlock _uk_alloc_stats_global_lock;
+#endif
 #endif /* CONFIG_LIBUKALLOC_IFSTATS_GLOBAL */
 
 /* NOTE: Please do not use this function directly */
@@ -125,8 +128,9 @@ static inline void _uk_alloc_stats_refresh_minmax(struct uk_alloc_stats *stats)
 static inline void _uk_alloc_stats_count_alloc(struct uk_alloc_stats *stats,
 					       void *ptr, __sz size)
 {
-	/* TODO: SMP safety */
+#if !CONFIG_HAVE_SMP
 	uk_preempt_disable();
+#endif
 	if (likely(ptr)) {
 		stats->tot_nb_allocs++;
 
@@ -137,15 +141,18 @@ static inline void _uk_alloc_stats_count_alloc(struct uk_alloc_stats *stats,
 	} else {
 		stats->nb_enomem++;
 	}
+#if !CONFIG_HAVE_SMP
 	uk_preempt_enable();
+#endif
 }
 
 /* NOTE: Please do not use this function directly */
 static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 					      void *ptr, __sz size)
 {
-	/* TODO: SMP safety */
+#if !CONFIG_HAVE_SMP
 	uk_preempt_disable();
+#endif
 	if (likely(ptr)) {
 		stats->tot_nb_frees++;
 
@@ -153,14 +160,52 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 		stats->cur_mem_use -= size;
 		_uk_alloc_stats_refresh_minmax(stats);
 	}
+#if !CONFIG_HAVE_SMP
 	uk_preempt_enable();
+#endif
 }
+
+#if CONFIG_HAVE_SMP
+static inline void
+_uk_alloc_stats_count_alloc_smp(struct uk_alloc_stats *s, __spinlock *lock,
+				void *ptr, __sz size)
+{
+	unsigned long irqf;
+
+	uk_alloc_smp_lock(lock, irqf);
+	_uk_alloc_stats_count_alloc(s, ptr, size);
+	uk_alloc_smp_unlock(lock, irqf);
+}
+
+static inline void
+_uk_alloc_stats_count_free_smp(struct uk_alloc_stats *s, __spinlock *lock,
+			       void *ptr, __sz size)
+{
+	unsigned long irqf;
+
+	uk_alloc_smp_lock(lock, irqf);
+	_uk_alloc_stats_count_free(s, ptr, size);
+	uk_alloc_smp_unlock(lock, irqf);
+}
+
+#define _uk_alloc_stats_alloc(s, lock, ptr, size) \
+	_uk_alloc_stats_count_alloc_smp((s), (lock), (ptr), (size))
+#define _uk_alloc_stats_free(s, lock, ptr, size) \
+	_uk_alloc_stats_count_free_smp((s), (lock), (ptr), (size))
+#else /* !CONFIG_HAVE_SMP */
+#define _uk_alloc_stats_alloc(s, lock, ptr, size) \
+	_uk_alloc_stats_count_alloc((s), (ptr), (size))
+#define _uk_alloc_stats_free(s, lock, ptr, size) \
+	_uk_alloc_stats_count_free((s), (ptr), (size))
+#endif /* !CONFIG_HAVE_SMP */
 
 #if CONFIG_LIBUKALLOC_IFSTATS_GLOBAL
 #define _uk_alloc_stats_global_count_alloc(ptr, size) \
-	_uk_alloc_stats_count_alloc(&_uk_alloc_stats_global, (ptr), (size))
+	_uk_alloc_stats_alloc(&_uk_alloc_stats_global, \
+			      &_uk_alloc_stats_global_lock, (ptr), (size))
 #define _uk_alloc_stats_global_count_free(ptr, freed_size) \
-	_uk_alloc_stats_count_free(&_uk_alloc_stats_global, (ptr), (freed_size))
+	_uk_alloc_stats_free(&_uk_alloc_stats_global, \
+			     &_uk_alloc_stats_global_lock, (ptr), (freed_size))
 #else /* !CONFIG_LIBUKALLOC_IFSTATS_GLOBAL */
 #define _uk_alloc_stats_global_count_alloc(ptr, size) \
 	do {} while (0)
@@ -175,8 +220,8 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 /* NOTE: If ptr is NULL, an ENOMEM event is counted */
 #define uk_alloc_stats_count_alloc(a, ptr, size)			\
 	do {								\
-		_uk_alloc_stats_count_alloc(&((a)->_stats),		\
-					    (ptr), (size));		\
+		_uk_alloc_stats_alloc(&(a)->_stats, &(a)->_stats_lock,	\
+				      (ptr), (size));			\
 		_uk_alloc_stats_global_count_alloc((ptr), (size));	\
 	} while (0)
 #define uk_alloc_stats_count_palloc(a, ptr, num_pages)			\
@@ -192,8 +237,8 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 /* Note: if ptr is NULL, nothing is counted */
 #define uk_alloc_stats_count_free(a, ptr, freed_size)			\
 	do {								\
-		_uk_alloc_stats_count_free(&((a)->_stats),		\
-					   (ptr), (freed_size));	\
+		_uk_alloc_stats_free(&(a)->_stats, &(a)->_stats_lock,	\
+				     (ptr), (freed_size));		\
 		_uk_alloc_stats_global_count_free((ptr), (freed_size));	\
 	} while (0)
 #define uk_alloc_stats_count_pfree(a, ptr, num_pages)			\
@@ -201,7 +246,10 @@ static inline void _uk_alloc_stats_count_free(struct uk_alloc_stats *stats,
 				  ((__sz) (num_pages)) << __PAGE_SHIFT)
 
 #define uk_alloc_stats_reset(a)						\
-	memset(&(a)->_stats, 0, sizeof((a)->_stats))
+	do {								\
+		memset(&(a)->_stats, 0, sizeof((a)->_stats));		\
+		uk_alloc_smp_lock_init(&(a)->_stats_lock);		\
+	} while (0)
 
 #else /* !CONFIG_LIBUKALLOC_IFSTATS */
 #define uk_alloc_stats_count_alloc(a, ptr, size) do {} while (0)
