@@ -141,6 +141,9 @@ static void __noreturn ukplat_entry2(void *arg __unused)
 void _ukplat_entry(struct ukplat_bootinfo *bi)
 {
 	void *bstack;
+#if CONFIG_HAVE_SMP
+	unsigned int ipi_irqs[2];
+#endif
 	int rc;
 
 	/* Initialize LCPU of bootstrap processor */
@@ -157,10 +160,13 @@ void _ukplat_entry(struct ukplat_bootinfo *bi)
 		UK_CRASH("Interrupt controller init failed: %d\n", rc);
 
 #if CONFIG_HAVE_SMP
-	rc = uk_lcpu_mp_init(CONFIG_LIBUKLCPU_RUN_IRQ,
-			     CONFIG_LIBUKLCPU_WAKEUP_IRQ);
+	rc = uk_intctlr_irq_alloc(ipi_irqs, ARRAY_SIZE(ipi_irqs));
 	if (unlikely(rc))
-		uk_pr_err("SMP init failed: %d\n", rc);
+		UK_CRASH("Could not allocate SMP interrupt vectors: %d\n", rc);
+
+	rc = uk_lcpu_mp_init(ipi_irqs[0], ipi_irqs[1]);
+	if (unlikely(rc))
+		UK_CRASH("SMP init failed: %d\n", rc);
 #endif /* CONFIG_HAVE_SMP */
 
 	/* Allocate boot stack */
