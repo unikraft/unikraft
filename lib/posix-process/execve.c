@@ -74,6 +74,33 @@ static int pprocess_cleanup(struct posix_process *pprocess)
 	return 0;
 }
 
+#if CONFIG_HAVE_SMP
+static int pprocess_exec_begin(struct posix_process *process)
+{
+	unsigned long flags;
+	int rc = 0;
+
+	flags = pprocess_lock_acquire();
+	if (process->exiting)
+		rc = -ESRCH;
+	else if (process->executing)
+		rc = -EAGAIN;
+	else
+		process->executing = true;
+	pprocess_lock_release(flags);
+	return rc;
+}
+
+static void pprocess_exec_end(struct posix_process *process)
+{
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	process->executing = false;
+	pprocess_lock_release(flags);
+}
+#endif /* CONFIG_HAVE_SMP */
+
 UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		      char *const *, argv,
 		      char *const *, envp)
@@ -82,6 +109,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	struct uk_binfmt_loader_args loader_args;
 	struct ukarch_execenv *execenv_new;
 	struct uk_thread *this_thread;
+	struct posix_process *process;
 	struct ukarch_ctx ctx_old;
 	void *stack_old;
 	void *stack_new;
@@ -96,6 +124,13 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 
 	this_thread = uk_thread_current();
 	UK_ASSERT(this_thread);
+	process = uk_pprocess_current();
+	UK_ASSERT(process);
+#if CONFIG_HAVE_SMP
+	rc = pprocess_exec_begin(process);
+	if (rc)
+		return rc;
+#endif
 
 	loader_args.argv = (const char **)argv;
 	loader_args.envp = (const char **)envp;
@@ -119,7 +154,8 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	stack_new = uk_malloc(this_thread->_mem.stack_a, STACK_SIZE);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
-		return -ENOMEM;
+		rc = -ENOMEM;
+		goto err_finish_exec;
 	}
 
 	loader_args.stack_size = STACK_SIZE;
@@ -170,7 +206,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		uk_pr_err("execve event error (%d)\n", rc);
 		goto err_free_stack_new;
 	}
-	pprocess_cleanup(uk_pprocess_current());
+	pprocess_cleanup(process);
 
 	/* Prepare switch to the new context.
 	 *
@@ -192,11 +228,18 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 			       1, /* keep regs */
 			       execve_ctx_switch,
 			       (long)execenv_new, (long)stack_old);
+#if CONFIG_HAVE_SMP
+	pprocess_exec_end(process);
+#endif
 	ukarch_ctx_switch(&ctx_old, &loader_args.ctx);
 	UK_BUG(); /* noreturn */
 
 err_free_stack_new:
 	uk_free(this_thread->_mem.stack_a, stack_new);
 
+err_finish_exec:
+#if CONFIG_HAVE_SMP
+	pprocess_exec_end(process);
+#endif
 	return rc;
 }
