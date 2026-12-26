@@ -61,6 +61,10 @@
 #include <uk/spinlock.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
+#if CONFIG_LIBPOSIX_FUTEX_TEST
+#include <uk/alloc.h>
+#include <uk/test.h>
+#endif
 
 /** @struct uk_futex
  *  @brief Futex structure.
@@ -404,16 +408,18 @@ static int pthread_exit_handler(void *arg)
 	struct uk_list_head *itr, *tmp;
 	struct uk_thread *child;
 	struct uk_futex *f;
+	pid_t *clear_ref;
 
 	UK_ASSERT(arg);
 
 	event_data = (struct posix_process_ptexit_event_data *)arg;
 	child = event_data->thread;
+	clear_ref = uk_thread_uktls_var(child, child_tid_clear_ref);
 
 	/* Clear child TID at the stored reference */
-	if (child_tid_clear_ref != NULL) {
-		*((pid_t *)child_tid_clear_ref) = 0;
-		futex_wake((uint32_t *)child_tid_clear_ref, 0);
+	if (clear_ref) {
+		uk_store_n(clear_ref, 0);
+		futex_wake((uint32_t *)clear_ref, 1);
 	}
 
 	/* Clear this thread's entries from the list */
@@ -431,5 +437,39 @@ static int pthread_exit_handler(void *arg)
 }
 
 POSIX_PROCESS_PTEXIT_HANDLER_PRIO(pthread_exit_handler, UK_PRIO_EARLIEST);
+
+#if CONFIG_LIBPOSIX_FUTEX_TEST
+UK_TESTCASE(posix_futex_exit, clear_tid_of_exiting_thread)
+{
+	pid_t caller_tid = 1, child_tid = 2;
+	pid_t *saved = child_tid_clear_ref;
+	struct uk_alloc *a = uk_alloc_get_default();
+	const struct clone_args args = {
+		.flags = CLONE_CHILD_CLEARTID,
+		.child_tid = (__uptr)(&child_tid),
+	};
+	struct posix_process_clone_event_data clone = { .cl_args = &args };
+	struct posix_process_ptexit_event_data event;
+
+	clone.child = uk_thread_create_container(a, NULL, 0, a, 0, a, true,
+						 "clear-tid-test", NULL, NULL);
+	UK_TEST_EXPECT_NOT_NULL(clone.child);
+	if (!clone.child)
+		return;
+	event = (struct posix_process_ptexit_event_data) {
+		.thread = clone.child,
+		.tid = child_tid,
+	};
+	pfutex_child_cleartid(&clone);
+	child_tid_clear_ref = &caller_tid;
+	pthread_exit_handler(&event);
+	child_tid_clear_ref = saved;
+	uk_thread_release(clone.child);
+	UK_TEST_EXPECT_SNUM_EQ(child_tid, 0);
+	UK_TEST_EXPECT_SNUM_EQ(caller_tid, 1);
+}
+
+uk_testsuite_register(posix_futex_exit, NULL);
+#endif /* CONFIG_LIBPOSIX_FUTEX_TEST */
 
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
