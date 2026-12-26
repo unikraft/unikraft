@@ -359,21 +359,29 @@ no_pku:
 no_avx512:
 #endif /* !__AVX512F__ */
 
-#if CONFIG_HAVE_SYSCALL
-	/* Program this CPU's SYSCALL/SYSRET MSRs before entering the runtime
-	 * entry point. Keep the caller-owned startup stack aligned and preserve
-	 * the boot argument in %rsi.
-	 */
+#if CONFIG_HAVE_SYSCALL || (CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING)
+	/* Align the startup stack for calls and preserve the boot argument. */
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
 	andq	$~0xf, %rsp
 	pushq	%rsi
 	subq	$0x8, %rsp
+
+#if CONFIG_HAVE_SYSCALL
 	call	ukplat_x86_64_syscall_init_cpu
-	addq	$0x8, %rsp
-	popq	%rsi
 	testl	%eax, %eax
 	jnz	fail
 #endif /* CONFIG_HAVE_SYSCALL */
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+	/* Prepare local attributes before runtime can install page tables. */
+	xorl	%edi, %edi
+	call	uk_plat_native_paging_init_cpu
+	testl	%eax, %eax
+	jnz	fail
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
+
+	addq	$0x8, %rsp
+	popq	%rsi
+#endif
 
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SARG_SYM), %rdi
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SENTRY_SYM), %rax
