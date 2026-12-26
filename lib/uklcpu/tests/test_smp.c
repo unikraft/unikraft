@@ -6,6 +6,9 @@
 #include <uk/arch/tls.h>
 #include <uk/arch/util.h>
 #include <uk/lcpu.h>
+#if CONFIG_LIBUKPLAT_NATIVE_PAGING
+#include <uk/plat/pal/pt.h>
+#endif
 #include <uk/plat/time.h>
 #include <uk/test.h>
 
@@ -25,6 +28,7 @@ struct startup_probe {
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	__u64 efer;
 	__u64 pat;
+	__paddr_t pt_root;
 #endif
 };
 
@@ -79,6 +83,7 @@ static void __noreturn secondary_entry(struct uk_lcpu *lcpu)
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	probe->efer = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_EFER);
 	probe->pat = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_PAT);
+	probe->pt_root = uk_pal_pt_read_base();
 #endif
 	if (!probe->result)
 		probe->result = check_context(probe);
@@ -138,6 +143,7 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 	probes[0].idt_base = read_idt_base();
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	probes[0].pat = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_PAT);
+	probes[0].pt_root = uk_pal_pt_read_base();
 #endif
 	syscall_star = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_STAR);
 	syscall_lstar = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_LSTAR);
@@ -175,6 +181,7 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 		UK_TEST_EXPECT(probes[i].efer & UK_ARCH_X86_64_EFER_NXE);
 		UK_TEST_EXPECT_SNUM_EQ(probes[i].pat, probes[0].pat);
+		UK_TEST_EXPECT_SNUM_EQ(probes[i].pt_root, probes[0].pt_root);
 #endif
 		count = 1;
 		rc = uk_lcpu_run(&targets[i - 1], &count, &call,
