@@ -54,10 +54,13 @@
 
 #include <stdint.h>
 
+#include <kvm/tscclock.h>
+
 #include <uk/arch/util.h>
 #include <uk/lcpu.h>
 #include <uk/pcpuvar.h>
 #include <uk/plat/time.h>
+#include <uk/plat/spinlock.h>
 #include <uk/timeconv.h>
 #include <uk/print.h>
 #include <uk/assert.h>
@@ -334,6 +337,41 @@ __u64 tscclock_epochoffset(void)
  */
 #define PIT_MIN_DELTA	16
 
+#if CONFIG_HAVE_SMP
+static __spinlock pit_lock = UKARCH_SPINLOCK_INITIALIZER();
+static __u64 pit_deadline[CONFIG_UKPLAT_CPU_MAXCOUNT];
+
+__isr void tscclock_timer_irq(void)
+{
+	__u64 idx;
+
+	/* The PIT interrupt arrives on the bootstrap CPU. */
+	for (idx = 1; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
+		unsigned int count = 1;
+
+		if (__atomic_load_n(&pit_deadline[idx], __ATOMIC_RELAXED))
+			(void)uk_lcpu_wakeup(&idx, &count);
+	}
+}
+
+static __u64 pit_arm_ticks(__u64 until)
+{
+	__u64 now, delta;
+	unsigned int i;
+
+	for (i = 0; i < CONFIG_UKPLAT_CPU_MAXCOUNT; i++) {
+		__u64 deadline =
+			__atomic_load_n(&pit_deadline[i], __ATOMIC_RELAXED);
+
+		if (deadline && deadline < until)
+			until = deadline;
+	}
+	now = ukplat_monotonic_clock();
+	delta = until > now ? until - now : 0;
+	return MAX(2ULL, uk_arch_x86_64_mul64_32(delta, pit_mult));
+}
+#endif /* CONFIG_HAVE_SMP */
+
 /*
  * Returns early if any interrupts are serviced, or if the requested delay is
  * too short. Must be called with interrupts disabled, will enable interrupts
@@ -350,10 +388,19 @@ static void tscclock_cpu_block(__u64 until)
 	__u64 now, delta_ns;
 	__u64 delta_ticks;
 	unsigned int ticks;
+#if CONFIG_HAVE_SMP
+	__u64 idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+
+	UK_ASSERT(idx < CONFIG_UKPLAT_CPU_MAXCOUNT);
+#endif
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 
 	now = ukplat_monotonic_clock();
+#if CONFIG_HAVE_SMP
+	if (until <= now)
+		return;
+#endif
 
 	/*
 	 * Compute delta in PIT ticks. Return if it is less than minimum safe
@@ -374,6 +421,11 @@ static void tscclock_cpu_block(__u64 until)
 		return;
 	}
 
+#if CONFIG_HAVE_SMP
+	ukarch_spin_lock(&pit_lock);
+	__atomic_store_n(&pit_deadline[idx], until, __ATOMIC_RELAXED);
+	delta_ticks = pit_arm_ticks(until);
+#endif
 	/*
 	 * Program the timer to interrupt the CPU after the delay has expired.
 	 * Maximum timer delay is 65535 ticks.
@@ -390,6 +442,9 @@ static void tscclock_cpu_block(__u64 until)
 	ticks -= 1;
 	uk_arch_x86_64_outb(TIMER_CNTR, ticks & 0xff);
 	uk_arch_x86_64_outb(TIMER_CNTR, ticks >> 8);
+#if CONFIG_HAVE_SMP
+	ukarch_spin_unlock(&pit_lock);
+#endif
 
 	/*
 	 * Wait for any interrupt. If we got an interrupt then just
@@ -402,6 +457,11 @@ static void tscclock_cpu_block(__u64 until)
 	 * and no other, but this will do for now.
 	 */
 	uk_lcpu_halt_irq();
+#if CONFIG_HAVE_SMP
+	ukarch_spin_lock(&pit_lock);
+	__atomic_store_n(&pit_deadline[idx], 0, __ATOMIC_RELAXED);
+	ukarch_spin_unlock(&pit_lock);
+#endif
 }
 
 #if CONFIG_HAVE_SMP

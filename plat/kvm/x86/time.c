@@ -56,13 +56,11 @@ __nsec ukplat_wall_clock(void)
 	return tscclock_monotonic() + tscclock_epochoffset();
 }
 
-/* NB: If this ever does more than an immediate return, it will need to be
- * compiled with NO_X86_EXTREGS_FLAGS to prevent potential clobbering of
- * registers that are not saved on interrupt handling.
- */
-static int timer_handler(void *arg __unused)
+static __isr int timer_handler(void *arg __unused)
 {
-	/* Yes, we handled the irq. */
+#if CONFIG_HAVE_SMP
+	tscclock_timer_irq();
+#endif
 	return 1;
 }
 
