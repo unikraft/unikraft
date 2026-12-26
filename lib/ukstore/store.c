@@ -176,13 +176,13 @@ static void free_object(struct uk_store_object *object)
 
 static struct uk_store_object *get_obj_by_id(unsigned int lib_id, __u64 obj_id)
 {
-	struct uk_store_object *obj = NULL;
+	struct uk_store_object *obj;
 
 	uk_list_for_each_entry(obj, &dynamic_heads[lib_id], object_head)
 		if (obj->id == obj_id)
-			break;
+			return obj;
 
-	return obj;
+	return NULL;
 }
 
 struct uk_store_object *
@@ -376,16 +376,13 @@ const struct uk_store_entry *uk_store_static_entry_get(__u16 libid,
 const struct uk_store_entry *
 uk_store_obj_entry_get(struct uk_store_object *object, __u64 entry_id)
 {
-	struct uk_store_object_entry *res = NULL;
+	struct uk_store_object_entry *res;
 
 	UK_ASSERT(object);
 
 	uk_list_for_each_entry(res, &object->entry_head, list_head)
 		if (res->entry.id == entry_id)
-			break;
-
-	if (res)
-		return &res->entry;
+			return &res->entry;
 
 	return NULL;
 }
