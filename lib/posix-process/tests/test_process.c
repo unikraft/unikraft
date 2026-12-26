@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
+#include <uk/alloc.h>
+#include <uk/errptr.h>
 #include <uk/test.h>
 
 #include "../process.h"
@@ -15,6 +17,37 @@ UK_TESTCASE(posix_process, pid_lookup_bounds)
 {
 	UK_TEST_EXPECT_NULL(pid2pprocess(-1));
 	UK_TEST_EXPECT_NULL(pid2pprocess(TIDMAP_SIZE));
+}
+
+UK_TESTCASE(posix_process, release_unstarted_thread)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct posix_process *process = pid2pprocess(UK_PID_INIT);
+	struct posix_thread *pthread;
+	struct uk_thread *thread;
+	pid_t tid;
+
+	if (CONFIG_LIBPOSIX_PROCESS_MAX_PID == UK_PID_INIT)
+		return;
+	UK_TEST_EXPECT_NOT_NULL(process);
+	if (!process)
+		return;
+	thread = uk_thread_create_container(a, NULL, 0, a, 0, a, true,
+					    "posix-exit-test", NULL, NULL);
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		return;
+	pthread = pprocess_create_pthread(process, thread);
+	UK_TEST_EXPECT(!PTRISERR(pthread));
+	if (PTRISERR(pthread)) {
+		uk_thread_uktls_var(thread, pthread_self) = NULL;
+		uk_thread_release(thread);
+		return;
+	}
+	tid = pthread->tid;
+	uk_thread_release(thread);
+	UK_TEST_EXPECT_NULL(tid2pthread(tid));
+	UK_TEST_EXPECT_PTR_EQ(pid2pprocess(UK_PID_INIT), process);
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
