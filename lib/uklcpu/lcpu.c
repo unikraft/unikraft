@@ -547,7 +547,7 @@ lcpu_wait_err:
 	return rc;
 }
 
-int uk_lcpu_wakeup(const __u64 lcpuidx[], unsigned int *num)
+__isr int uk_lcpu_wakeup(const __u64 lcpuidx[], unsigned int *num)
 {
 	__u64 this_cpu_id = uk_pcpuvar_current_get(uk_pcpuvar_cpu_id);
 	struct uk_lcpu *lcpu;

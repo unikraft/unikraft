@@ -103,6 +103,7 @@ struct uk_sched {
 	/* internal */
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
+	__u64 lcpu_idx;
 #endif
 	bool is_started;
 	struct uk_thread_list thread_list;
@@ -134,6 +135,12 @@ static inline void uk_sched_yield(void)
 int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t);
 
 int uk_sched_thread_remove(struct uk_thread *t);
+
+#if CONFIG_HAVE_SMP
+/* Return the scheduler after it has started on the specified logical CPU. */
+__isr struct uk_sched *uk_sched_get_cpu(__u64 idx);
+__isr void uk_sched_kick_cpu(struct uk_sched *s);
+#endif /* CONFIG_HAVE_SMP */
 
 static inline void uk_sched_thread_blocked(struct uk_thread *t)
 {

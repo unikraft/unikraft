@@ -49,22 +49,54 @@
 
 struct uk_sched *uk_sched_head;
 
+#if CONFIG_HAVE_SMP
+static __spinlock sched_list_lock = UKARCH_SPINLOCK_INITIALIZER();
+static struct uk_sched *sched_by_lcpu[CONFIG_UKPLAT_CPU_MAXCOUNT];
+
+__isr struct uk_sched *uk_sched_get_cpu(__u64 idx)
+{
+	if (idx >= CONFIG_UKPLAT_CPU_MAXCOUNT)
+		return NULL;
+
+	return __atomic_load_n(&sched_by_lcpu[idx], __ATOMIC_ACQUIRE);
+}
+
+__isr void uk_sched_kick_cpu(struct uk_sched *s)
+{
+	__u64 target = __atomic_load_n(&s->lcpu_idx, __ATOMIC_RELAXED);
+	unsigned int count = 1;
+
+	if (target == uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx) ||
+	    uk_sched_get_cpu(target) != s)
+		return;
+
+	(void)uk_lcpu_wakeup(&target, &count);
+}
+#endif /* CONFIG_HAVE_SMP */
+
 __uk_pcpuvar struct uk_thread *__uk_sched_thread_current;
 
 int uk_sched_register(struct uk_sched *s)
 {
-	struct uk_sched *this = uk_sched_head;
+	struct uk_sched *this;
+#if CONFIG_HAVE_SMP
+	unsigned long flags;
 
-	if (!uk_sched_head) {
+	ukplat_spin_lock_irqsave(&sched_list_lock, flags);
+#endif
+	this = uk_sched_head;
+
+	if (!this) {
 		uk_sched_head = s;
-		s->next = NULL;
-		return 0;
+	} else {
+		while (this->next)
+			this = this->next;
+		this->next = s;
 	}
-
-	while (this && this->next)
-		this = this->next;
-	this->next = s;
 	s->next = NULL;
+#if CONFIG_HAVE_SMP
+	ukplat_spin_unlock_irqrestore(&sched_list_lock, flags);
+#endif
 	return 0;
 }
 
@@ -210,12 +242,21 @@ int uk_sched_start(struct uk_sched *s)
 	int ret;
 #if CONFIG_HAVE_SMP
 	unsigned long flags;
+	__u64 idx;
 #endif
 
 	UK_ASSERT(s);
 	UK_ASSERT(s->sched_start);
 	UK_ASSERT(!s->is_started);
 	UK_ASSERT(!uk_thread_current()); /* No other thread runs */
+
+#if CONFIG_HAVE_SMP
+	idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	if (unlikely(idx >= CONFIG_UKPLAT_CPU_MAXCOUNT))
+		return -EINVAL;
+	if (unlikely(uk_sched_get_cpu(idx)))
+		return -EBUSY;
+#endif
 
 	/* Allocate an `uk_thread` instance for current context
 	 * NOTE: We assume that if we have a TLS pointer, it points to
@@ -257,11 +298,20 @@ int uk_sched_start(struct uk_sched *s)
 	ret = s->sched_start(s, main_thread);
 	if (ret < 0)
 		goto err_unset_thread_current;
+#if !CONFIG_HAVE_SMP
 	s->is_started = true;
+#endif
 
 #if CONFIG_LIBUKSCHED_STATS
 	s->start_time = (__u64)ukplat_monotonic_clock();
 #endif /* CONFIG_LIBUKSCHED_STATS */
+
+#if CONFIG_HAVE_SMP
+	s->is_started = true;
+	uk_lcpu_startup_complete();
+	__atomic_store_n(&s->lcpu_idx, idx, __ATOMIC_RELAXED);
+	__atomic_store_n(&sched_by_lcpu[idx], s, __ATOMIC_RELEASE);
+#endif
 
 	return 0;
 
@@ -409,6 +459,9 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 {
 	unsigned long flags;
 	int rc;
+#if CONFIG_HAVE_SMP
+	bool runnable = false;
+#endif
 
 	UK_ASSERT(s);
 	UK_ASSERT(t);
@@ -421,6 +474,7 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 		goto out;
 
 #if CONFIG_HAVE_SMP
+	runnable = uk_thread_is_runnable(t);
 	UK_TAILQ_INSERT_TAIL(&s->thread_list, t, thread_list);
 	__atomic_store_n(&t->sched, s, __ATOMIC_RELEASE);
 #else
@@ -429,6 +483,10 @@ int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t)
 #endif
 out:
 	uk_sched_unlock_irqrestore(s, flags);
+#if CONFIG_HAVE_SMP
+	if (runnable)
+		uk_sched_kick_cpu(s);
+#endif
 	return rc;
 }
 

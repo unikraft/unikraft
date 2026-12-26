@@ -33,6 +33,7 @@ _uk_thread_wake_transition(struct uk_thread *thread,
 {
 #if CONFIG_HAVE_SMP
 	struct uk_sched *s = _uk_thread_lock_sched(thread);
+	bool woken = false;
 
 	if (uk_thread_is_exited(thread))
 		goto out;
@@ -40,17 +41,22 @@ _uk_thread_wake_transition(struct uk_thread *thread,
 	if (!uk_thread_is_runnable(thread)) {
 		uk_thread_set_runnable(thread);
 #if CONFIG_HAVE_SMP
-		if (s)
+		if (s) {
+			notify(thread);
+			woken = true;
+		}
 #else
 		if (thread->sched)
-#endif
 			notify(thread);
+#endif
 	}
 	thread->wakeup_time = 0LL;
 #if CONFIG_HAVE_SMP
 out:
 	if (s)
 		ukarch_spin_unlock(&s->lock);
+	if (woken)
+		uk_sched_kick_cpu(s);
 #endif
 }
 
