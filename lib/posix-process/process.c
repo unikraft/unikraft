@@ -559,7 +559,7 @@ static void posix_thread_fini(struct uk_thread *thread)
 	UK_ASSERT(pprocess);
 
 	/* Terminate and release thread */
-	pprocess_exit_pthread(pthread_self, POSIX_THREAD_EXITED, 0);
+	pprocess_exit_pthread(pthread, POSIX_THREAD_EXITED, 0);
 
 	/* If last thread, also release the process */
 	if  (uk_list_empty(&pprocess->threads)) {
