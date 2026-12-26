@@ -36,6 +36,10 @@
  */
 __uk_pcpuvar struct uk_lcpu uk_lcpus;
 
+#if CONFIG_HAVE_SMP
+static __uk_pcpuvar __u64 lcpu_startup_pending;
+#endif
+
 static const struct uk_lcpu_pm_ops *pm_ops;
 
 unsigned int uk_lcpu_discovered_count(void)
@@ -100,6 +104,7 @@ int uk_lcpu_init(struct uk_lcpu *this_lcpu)
 
 #if CONFIG_HAVE_SMP
 	this_lcpu->fn.fn = __NULL;
+	uk_pcpuvar_current_set(lcpu_startup_pending, 1);
 #endif /* CONFIG_HAVE_SMP */
 
 	/* Write back changes before marking CPU as online */
@@ -257,15 +262,21 @@ int uk_lcpu_mp_init(unsigned long run_irq, unsigned long wakeup_irq)
 	return 0;
 }
 
+void uk_lcpu_startup_complete(void)
+{
+	unsigned long irqf = uk_lcpu_save_irqf();
+
+	if (uk_pcpuvar_current_get(lcpu_startup_pending)) {
+		uk_pcpuvar_current_set(lcpu_startup_pending, 0);
+		/* Preserve the busy counts of queued RUN requests. */
+		uk_dec(&uk_lcpu_get_current()->state);
+	}
+	uk_lcpu_restore_irqf(irqf);
+}
+
 void __noreturn uk_lcpu_idle(void)
 {
-	struct uk_lcpu *this_lcpu = uk_lcpu_get_current();
-
-	/* We are coming from BUSY0 state and want to transition to
-	 * IDLE state. However, there can be functions queued already
-	 * so we have to use a decrement here.
-	 */
-	uk_dec(&this_lcpu->state);
+	uk_lcpu_startup_complete();
 
 	/* Enable IRQs. If there are functions queued we will
 	 * immediately jump to the IRQ handler.

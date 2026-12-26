@@ -213,6 +213,13 @@ int uk_lcpu_init(struct uk_lcpu *this_lcpu);
 int uk_lcpu_mp_init(unsigned long run_irq, unsigned long wakeup_irq);
 
 /**
+ * Marks the start of the current CPU as finished. The CPU then only counts as
+ * busy while it handles calls of uk_lcpu_run(). uk_lcpu_idle() calls this
+ * function too. Further calls have no effect.
+ */
+void uk_lcpu_startup_complete(void);
+
+/**
  * Finishes the start of the current CPU and waits for interrupts and for calls
  * of uk_lcpu_run(). The CPU keeps using its current stack. An own entry
  * function can set up TLS and an auxiliary stack before it calls this function.
