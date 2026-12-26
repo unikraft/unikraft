@@ -391,7 +391,11 @@ struct uk_vma_ops {
 };
 
 /**
- * Returns the currently active virtual address space.
+ * Returns the virtual address space registered on the calling CPU, or NULL
+ * if no virtual address space is registered there.
+ *
+ * A secondary CPU started directly with uk_lcpu_start() must call
+ * uk_vas_set_active() before using operations that require an active VAS.
  */
 struct uk_vas *uk_vas_get_active(void);
 

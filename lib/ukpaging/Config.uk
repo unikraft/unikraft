@@ -4,6 +4,8 @@ menuconfig LIBUKPAGING
 	depends on HAVE_DYNAMIC_MAPPINGS
 	depends on !HAVE_FIXMAP
 	select LIBUKPAL
+	select LIBUKLCPU if HAVE_SMP
+	select LIBUKPCPUVAR if HAVE_SMP
 	select LIBUKPT
 	select LIBUKFALLOC
 	select LIBUKFALLOCBUDDY

@@ -458,8 +458,12 @@ void uk_paging_tlb_flush(void)
 }
 
 /**
- * Returns the active page table (the one that defines the virtual address
- * space at the moment of the execution of this function).
+ * Returns the page table registered on the calling CPU, or NULL if this CPU
+ * has not activated a page table through the paging library yet.
+ *
+ * A secondary CPU started directly with uk_lcpu_start() must call
+ * uk_paging_pt_set_active() before using operations that require an active
+ * page table, even if the hardware already has one loaded.
  */
 struct uk_pagetable *uk_paging_pt_get_active(void);
 

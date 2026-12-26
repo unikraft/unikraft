@@ -155,6 +155,25 @@ struct ukboot_ap {
 };
 
 static struct ukboot_ap boot_aps[CONFIG_UKPLAT_CPU_MAXCOUNT];
+#if CONFIG_LIBUKPAGING
+static struct uk_pagetable *boot_ap_pt;
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+static struct uk_vas *boot_ap_vas;
+#endif /* CONFIG_LIBUKVMEM */
+
+static int boot_ap_activate_memory(void)
+{
+#if CONFIG_LIBUKVMEM
+	if (boot_ap_vas)
+		return uk_vas_set_active(boot_ap_vas);
+#endif /* CONFIG_LIBUKVMEM */
+#if CONFIG_LIBUKPAGING
+	if (boot_ap_pt)
+		return uk_paging_pt_set_active(boot_ap_pt);
+#endif /* CONFIG_LIBUKPAGING */
+	return 0;
+}
 
 static __noinline __noreturn void boot_ap_schedule(struct ukboot_ap *ap)
 {
@@ -182,6 +201,8 @@ static __noreturn void boot_ap_entry(struct uk_lcpu *lcpu)
 	ap = &boot_aps[idx];
 
 	rc = uk_lcpu_init(lcpu);
+	if (!rc)
+		rc = boot_ap_activate_memory();
 	if (unlikely(rc)) {
 		__atomic_store_n(&ap->error, rc, __ATOMIC_RELEASE);
 		uk_lcpu_halt();
@@ -206,6 +227,13 @@ static void boot_start_ap_schedulers(struct uk_alloc *a, struct uk_alloc *sa,
 		return;
 	if (unlikely(cpus > CONFIG_UKPLAT_CPU_MAXCOUNT))
 		UK_CRASH("Found %u CPUs beyond the configured limit\n", cpus);
+
+#if CONFIG_LIBUKPAGING
+	boot_ap_pt = uk_paging_pt_get_active();
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+	boot_ap_vas = uk_vas_get_active();
+#endif /* CONFIG_LIBUKVMEM */
 
 	for (i = 1; i < cpus; i++) {
 		struct ukboot_ap *ap = &boot_aps[i];

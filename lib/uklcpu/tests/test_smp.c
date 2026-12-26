@@ -6,11 +6,17 @@
 #include <uk/arch/tls.h>
 #include <uk/arch/util.h>
 #include <uk/lcpu.h>
+#if CONFIG_LIBUKPAGING
+#include <uk/paging.h>
+#endif /* CONFIG_LIBUKPAGING */
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 #include <uk/plat/pal/pt.h>
 #endif
 #include <uk/plat/time.h>
 #include <uk/test.h>
+#if CONFIG_LIBUKVMEM
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM */
 
 #define AP_STACK_SIZE	(64 * 1024)
 #define AP_TLS_SIZE	(16 * 1024)
@@ -25,6 +31,12 @@ struct startup_probe {
 	__uptr tlsp;
 	__uptr auxsp;
 	__u64 idt_base;
+#if CONFIG_LIBUKPAGING
+	struct uk_pagetable *active_pt;
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+	struct uk_vas *active_vas;
+#endif /* CONFIG_LIBUKVMEM */
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	__u64 efer;
 	__u64 pat;
@@ -91,6 +103,12 @@ static void __noreturn secondary_entry(struct uk_lcpu *lcpu)
 	uk_lcpu_tlsp_set(probe->tlsp);
 	uk_lcpu_init_auxsp(probe->auxsp, probe->tlsp);
 	probe->idt_base = read_idt_base();
+#if CONFIG_LIBUKPAGING
+	probe->active_pt = uk_paging_pt_get_active();
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+	probe->active_vas = uk_vas_get_active();
+#endif /* CONFIG_LIBUKVMEM */
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	probe->efer = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_EFER);
 	probe->pat = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_PAT);
@@ -153,6 +171,12 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 
 	UK_TEST_EXPECT_ZERO(check_cpu_id());
 	probes[0].idt_base = read_idt_base();
+#if CONFIG_LIBUKPAGING
+	UK_TEST_EXPECT_NOT_NULL(uk_paging_pt_get_active());
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+	UK_TEST_EXPECT_NOT_NULL(uk_vas_get_active());
+#endif /* CONFIG_LIBUKVMEM */
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 	probes[0].pat = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_PAT);
 	probes[0].pt_root = uk_pal_pt_read_base();
@@ -190,6 +214,12 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 		for (j = 0; j < i; j++)
 			UK_TEST_EXPECT_SNUM_NQ(probes[j].idt_base,
 					       probes[i].idt_base);
+#if CONFIG_LIBUKPAGING
+		UK_TEST_EXPECT_NULL(probes[i].active_pt);
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+		UK_TEST_EXPECT_NULL(probes[i].active_vas);
+#endif /* CONFIG_LIBUKVMEM */
 #if CONFIG_LIBUKPLAT_NATIVE_PAGING
 		UK_TEST_EXPECT(probes[i].efer & UK_ARCH_X86_64_EFER_NXE);
 		UK_TEST_EXPECT_SNUM_EQ(probes[i].pat, probes[0].pat);
