@@ -195,7 +195,7 @@ void gicv2_sgi_gen_to_list(__u32 sgintid, __u8 targetlist)
 /**
  * Forward the SGI to the CPU specified by cpuid.
  */
-static void gicv2_sgi_gen_to_cpu(__u8 sgintid, __u32 cpuid)
+static void gicv2_sgi_gen_to_cpu(__u8 sgintid, __u64 cpuid)
 {
 	gicv2_sgi_gen_to_list((__u32) sgintid, (__u8) (1 << (cpuid % 8)));
 }

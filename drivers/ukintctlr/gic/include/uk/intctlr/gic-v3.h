@@ -53,6 +53,11 @@
 #define ICC_SRE_EL1			S3_0_C12_C12_5
 #define ICC_IGRPEN1_EL1			S3_0_C12_C12_7
 
+#define ICC_SGI1R_AFF1_SHIFT		16
+#define ICC_SGI1R_INTID_SHIFT		24
+#define ICC_SGI1R_AFF2_SHIFT		32
+#define ICC_SGI1R_AFF3_SHIFT		48
+
 /*
  * Distributor and Redistributor registers
  */

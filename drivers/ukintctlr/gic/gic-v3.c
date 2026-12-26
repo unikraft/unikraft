@@ -214,27 +214,30 @@ static void gicv3_enable_irq(__u32 irq)
  * @sgintid the software generated interrupt id
  * @cpuid the id of the targeted cpu
  */
-static void gicv3_sgi_gen(__u8 sgintid, __u32 cpuid)
+static void gicv3_sgi_gen(__u8 sgintid, __u64 cpuid)
 {
-	__u64 sgi_register = 0, control_register_rss, type_register_rss;
-	__u64 range_selector = 0, extended_cpuid;
+	__u64 sgi_register, control_register_rss, type_register_rss;
+	__u64 range_selector = 0;
 	__u32 aff0;
-
-	extended_cpuid = (__u64) cpuid;
 
 	/* Only INTID 0-15 allocated to sgi */
 	UK_ASSERT(sgintid <= GICD_SGI_MAX_INITID);
-	sgi_register |= (sgintid << 24);
+	sgi_register = (__u64)sgintid << ICC_SGI1R_INTID_SHIFT;
 
-	/* Set affinity fields and optional range selector */
-	sgi_register |= (extended_cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF3_MASK) << 48;
-	sgi_register |= (extended_cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF2_MASK) << 32;
-	sgi_register |= (extended_cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF1_MASK) << 16;
+	sgi_register |= (cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF3_MASK) <<
+			(ICC_SGI1R_AFF3_SHIFT -
+			 UK_ARCH_ARM64_MPIDR_EL1_AFF3_SHIFT);
+	sgi_register |= (cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF2_MASK) <<
+			(ICC_SGI1R_AFF2_SHIFT -
+			 UK_ARCH_ARM64_MPIDR_EL1_AFF2_SHIFT);
+	sgi_register |= (cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF1_MASK) <<
+			(ICC_SGI1R_AFF1_SHIFT -
+			 UK_ARCH_ARM64_MPIDR_EL1_AFF1_SHIFT);
 	/**
 	 ** For affinity 0, we need to find which group of 16 values is
 	 ** represented by the TargetList field in ICC_SGI1R_EL1.
 	 **/
-	aff0 = extended_cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF0_MASK;
+	aff0 = cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF0_MASK;
 	if (aff0 >= 16) {
 		control_register_rss = UK_ARCH_ARM64_SYSREG_READ64(ICC_CTLR_EL1) & (1 << 18);
 		type_register_rss =  read_gicd32(GICD_TYPER)  & (1 << 26);
