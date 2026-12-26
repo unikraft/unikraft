@@ -397,7 +397,7 @@ err_out:
 static void schedcoop_test_init(struct schedcoop *c)
 {
 	/* Drive the normal queue callbacks in a detached scheduler. */
-	uk_sched_lock_init(&c->sched);
+	uk_sched_init_smp(&c->sched);
 	c->sched.thread_add = schedcoop_thread_add;
 	c->sched.thread_blocked = schedcoop_thread_blocked;
 	c->sched.thread_remove = schedcoop_thread_remove;

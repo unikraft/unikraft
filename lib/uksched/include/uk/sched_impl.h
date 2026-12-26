@@ -57,13 +57,18 @@ extern struct uk_sched *uk_sched_head;
 int uk_sched_register(struct uk_sched *s);
 
 #if CONFIG_HAVE_SMP
-#define uk_sched_lock_init(s)	ukarch_spin_init(&(s)->lock)
+static inline void uk_sched_init_smp(struct uk_sched *s)
+{
+	ukarch_spin_init(&s->lock);
+	s->lcpu_idx = CONFIG_UKPLAT_CPU_MAXCOUNT;
+}
+
 #define uk_sched_lock_irqsave(s, flags) \
 	ukplat_spin_lock_irqsave(&(s)->lock, flags)
 #define uk_sched_unlock_irqrestore(s, flags) \
 	ukplat_spin_unlock_irqrestore(&(s)->lock, flags)
 #else /* !CONFIG_HAVE_SMP */
-#define uk_sched_lock_init(s)		do { } while (0)
+#define uk_sched_init_smp(s)		do { } while (0)
 #define uk_sched_lock_irqsave(s, flags)	((flags) = uk_lcpu_save_irqf())
 #define uk_sched_unlock_irqrestore(s, flags) uk_lcpu_restore_irqf(flags)
 #endif /* !CONFIG_HAVE_SMP */
@@ -89,7 +94,7 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->thread_woken     = thread_woken_func; \
 		(s)->thread_woken_isr = thread_woken_isr_func; \
 		(s)->idle_thread      = idle_thread_func; \
-		uk_sched_lock_init(s); \
+		uk_sched_init_smp(s); \
 		uk_sched_register((s)); \
 		\
 		(s)->a = (sched_a); \
