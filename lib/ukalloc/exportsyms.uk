@@ -23,4 +23,5 @@ _uk_alloc_head
 uk_alloc_stats_get
 _uk_alloc_stats_global
 _uk_alloc_stats_global_lock
+_uk_alloc_stats_watch
 uk_alloc_stats_get_global
