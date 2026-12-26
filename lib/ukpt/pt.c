@@ -173,20 +173,30 @@ EXIT:
 /* Performs the "break" of a break-before-make sequence on a present entry
  * of an active hierarchy. See Arm ARM D8.17.1 and Intel SDM Vol. 3A 4.10.4.
  */
-static int pt_pte_break(struct uk_pt *pt, __vaddr_t tbl_vaddr,
+static int pt_pte_break(struct uk_pt *pt __maybe_unused, __vaddr_t tbl_vaddr,
 			unsigned int level, unsigned int idx, __vaddr_t vaddr)
 {
 	int rc;
 
+#if !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64
 	if (!uk_pt_isactive(pt))
 		return 0;
+#endif /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
 
 	rc = uk_pal_pte_write(tbl_vaddr, level, idx,
 			      UK_PAL_PT_Lx_PTE_INVALID(level));
 	if (unlikely(rc))
 		return rc;
 
+#if CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
+	/* The hierarchy can be active on another CPU. TLBI is broadcast. */
+	if (vaddr == UK_PAL_VADDR_INV)
+		uk_pal_tlb_flush();
+	else
+		uk_pal_tlb_flush_entry(vaddr);
+#else /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
 	uk_pal_tlb_flush_entry(vaddr);
+#endif /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
 
 	return 0;
 }

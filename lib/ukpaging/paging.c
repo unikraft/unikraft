@@ -13,6 +13,7 @@
 
 #include <string.h>
 #include <errno.h>
+#include <stdbool.h>
 
 #include <uk/config.h>
 #include <uk/arch/limits.h>
@@ -25,6 +26,7 @@
 #include <uk/plat/memory.h>
 #include <uk/print.h>
 #if CONFIG_HAVE_SMP
+#include <uk/atomic.h>
 #include <uk/lcpu.h>
 #include <uk/pcpuvar.h>
 #include <uk/plat/spinlock.h>
@@ -35,7 +37,7 @@ static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 			      __paddr_t *pt_paddr, unsigned int level);
 
 static inline void pg_pt_free(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
-			      unsigned int level);
+			      unsigned int level, bool defer);
 
 static int pg_page_split(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 __vaddr_t vaddr, unsigned int level);
@@ -196,7 +198,7 @@ static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 						pte_idx, UK_PAL_VADDR_INV,
 						pte);
 			if (unlikely(rc)) {
-				pg_pt_free(pt_dst, pt_dvaddr, lvl - 1);
+				pg_pt_free(pt_dst, pt_dvaddr, lvl - 1, false);
 				goto EXIT_FREE;
 			}
 
@@ -266,7 +268,7 @@ EXIT_FREE:
 		      UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
 
 	pg_pt_free(pt_dst, pt_vaddr_dcache[UK_PAL_PT_LEVELS - 1],
-		   UK_PAL_PT_LEVELS - 1);
+		   UK_PAL_PT_LEVELS - 1, false);
 
 	return rc;
 }
@@ -317,7 +319,7 @@ int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 
 	rc = uk_pt_init(&pt->pt, pt_paddr);
 	if (unlikely(rc)) {
-		pg_pt_free(pt, pt_vaddr, UK_PAL_PT_LEVELS - 1);
+		pg_pt_free(pt, pt_vaddr, UK_PAL_PT_LEVELS - 1, false);
 		return rc;
 	}
 
@@ -395,6 +397,9 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 	irqf = pg_lock(pt);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
+#if CONFIG_HAVE_SMP
+	UK_ASSERT(!uk_pt_isactive(&pt->pt));
+#endif /* CONFIG_HAVE_SMP */
 
 	rc = pg_page_unmap(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
 			   UK_PAL_VADDR_INV, __SZ_MAX,
@@ -403,7 +408,7 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 		goto out;
 
 	/* Also free the top-level page table */
-	pg_pt_free(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1);
+	pg_pt_free(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1, false);
 
 	uk_pt_term(&pt->pt);
 
@@ -462,6 +467,263 @@ static inline void pg_ffree(struct uk_pagetable *pt, __paddr_t paddr,
 	UK_ASSERT(rc == 0 || rc == -EFAULT || rc == -ENOMEM);
 }
 
+#if CONFIG_HAVE_SMP
+#define PG_BATCH_INLINE 32U
+#define PG_TLB_FLUSH_THRESHOLD (32UL * UK_PAGING_PAGE_SIZE)
+
+struct pg_batch_frame {
+	__paddr_t paddr;
+	unsigned int level;
+};
+
+#define PG_BATCH_CHUNK_CAPACITY					\
+	((UK_PAGING_PAGE_SIZE - sizeof(struct pg_batch_chunk *) -	\
+	  sizeof(__paddr_t) - sizeof(unsigned int)) /			\
+	 sizeof(struct pg_batch_frame))
+
+struct pg_batch_chunk {
+	struct pg_batch_chunk *next;
+	__paddr_t paddr;
+	unsigned int count;
+	struct pg_batch_frame frames[PG_BATCH_CHUNK_CAPACITY];
+};
+
+struct pg_batch {
+	__paddr_t root;
+	__vaddr_t start;
+	__vaddr_t end;
+	bool full_flush;
+	unsigned int count;
+	struct pg_batch_frame frames[PG_BATCH_INLINE];
+	struct pg_batch_chunk *chunks;
+};
+
+static inline void pg_batch_record_tlb(struct uk_pagetable *pt,
+				       __vaddr_t start, __sz len)
+{
+	struct pg_batch *batch = pt->batch;
+
+	if (!batch || batch->full_flush)
+		return;
+	if (start == UK_PAL_VADDR_INV || start > __VADDR_MAX - len) {
+		batch->full_flush = true;
+		return;
+	}
+	if (start < batch->start)
+		batch->start = start;
+	if (start + len > batch->end)
+		batch->end = start + len;
+}
+
+/* Reserve space before clearing the PTE so even a partial unmap can finish. */
+static int pg_batch_reserve_frame(struct uk_pagetable *pt)
+{
+	struct pg_batch *batch = pt->batch;
+	__paddr_t paddr = UK_PAL_PADDR_INV;
+	struct pg_batch_chunk *chunk;
+	int rc;
+
+	if (!batch || batch->count < PG_BATCH_INLINE)
+		return 0;
+	if (batch->chunks && batch->chunks->count < PG_BATCH_CHUNK_CAPACITY)
+		return 0;
+
+	rc = pg_falloc(pt, &paddr, UK_PAL_PAGE_LEVEL);
+	if (unlikely(rc))
+		return rc;
+	chunk = (struct pg_batch_chunk *)uk_pt_frame_vaddr(paddr);
+	chunk->paddr = paddr;
+	chunk->count = 0;
+	chunk->next = batch->chunks;
+	batch->chunks = chunk;
+	return 0;
+}
+
+static void pg_batch_defer_frame(struct uk_pagetable *pt, __paddr_t paddr,
+				 unsigned int level)
+{
+	struct pg_batch *batch = pt->batch;
+	struct pg_batch_frame *frame;
+
+	if (!batch) {
+		/* The hierarchy is private or inactive on all CPUs. */
+		pg_ffree(pt, paddr, level);
+		return;
+	}
+	if (batch->count < PG_BATCH_INLINE) {
+		frame = &batch->frames[batch->count++];
+	} else {
+		struct pg_batch_chunk *chunk = batch->chunks;
+
+		UK_ASSERT(chunk && chunk->count < PG_BATCH_CHUNK_CAPACITY);
+		frame = &chunk->frames[chunk->count++];
+	}
+	frame->paddr = paddr;
+	frame->level = level;
+}
+
+static void pg_batch_flush_tlb(const struct pg_batch *batch)
+{
+	__vaddr_t vaddr;
+
+	if (batch->full_flush ||
+	    batch->end - batch->start > PG_TLB_FLUSH_THRESHOLD) {
+		uk_pal_tlb_flush();
+		return;
+	}
+
+	for (vaddr = batch->start; vaddr < batch->end;
+	     vaddr += UK_PAGING_PAGE_SIZE)
+		uk_pal_tlb_flush_entry(vaddr);
+}
+
+#if CONFIG_ARCH_X86_64
+struct pg_tlb_request {
+	const struct pg_batch *batch;
+	bool done[CONFIG_UKPLAT_CPU_MAXCOUNT];
+};
+
+static void pg_tlb_ipi(struct uk_lcpu_regs *regs __unused, void *arg)
+{
+	struct pg_tlb_request *req = arg;
+	__u64 self = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+
+	/* On x86 a root switch invalidates translations from the old root. */
+	if (uk_pal_pt_read_base() == req->batch->root)
+		pg_batch_flush_tlb(req->batch);
+	uk_store_n(&req->done[self], true);
+}
+
+static void pg_tlb_flush_remote(const struct pg_batch *batch)
+{
+	__u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT];
+	__u64 self = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	unsigned int cpus = uk_lcpu_discovered_count();
+	struct pg_tlb_request req = { .batch = batch };
+	struct uk_lcpu_func fn = { .fn = pg_tlb_ipi, .user = &req };
+	unsigned int count = 0;
+	unsigned int i;
+	int rc;
+
+	if (!batch->full_flush && batch->end <= batch->start)
+		return;
+
+	for (i = 0; i < cpus; i++) {
+		struct uk_lcpu *cpu = &uk_pcpuvar_lval(i, uk_lcpus);
+
+		if (i != self &&
+		    uk_lcpu_state_is_online(uk_load_n(&cpu->state)))
+			targets[count++] = i;
+	}
+	if (!count)
+		return;
+
+	UK_ASSERT(!uk_lcpu_irqs_disabled());
+	if (unlikely(uk_lcpu_irqs_disabled()))
+		UK_CRASH("Remote TLB invalidation with local IRQs disabled\n");
+
+	/* Publish the PTE writes before an IPI inspects the hierarchy. */
+	uk_arch_mb();
+	rc = uk_lcpu_run(targets, &count, &fn, 0);
+	if (unlikely(rc))
+		UK_CRASH("Cannot queue remote TLB invalidation: %d\n", rc);
+
+	for (i = 0; i < count; i++) {
+		__u64 target = targets[i];
+		struct uk_lcpu *cpu = &uk_pcpuvar_lval(target, uk_lcpus);
+
+		/* HALTED CPUs need a reset and cannot use the old hierarchy. */
+		while (!uk_load_n(&req.done[target]) &&
+		       uk_lcpu_state_is_online(uk_load_n(&cpu->state)))
+			uk_arch_spinwait();
+	}
+}
+#endif /* CONFIG_ARCH_X86_64 */
+
+static void pg_batch_finish(struct uk_pagetable *pt, struct pg_batch *batch)
+{
+	struct pg_batch_chunk *chunk = batch->chunks;
+	unsigned int i;
+
+#if CONFIG_ARCH_X86_64
+	pg_tlb_flush_remote(batch);
+#endif /* CONFIG_ARCH_X86_64 */
+	for (i = 0; i < batch->count; i++)
+		pg_ffree(pt, batch->frames[i].paddr, batch->frames[i].level);
+	while (chunk) {
+		struct pg_batch_chunk *next = chunk->next;
+
+		for (i = 0; i < chunk->count; i++) {
+			const struct pg_batch_frame *frame = &chunk->frames[i];
+
+			pg_ffree(pt, frame->paddr, frame->level);
+		}
+		pg_ffree(pt, chunk->paddr, UK_PAL_PAGE_LEVEL);
+		chunk = next;
+	}
+}
+#else /* !CONFIG_HAVE_SMP */
+static inline void pg_batch_record_tlb(struct uk_pagetable *pt __unused,
+				       __vaddr_t start __unused,
+				       __sz len __unused)
+{
+}
+
+static inline int pg_batch_reserve_frame(struct uk_pagetable *pt __unused)
+{
+	return 0;
+}
+
+static inline void pg_batch_defer_frame(struct uk_pagetable *pt,
+					__paddr_t paddr, unsigned int level)
+{
+	pg_ffree(pt, paddr, level);
+}
+#endif /* !CONFIG_HAVE_SMP */
+
+struct pg_update {
+	unsigned long irqf;
+#if CONFIG_HAVE_SMP
+	struct pg_batch batch;
+#endif /* CONFIG_HAVE_SMP */
+};
+
+static inline void pg_update_begin(struct uk_pagetable *pt,
+				   struct pg_update *op)
+{
+	op->irqf = pg_lock(pt);
+#if CONFIG_HAVE_SMP
+	UK_ASSERT(!pt->batch);
+	op->batch.root = uk_pt_pbase(&pt->pt);
+	op->batch.start = __VADDR_MAX;
+	op->batch.end = 0;
+	op->batch.full_flush = false;
+	op->batch.count = 0;
+	op->batch.chunks = __NULL;
+	pt->batch = &op->batch;
+#endif /* CONFIG_HAVE_SMP */
+}
+
+static inline void pg_update_end(struct uk_pagetable *pt, struct pg_update *op)
+{
+#if CONFIG_HAVE_SMP
+	UK_ASSERT(pt->batch == &op->batch);
+	pt->batch = __NULL;
+#if CONFIG_ARCH_ARM_64
+	/* On Arm the PAL invalidation is broadcast and waits for completion. */
+	if (op->batch.full_flush || op->batch.start < op->batch.end)
+		pg_batch_flush_tlb(&op->batch);
+#else /* !CONFIG_ARCH_ARM_64 */
+	if (op->batch.full_flush)
+		uk_pt_flush(&pt->pt);
+#endif /* !CONFIG_ARCH_ARM_64 */
+#endif /* CONFIG_HAVE_SMP */
+	pg_unlock(pt, op->irqf);
+#if CONFIG_HAVE_SMP
+	pg_batch_finish(pt, &op->batch);
+#endif /* CONFIG_HAVE_SMP */
+}
+
 static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
 			      __paddr_t *pt_paddr, unsigned int level)
 {
@@ -496,7 +758,7 @@ EXIT_FREE:
 }
 
 static inline void pg_pt_free(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
-			      unsigned int level)
+			      unsigned int level, bool defer)
 {
 	__paddr_t pt_paddr;
 
@@ -504,7 +766,13 @@ static inline void pg_pt_free(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 	pt_paddr = uk_pt_frame_paddr(pt_vaddr);
 
-	pg_ffree(pt, pt_paddr, UK_PAL_PAGE_LEVEL);
+	if (defer) {
+		/* Removing a table also invalidates paging-structure caches. */
+		pg_batch_record_tlb(pt, UK_PAL_VADDR_INV, 0);
+		pg_batch_defer_frame(pt, pt_paddr, UK_PAL_PAGE_LEVEL);
+	} else {
+		pg_ffree(pt, pt_paddr, UK_PAL_PAGE_LEVEL);
+	}
 
 #ifdef CONFIG_LIBUKPAGING_STATS
 	UK_ASSERT(pt->nr_pt_pages[level] > 0);
@@ -624,7 +892,8 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 							 lvl, vaddr, pt_paddr,
 							 pte, tmpl_level);
 				if (unlikely(rc)) {
-					pg_pt_free(pt, pt_vaddr, lvl - 1);
+					pg_pt_free(pt, pt_vaddr, lvl - 1,
+						   false);
 					return rc;
 				}
 			}
@@ -745,6 +1014,16 @@ TOO_BIG:
 
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(UK_PAL_PT_Lx_PTE_PADDR(pte, lvl), lvl));
 
+#if CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
+		if (UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl)) {
+			/* The old mapping may be cached on another CPU. */
+			rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx,
+					      UK_PAL_PT_Lx_PTE_INVALID(lvl));
+			if (unlikely(rc))
+				return rc;
+			uk_pal_tlb_flush_entry(vaddr);
+		}
+#endif /* CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64 */
 		rc = uk_pt_pte_write_at(&pt->pt, pt_vaddr, lvl, pte_idx,
 					UK_PAL_VADDR_INV, pte);
 		if (unlikely(rc)) {
@@ -761,8 +1040,10 @@ TOO_BIG:
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
 		/* Only a mapping that we replaced can be cached in the TLB */
-		if (UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl))
+		if (UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl)) {
 			uk_pt_flush_entry(&pt->pt, vaddr);
+			pg_batch_record_tlb(pt, vaddr, page_size);
+		}
 
 NEXT_PTE:
 		UK_ASSERT(len >= page_size);
@@ -847,7 +1128,7 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 			struct uk_paging_page_mapx *mapx)
 {
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
-	unsigned long irqf;
+	struct pg_update op;
 	__sz len;
 	int rc;
 
@@ -866,14 +1147,14 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 
 	UK_ASSERT(vaddr <= __VADDR_MAX - len);
 
-	irqf = pg_lock(pt);
+	pg_update_begin(pt, &op);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
 	rc = pg_page_mapx(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
 			  vaddr, paddr, len, attr, flags,
 			  UK_PAL_PT_Lx_PTE_INVALID(UK_PAL_PAGE_LEVEL),
 			  UK_PAL_PAGE_LEVEL, mapx);
-	pg_unlock(pt, irqf);
+	pg_update_end(pt, &op);
 	return rc;
 }
 
@@ -902,9 +1183,10 @@ static int pg_page_split(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	rc = uk_pt_table_split_at(&pt->pt, pt_vaddr, level, vaddr,
 				  new_pt_vaddr, new_pt_paddr);
 	if (unlikely(rc)) {
-		pg_pt_free(pt, new_pt_vaddr, level - 1);
+		pg_pt_free(pt, new_pt_vaddr, level - 1, false);
 		return rc;
 	}
+	pg_batch_record_tlb(pt, vaddr, UK_PAL_PAGE_Lx_SIZE(level));
 
 #ifdef CONFIG_LIBUKPAGING_STATS
 	UK_ASSERT(pt->nr_lx_pages[level] > 0);
@@ -1024,6 +1306,11 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			 * is below the remaining len to unmap and the address
 			 * we want to unmap is aligned to the page size.
 			 */
+			if (!(flags & UK_PAGING_PAGE_FLAG_KEEP_FRAMES)) {
+				rc = pg_batch_reserve_frame(pt);
+				if (unlikely(rc))
+					return rc;
+			}
 			new_pte = (flags & UK_PAGING_PAGE_FLAG_KEEP_PTES) ?
 					UK_PAL_PT_Lx_PTE_CLEAR_PRESENT(pte, lvl) :
 					UK_PAL_PT_Lx_PTE_INVALID(lvl);
@@ -1032,6 +1319,7 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 						vaddr, new_pte);
 			if (unlikely(rc))
 				return rc;
+			pg_batch_record_tlb(pt, vaddr, page_size);
 
 #ifdef CONFIG_LIBUKPAGING_STATS
 			if (!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP)) {
@@ -1040,9 +1328,12 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			}
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
-			if (!(flags & UK_PAGING_PAGE_FLAG_KEEP_FRAMES))
-				pg_ffree(pt, UK_PAL_PT_Lx_PTE_PADDR(pte, lvl),
-					 lvl);
+			if (!(flags & UK_PAGING_PAGE_FLAG_KEEP_FRAMES)) {
+				__paddr_t frame;
+
+				frame = UK_PAL_PT_Lx_PTE_PADDR(pte, lvl);
+				pg_batch_defer_frame(pt, frame, lvl);
+			}
 		}
 
 		/* If this is not the last PTE and there are still pages to
@@ -1138,13 +1429,16 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			/* At this point, we know that the page table does not
 			 * contain any valid entries and we can safely free it
 			 */
+			rc = pg_batch_reserve_frame(pt);
+			if (unlikely(rc))
+				return rc;
 			rc = uk_pt_pte_write_at(&pt->pt, pt_vaddr, lvl, pte_idx,
 						vaddr,
 						UK_PAL_PT_Lx_PTE_INVALID(lvl));
 			if (unlikely(rc))
 				return rc;
 
-			pg_pt_free(pt, pt_vaddr_cache[plvl], plvl);
+			pg_pt_free(pt, pt_vaddr_cache[plvl], plvl, true);
 		}
 
 		if (len <= page_size)
@@ -1165,8 +1459,10 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 	} while (1);
 
+#if !CONFIG_HAVE_SMP
 	if (vaddr == UK_PAL_VADDR_INV && uk_pt_isactive(&pt->pt))
 		uk_pal_tlb_flush();
+#endif /* !CONFIG_HAVE_SMP */
 
 	return 0;
 }
@@ -1175,7 +1471,7 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 			 unsigned long pages, unsigned long flags)
 {
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
-	unsigned long irqf;
+	struct pg_update op;
 	__sz len = __SZ_MAX;
 	int rc;
 
@@ -1195,12 +1491,12 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
-	irqf = pg_lock(pt);
+	pg_update_begin(pt, &op);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
 	rc = pg_page_unmap(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
 			   vaddr, len, flags);
-	pg_unlock(pt, irqf);
+	pg_update_end(pt, &op);
 	return rc;
 }
 
@@ -1306,6 +1602,7 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 					       new_attr);
 			if (unlikely(rc))
 				return rc;
+			pg_batch_record_tlb(pt, vaddr, page_size);
 		}
 
 		/* Bail out if there is nothing more to do */
@@ -1344,8 +1641,10 @@ static int pg_page_set_attr(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 
 	} while (1);
 
+#if !CONFIG_HAVE_SMP
 	if (vaddr == UK_PAL_VADDR_INV && uk_pt_isactive(&pt->pt))
 		uk_pal_tlb_flush();
+#endif /* !CONFIG_HAVE_SMP */
 
 	return 0;
 }
@@ -1355,7 +1654,7 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 			    unsigned long flags)
 {
 	unsigned int level = UK_PAGING_PAGE_FLAG_SIZE_TO_LEVEL(flags);
-	unsigned long irqf;
+	struct pg_update op;
 	__sz len = __SZ_MAX;
 	int rc;
 
@@ -1375,12 +1674,12 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
-	irqf = pg_lock(pt);
+	pg_update_begin(pt, &op);
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
 	rc = pg_page_set_attr(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1,
 			      vaddr, len, new_attr, flags);
-	pg_unlock(pt, irqf);
+	pg_update_end(pt, &op);
 	return rc;
 }
 
