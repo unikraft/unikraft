@@ -216,8 +216,7 @@ static void gicv3_enable_irq(__u32 irq)
  */
 static void gicv3_sgi_gen(__u8 sgintid, __u64 cpuid)
 {
-	__u64 sgi_register, control_register_rss, type_register_rss;
-	__u64 range_selector = 0;
+	__u64 sgi_register;
 	__u32 aff0;
 
 	/* Only INTID 0-15 allocated to sgi */
@@ -233,24 +232,19 @@ static void gicv3_sgi_gen(__u8 sgintid, __u64 cpuid)
 	sgi_register |= (cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF1_MASK) <<
 			(ICC_SGI1R_AFF1_SHIFT -
 			 UK_ARCH_ARM64_MPIDR_EL1_AFF1_SHIFT);
-	/**
-	 ** For affinity 0, we need to find which group of 16 values is
-	 ** represented by the TargetList field in ICC_SGI1R_EL1.
-	 **/
+	/* RS selects which group of 16 Aff0 values TargetList addresses. */
 	aff0 = cpuid & UK_ARCH_ARM64_MPIDR_EL1_AFF0_MASK;
 	if (aff0 >= 16) {
-		control_register_rss = UK_ARCH_ARM64_SYSREG_READ64(ICC_CTLR_EL1) & (1 << 18);
-		type_register_rss =  read_gicd32(GICD_TYPER)  & (1 << 26);
-		if (control_register_rss == 1 && type_register_rss == 1) {
-			range_selector = aff0 / 16;
-			sgi_register |= (range_selector << 44);
-		} else {
-			uk_pr_err("Can't generate interrupt!\n");
+		if (!(UK_ARCH_ARM64_SYSREG_READ64(ICC_CTLR_EL1) &
+		      GICC_CTLR_EL1_RSS) ||
+		    !(read_gicd32(GICD_TYPER) & GICD_TYPE_RSS)) {
+			uk_pr_err("SGI target CPU %#lx requires RSS support\n",
+				  cpuid);
 			return;
 		}
+		sgi_register |= (__u64)(aff0 / 16) << ICC_SGI1R_RS_SHIFT;
 	}
-
-	sgi_register |= (1 << (aff0 % 16));
+	sgi_register |= 1U << (aff0 % 16);
 
 	/* Generate interrupt */
 	dist_lock(gicv3_drv);
