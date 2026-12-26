@@ -131,6 +131,28 @@ static int vma_file_read(struct vfscore_file *fp, __vaddr_t buf, __sz len,
 	return 0;
 }
 
+#if CONFIG_HAVE_SMP
+static int vma_file_populate_read(struct uk_vma *vma, void *dst,
+				  __sz len, __sz off)
+{
+	struct uk_vma_file *file = (struct uk_vma_file *)vma;
+	__sz read;
+	int rc;
+
+	if (vma->flags & UK_VMA_FLAG_UNINITIALIZED)
+		return 0;
+	if (off > (__sz)(__OFF_MAX - file->offset) ||
+	    len > (__sz)(__OFF_MAX - file->offset) - off)
+		return -EOVERFLOW;
+	rc = vma_file_read(file->f, (__vaddr_t)dst, len,
+			   file->offset + (__off)off, &read);
+	if (unlikely(rc))
+		return rc;
+	memset_isr((char *)dst + read, 0, len - read);
+	return 0;
+}
+#endif /* CONFIG_HAVE_SMP */
+
 static int vma_op_file_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 	struct uk_vma_file *vma_file = (struct uk_vma_file *)vma;
@@ -253,6 +275,9 @@ const struct uk_vma_ops uk_vma_file_ops = {
 	.new		= vma_op_file_new,
 	.destroy	= vma_op_file_destroy,
 	.fault		= vma_op_file_fault,
+#if CONFIG_HAVE_SMP
+	.populate_read	= vma_file_populate_read,
+#endif /* CONFIG_HAVE_SMP */
 	.unmap		= uk_vma_op_unmap,	/* default */
 	.split		= vma_op_file_split,
 	.merge		= vma_op_file_merge,
