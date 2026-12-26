@@ -170,10 +170,9 @@ static void gicv2_sgi_gen(__u32 sgintid, enum sgi_filter targetfilter,
 	/* Set SGI INITID field */
 	val |= sgintid;
 
-	/* Generate SGI */
-	dist_lock(gicv2_drv);
+	/* Order prior stores before issuing the complete SGI command. */
+	uk_arch_arm64_dmb(ishst);
 	write_gicd32(GICD_SGIR, val);
-	dist_unlock(gicv2_drv);
 }
 
 /**
@@ -195,7 +194,7 @@ void gicv2_sgi_gen_to_list(__u32 sgintid, __u8 targetlist)
 /**
  * Forward the SGI to the CPU specified by cpuid.
  */
-static void gicv2_sgi_gen_to_cpu(__u8 sgintid, __u32 cpuid)
+static void gicv2_sgi_gen_to_cpu(__u8 sgintid, __u64 cpuid)
 {
 	gicv2_sgi_gen_to_list((__u32) sgintid, (__u8) (1 << (cpuid % 8)));
 }

@@ -38,6 +38,7 @@
 #ifndef __UK_INTCTLR_GICV3_H__
 #define __UK_INTCTLR_GICV3_H__
 
+#include <uk/bitops.h>
 #include <uk/intctlr/gic.h>
 
 /*
@@ -53,10 +54,17 @@
 #define ICC_SRE_EL1			S3_0_C12_C12_5
 #define ICC_IGRPEN1_EL1			S3_0_C12_C12_7
 
+#define ICC_SGI1R_AFF1_SHIFT		16
+#define ICC_SGI1R_INTID_SHIFT		24
+#define ICC_SGI1R_AFF2_SHIFT		32
+#define ICC_SGI1R_RS_SHIFT		44
+#define ICC_SGI1R_AFF3_SHIFT		48
+
 /*
  * Distributor and Redistributor registers
  */
 #define GICC_CTLR_EL1_EOImode_drop	(1U << 1)
+#define GICC_CTLR_EL1_RSS		UK_BIT(18)
 
 /* Default size according to ARM Generic Interrupt Controller Architecture
  * Specification GIC Architecture version 3 and version 4 Issue H.
@@ -89,6 +97,7 @@
 	((((r) >> GICD_TYPE_ID_BITS_SHIFT) & 0x1f) + 1)
 
 #define GICD_TYPE_LPIS			(1U << 17)
+#define GICD_TYPE_RSS			UK_BIT(26)
 
 #define GICR_WAKER_ProcessorSleep	(1U << 1)
 #define GICR_WAKER_ChildrenAsleep	(1U << 2)

@@ -84,8 +84,8 @@ struct _gic_operations {
 	void (*set_irq_prio)(__u32 irq, __u8 priority);
 	/** Set IRQ affinity (or "target" for GICv2) */
 	void (*set_irq_affinity)(__u32 irq, __u32 affinity);
-	/** Send a SGI to the specifiec core */
-	void (*gic_sgi_gen)(__u8 sgintid, __u32 cpuid);
+	/** Send an SGI to the specified core */
+	void (*gic_sgi_gen)(__u8 sgintid, __u64 cpuid);
 };
 
 /** GIC controller structure */
