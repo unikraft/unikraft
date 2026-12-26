@@ -49,16 +49,14 @@
 #include <uk/syscall.h>
 #include <uk/atomic.h>
 #include <uk/thread.h>
-#include <uk/thread.h>
 #include <uk/list.h>
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
 #include <uk/process.h>
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 #include <uk/sched.h>
-#include <uk/list.h>
 #include <uk/assert.h>
 #include <uk/print.h>
-#include <uk/spinlock.h>
+#include <uk/plat/spinlock.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
 #if CONFIG_LIBPOSIX_FUTEX_TEST
@@ -78,7 +76,7 @@ struct uk_futex {
 };
 
 static UK_LIST_HEAD(futex_list);
-static uk_spinlock futex_list_lock = UK_SPINLOCK_INITIALIZER();
+static __spinlock futex_list_lock = UKARCH_SPINLOCK_INITIALIZER();
 
 /**
  * Prepare to wait on a futex.
@@ -101,62 +99,38 @@ static uk_spinlock futex_list_lock = UK_SPINLOCK_INITIALIZER();
 static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 {
 	unsigned long irqf;
-	struct uk_list_head *itr, *tmp;
-	struct uk_futex *f_tmp;
 	struct uk_thread *current = uk_thread_current();
-	struct uk_futex f = {.uaddr = uaddr, .thread = current};
+	struct uk_futex f = { .uaddr = uaddr, .thread = current };
+	int ret = 0;
 
+	/* Fault in the futex word before masking interrupts. */
+	if (uk_load_n(uaddr) != val)
+		return -EAGAIN;
+
+	/* A wake must see either the new value or a blocked waiter. */
+	ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
 	if (uk_load_n(uaddr) != val) {
-		uk_pr_debug("FUTEX_WAIT: Condition not met (*uaddr != %"PRIu32", uaddr: %p)\n",
-			    val, uaddr);
+		ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
 		return -EAGAIN;
 	}
 
-	/* Futex word _does_ contain expected val */
-	uk_pr_debug("FUTEX_WAIT: Condition met (*uaddr == %"PRIu32", uaddr: %p)\n",
-			val, uaddr);
-
-	/* Enqueue thread to wait list */
-	irqf = uk_lcpu_save_irqf();
-	uk_spin_lock(&futex_list_lock);
 	uk_list_add_tail(&f.list_node, &futex_list);
-	uk_spin_unlock(&futex_list_lock);
-	uk_lcpu_restore_irqf(irqf);
-
-	if (timeout) {
-		/* Block at most until `timeout` nanosecs */
-		uk_pr_debug("FUTEX_WAIT: Wait %"__PRIsnsec" nsec for wake-up\n",
-				(__snsec) (*timeout));
+	if (timeout)
 		uk_thread_block_until(current, (__snsec) (*timeout));
-	} else {
-		/* Block indefinitely */
-		uk_pr_debug("FUTEX_WAIT: Wait indefinitely for wake-up\n");
+	else
 		uk_thread_block(current);
-	}
+	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+
 	uk_sched_yield();
 
-	uk_pr_debug("FUTEX_WAIT: Woke up (uaddr: %p)\n", uaddr);
-	irqf = uk_lcpu_save_irqf();
-	uk_spin_lock(&futex_list_lock);
-
-	/* If the futex is still in the wait list, then it timed out */
-	uk_list_for_each_safe(itr, tmp, &futex_list) {
-		f_tmp = uk_list_entry(itr, struct uk_futex, list_node);
-
-		if (f_tmp == &f) {
-			/* Remove the thread from the futex list */
-			uk_list_del(&f_tmp->list_node);
-			uk_spin_unlock(&futex_list_lock);
-			uk_lcpu_restore_irqf(irqf);
-
-			uk_pr_debug("FUTEX_WAIT: Woke up because of timeout\n");
-			return -ETIMEDOUT;
-		}
+	ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
+	/* Requeue can change the address, but the waiter owns the node. */
+	if (!uk_list_empty(&f.list_node)) {
+		uk_list_del_init(&f.list_node);
+		ret = -ETIMEDOUT;
 	}
-	uk_spin_unlock(&futex_list_lock);
-	uk_lcpu_restore_irqf(irqf);
-
-	return 0;
+	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+	return ret;
 }
 
 /**
@@ -172,38 +146,36 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
  *	0: no threads were woken up;
  *	>0: the number of threads woken up
  */
-static int futex_wake(uint32_t *uaddr, uint32_t val)
+static int futex_wake_locked(__u32 *uaddr, __u32 val)
 {
-	unsigned long irqf;
 	struct uk_list_head *itr, *tmp;
 	struct uk_futex *f;
 	uint32_t count = 0;
 
-	irqf = uk_lcpu_save_irqf();
-	uk_spin_lock(&futex_list_lock);
-
 	uk_list_for_each_safe(itr, tmp, &futex_list) {
 		f = uk_list_entry(itr, struct uk_futex, list_node);
+		if (f->uaddr != uaddr)
+			continue;
 
-		if (f->uaddr == uaddr) {
-			/* Remove the thread from the futex list */
-			uk_list_del(&f->list_node);
+		uk_list_del_init(&f->list_node);
+		uk_thread_wake(f->thread);
 
-			/* TODO: Replace with uk_thread_wakeup when the new
-			 * scheduler API is ready
-			 */
-			uk_thread_wake(f->thread);
-
-			/* Wake at most val threads */
-			if (++count >= val)
-				break;
-		}
+		if (++count >= val)
+			break;
 	}
 
-	uk_spin_unlock(&futex_list_lock);
-	uk_lcpu_restore_irqf(irqf);
+	return (int)count;
+}
 
-	return (int) count;
+static int futex_wake(__u32 *uaddr, __u32 val)
+{
+	unsigned long irqf;
+	int count;
+
+	ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
+	count = futex_wake_locked(uaddr, val);
+	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+	return count;
 }
 
 /**
@@ -232,41 +204,37 @@ static int futex_cmp_requeue(uint32_t *uaddr, uint32_t val, uint32_t val2,
 	unsigned long irqf;
 	struct uk_list_head *itr, *tmp;
 	struct uk_futex *f;
-	int woken_uaddr1;
-	uint32_t waiters_uaddr2 = 0;
+	UK_LIST_HEAD(requeued);
+	int woken;
+	__u32 moved = 0;
 
-	if (!((uint32_t)val3 == uk_load_n(uaddr)))
+	/* Fault in the futex word before masking interrupts. */
+	if (uk_load_n(uaddr) != val3)
 		return -EAGAIN;
 
-	/* Wake up val waiters on uaddr */
-	woken_uaddr1 = futex_wake(uaddr, val);
-
-	if (!val2)
-		return woken_uaddr1;
-
-	irqf = uk_lcpu_save_irqf();
-	uk_spin_lock(&futex_list_lock);
-
-	/* Requeue val2 waiters on uaddr2 */
-	uk_list_for_each_safe(itr, tmp, &futex_list) {
-		f = uk_list_entry(itr, struct uk_futex, list_node);
-
-		if (f->uaddr == uaddr) {
-			/* Requeue thread to uaddr2 */
-			uk_list_del(&f->list_node);
-			f->uaddr = uaddr2;
-			uk_list_add_tail(&f->list_node, &futex_list);
-
-			/* Requeue at most val2 threads */
-			if (++waiters_uaddr2 >= val2)
-				break;
-		}
+	ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
+	if (uk_load_n(uaddr) != val3) {
+		ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+		return -EAGAIN;
 	}
 
-	uk_spin_unlock(&futex_list_lock);
-	uk_lcpu_restore_irqf(irqf);
+	woken = futex_wake_locked(uaddr, val);
+	if (val2) {
+		uk_list_for_each_safe(itr, tmp, &futex_list) {
+			f = uk_list_entry(itr, struct uk_futex, list_node);
+			if (f->uaddr != uaddr)
+				continue;
 
-	return woken_uaddr1 + waiters_uaddr2;
+			uk_list_move_tail(&f->list_node, &requeued);
+			f->uaddr = uaddr2;
+			if (++moved >= val2)
+				break;
+		}
+		uk_list_splice_tail_init(&requeued, &futex_list);
+	}
+
+	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+	return woken + (int)moved;
 }
 
 /**
@@ -404,6 +372,7 @@ UK_LLSYSCALL_R_DEFINE(pid_t, set_tid_address, pid_t *, tid_ref)
 
 static int pthread_exit_handler(void *arg)
 {
+	unsigned long irqf;
 	struct posix_process_ptexit_event_data *event_data;
 	struct uk_list_head *itr, *tmp;
 	struct uk_thread *child;
@@ -416,22 +385,20 @@ static int pthread_exit_handler(void *arg)
 	child = event_data->thread;
 	clear_ref = uk_thread_uktls_var(child, child_tid_clear_ref);
 
-	/* Clear child TID at the stored reference */
-	if (clear_ref) {
-		uk_store_n(clear_ref, 0);
-		futex_wake((uint32_t *)clear_ref, 1);
-	}
-
-	/* Clear this thread's entries from the list */
-	uk_spin_lock(&futex_list_lock);
+	/* Retire this thread's waiter before publishing its exit. */
+	ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
 	uk_list_for_each_safe(itr, tmp, &futex_list) {
 		f = uk_list_entry(itr, struct uk_futex, list_node);
 		if (f->thread == child) {
-			uk_list_del(&f->list_node);
+			uk_list_del_init(&f->list_node);
 			break; /* a thread can wait on one futex */
 		}
 	}
-	uk_spin_unlock(&futex_list_lock);
+	if (clear_ref) {
+		uk_store_n(clear_ref, 0);
+		futex_wake_locked((uint32_t *)clear_ref, 1);
+	}
+	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
 
 	return 0;
 }
