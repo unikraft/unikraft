@@ -416,6 +416,9 @@ void pprocess_signal_pdesc_free(struct posix_process *process)
 
 	pprocess_signal_sigaction_release(process->signal->sigaction);
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
+	uk_signal_files_ctx_detach(&process->signal->sigfiles_ctx);
+#endif
 	uk_free(process->_a, process->signal);
 }
 
