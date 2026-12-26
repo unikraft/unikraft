@@ -94,12 +94,15 @@ int _uk_falloc_init_stats(struct uk_falloc *fa)
 	 * by init. Yet we don't return an error value here,
 	 * as it does not provide useful information to the
 	 * caller. Instead, we document this behavior.
+	 *
+	 * uk_alloc_get_default() cannot tell: with per-library
+	 * statistics it returns a wrapper also without a heap.
 	 */
-	a = uk_alloc_get_default();
-	if (unlikely(!a)) {
+	if (unlikely(!_uk_alloc_head)) {
 		uk_list_add(&fa->store_obj_list, &uk_falloc_store_obj_list);
 		return 0;
 	}
+	a = uk_alloc_get_default();
 
 	/* Create stats object */
 	rc = asprintf(&obj_name, "falloc%ld", obj_id);
