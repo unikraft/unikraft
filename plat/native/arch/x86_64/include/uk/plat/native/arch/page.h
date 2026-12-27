@@ -60,8 +60,10 @@ extern "C" {
 
 #if !__ASSEMBLY__
 
+int uk_plat_native_page_lx_has(unsigned int lvl);
+
 #define UK_PLAT_NATIVE_PAGE_Lx_HAS(lvl)			\
-	((lvl) <= UK_PLAT_NATIVE_PAGE_HUGE_LEVEL)
+	uk_plat_native_page_lx_has(lvl)
 
 /* For lvl > UK_PLAT_NATIVE_PAGE_HUGE_LEVEL the
  * UK_ARCH_X86_64_PTE_PSE bit must always be 0 (resv.)

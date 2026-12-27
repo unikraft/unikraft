@@ -18,6 +18,16 @@
 #include <uk/plat/native/paging.h>
 #include <uk/plat/native/page.h>
 
+static int has_page1gb;
+
+int uk_plat_native_page_lx_has(unsigned int lvl)
+{
+	if (lvl <= UK_PLAT_NATIVE_PAGE_LARGE_LEVEL)
+		return 1;
+
+	return lvl == UK_PLAT_NATIVE_PAGE_HUGE_LEVEL && has_page1gb;
+}
+
 int uk_plat_native_paging_init(void)
 {
 	__u32 eax, ebx, ecx, edx;
@@ -35,10 +45,10 @@ int uk_plat_native_paging_init(void)
 	UK_ASSERT(edx & UK_ARCH_X86_64_CPUID81_LM);
 	UK_ASSERT(edx & UK_ARCH_X86_64_CPUID81_NX);
 
-	if (unlikely(!(edx & UK_ARCH_X86_64_CPUID81_PAGE1GB))) {
-		uk_pr_crit("%s not supported.\n", "1GiB pages");
-		return -ENOTSUP;
-	}
+	has_page1gb = !!(edx & UK_ARCH_X86_64_CPUID81_PAGE1GB);
+	if (unlikely(!has_page1gb))
+		uk_pr_info("%s not supported. Using 2MiB pages.\n",
+			   "1GiB pages");
 
 	/* Enable the NX bit */
 	efer = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_EFER);

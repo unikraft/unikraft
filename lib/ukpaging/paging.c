@@ -795,7 +795,8 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 		return 0;
 
 	UK_ASSERT(level < UK_PAL_PT_LEVELS);
-	UK_ASSERT(UK_PAL_PAGE_Lx_HAS(level));
+	if (unlikely(!UK_PAL_PAGE_Lx_HAS(level)))
+		return -EOPNOTSUPP;
 	UK_ASSERT(pages <= (__SZ_MAX / UK_PAL_PAGE_Lx_SIZE(level)));
 
 	len = pages * UK_PAL_PAGE_Lx_SIZE(level);
