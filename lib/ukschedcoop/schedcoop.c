@@ -217,7 +217,7 @@ static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 #endif /* !CONFIG_HAVE_SMP */
 }
 
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 static bool schedcoop_has_exited_threads(struct uk_sched *s)
 {
 	unsigned long flags;
@@ -239,7 +239,7 @@ static __noreturn void schedcoop_reaper_fn(void *arg)
 		uk_sched_thread_gc(s);
 	}
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* UK_SCHED_HAS_REAPER */
 
 static __noreturn void idle_thread_fn(void *argp)
 {
@@ -261,6 +261,8 @@ static __noreturn void idle_thread_fn(void *argp)
 		wake_up_time = c->idle_return_time;
 		ukarch_spin_unlock(&c->sched.lock);
 		if (runnable) {
+#elif UK_SCHED_HAS_REAPER
+		if (UK_TAILQ_FIRST(&c->run_queue)) {
 #else
 		/* The UP idle thread must only run nonblocking GC callbacks. */
 		if (uk_sched_thread_gc(&c->sched) > 0 ||
@@ -358,7 +360,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 				     struct uk_alloc *tls_a)
 {
 	struct schedcoop *c = NULL;
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 	struct uk_thread *reaper;
 #endif
 	int rc;
@@ -384,7 +386,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 	if (rc < 0)
 		goto err_free_c;
 
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 	reaper = uk_thread_create_fn1(a, schedcoop_reaper_fn, &c->sched,
 				      sa, STACK_SIZE, auxsa, AUXSTACK_SIZE,
 				      a, false, "reaper", NULL, NULL);
@@ -405,7 +407,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 			schedcoop_idle_thread,
 			a, sa, auxsa, tls_a);
 
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 	reaper->sched = &c->sched;
 	schedcoop_runq_add(c, reaper);
 	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, reaper, thread_list);
@@ -417,7 +419,7 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 
 	return &c->sched;
 
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 err_release_idle:
 	uk_thread_release(&c->idle);
 #endif

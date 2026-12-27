@@ -43,6 +43,7 @@
 #include <uk/arch/types.h>
 #include <uk/essentials.h>
 #include <errno.h>
+#define UK_SCHED_HAS_REAPER (CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS)
 #if CONFIG_HAVE_SMP
 #include <uk/plat/spinlock.h>
 #endif
@@ -104,6 +105,8 @@ struct uk_sched {
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
 	__u64 lcpu_idx;
+#endif
+#if UK_SCHED_HAS_REAPER
 	struct uk_waitq exit_waitq;
 	struct uk_thread *reaper;
 #endif

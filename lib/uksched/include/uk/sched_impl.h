@@ -74,7 +74,11 @@ static inline void uk_sched_init_smp(struct uk_sched *s)
 #define uk_sched_unlock_irqrestore(s, flags) \
 	ukplat_spin_unlock_irqrestore(&(s)->lock, flags)
 #else /* !CONFIG_HAVE_SMP */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#define uk_sched_init_smp(s)		uk_waitq_init(&(s)->exit_waitq)
+#else
 #define uk_sched_init_smp(s)		do { } while (0)
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 #define uk_sched_lock_irqsave(s, flags)	((flags) = uk_lcpu_save_irqf())
 #define uk_sched_unlock_irqrestore(s, flags) uk_lcpu_restore_irqf(flags)
 #endif /* !CONFIG_HAVE_SMP */

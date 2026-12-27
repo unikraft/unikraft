@@ -345,7 +345,7 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 {
 	struct uk_thread *thread;
 	unsigned int num = 0;
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 	unsigned long flags;
 
 	if (unlikely(uk_sched_current() != sched))
@@ -364,17 +364,19 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 		if (!thread)
 			break;
 
+#if CONFIG_HAVE_SMP
 		if (thread->flags & UK_THREADF_KILL_PENDING) {
 			if (uk_thread_in_waitq(thread))
 				uk_waitq_cancel(thread);
 			uk_thread_set_exited(thread);
 		}
-#else /* !CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP */
+#else /* !UK_SCHED_HAS_REAPER */
 	struct uk_thread *tmp;
 
 	UK_TAILQ_FOREACH_SAFE(thread, &sched->exited_threads,
 			      thread_list, tmp) {
-#endif /* !CONFIG_HAVE_SMP */
+#endif /* !UK_SCHED_HAS_REAPER */
 		UK_ASSERT(thread != uk_thread_current());
 		UK_ASSERT(uk_thread_is_exited(thread));
 
@@ -382,7 +384,7 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 			    sched, thread,
 			    thread->name ? thread->name : "<unnamed>");
 
-#if !CONFIG_HAVE_SMP
+#if !UK_SCHED_HAS_REAPER
 		UK_TAILQ_REMOVE(&sched->exited_threads, thread, thread_list);
 #endif
 		if (thread->_gc_fn)
@@ -397,7 +399,7 @@ unsigned int uk_sched_thread_gc(struct uk_sched *sched)
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
 	struct uk_sched *sched;
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 	unsigned long flags;
 #endif
 
@@ -468,12 +470,12 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		uk_pr_debug("%p: thread %p (%s) on gc list\n",
 			    sched, thread, thread->name ?
 					   thread->name : "<unnamed>");
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 		uk_sched_lock_irqsave(sched, flags);
 #endif
 		UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
 				     thread_list);
-#if CONFIG_HAVE_SMP
+#if UK_SCHED_HAS_REAPER
 		uk_sched_unlock_irqrestore(sched, flags);
 		uk_waitq_wake_up(&sched->exit_waitq);
 #endif
@@ -488,6 +490,17 @@ void uk_sched_thread_terminate(struct uk_thread *thread)
 		uk_sched_thread_remove(thread);
 		uk_thread_set_exited(thread);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+		/* The last VAS reference may require a TLB shootdown. */
+		if (thread->vas_ref && uk_lcpu_irqs_disabled()) {
+			uk_sched_lock_irqsave(sched, flags);
+			UK_TAILQ_INSERT_TAIL(&sched->exited_threads, thread,
+					     thread_list);
+			uk_sched_unlock_irqrestore(sched, flags);
+			uk_waitq_wake_up(&sched->exit_waitq);
+			return;
+		}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 		/* free thread resources immediately */
 		uk_thread_release(thread);
 	}

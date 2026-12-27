@@ -233,6 +233,9 @@ void uk_thread_set_exited(struct uk_thread *t)
 	if (uk_thread_is_exited(t))
 		return;
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	t->vas_releasing = true;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	_uk_thread_call_termtab(t);
 #if CONFIG_HAVE_SMP
 	flags = uk_lcpu_save_irqf();
@@ -1014,18 +1017,27 @@ int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas)
 {
 	struct uk_vas *kernel = uk_vas_get_kernel();
 	struct uk_vas *target = vas ? vas : kernel;
-	bool current;
+	struct uk_vas *old, *held;
+	bool current, switch_vas;
+	unsigned long irqf;
 	__uptr sp;
-	int rc;
+	int rc = 0;
 
 	UK_ASSERT(t);
-	if (uk_thread_is_exited(t))
+	if (t->vas_releasing || uk_thread_is_exited(t))
 		return -ESRCH;
 	if (!kernel)
 		return -EINVAL;
 	current = t == uk_thread_current();
+	old = t->vas_ref;
+	held = uk_vas_is_owned(vas) ? vas : NULL;
+	switch_vas = current && target != uk_vas_get_active();
+	if ((t->vas ? t->vas : kernel) == target && old == held && !switch_vas)
+		return 0;
 	if (t->sched && !current)
 		return -EBUSY;
+	if ((old || switch_vas) && uk_lcpu_irqs_disabled())
+		return -EWOULDBLOCK;
 	if (target != kernel) {
 		sp = current ? uk_arch_read_sp() : t->ctx.sp;
 		if (uk_vas_get_owner(target, 0) != kernel || !sp ||
@@ -1034,13 +1046,17 @@ int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas)
 		    (__uptr)t > UK_VAS_KERNEL_END - sizeof(*t))
 			return -EINVAL;
 	}
-	if (current && target != uk_vas_get_active()) {
+	uk_vas_get(held);
+	irqf = uk_lcpu_save_irqf();
+	if (switch_vas)
 		rc = uk_vas_set_active(target);
-		if (rc)
-			return rc;
+	if (!rc) {
+		t->vas = vas;
+		t->vas_ref = held;
 	}
-	t->vas = vas;
-	return 0;
+	uk_lcpu_restore_irqf(irqf);
+	uk_vas_put(rc ? held : old);
+	return rc;
 }
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
@@ -1053,11 +1069,19 @@ void uk_thread_release(struct uk_thread *t)
 	void *stack;
 	void *auxstack;
 	void *tls;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas_ref;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	vas_ref = t->vas_ref;
+	t->vas_ref = NULL;
+	t->vas_releasing = true;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	uk_thread_set_exited(t);
 
 	/* Take copies of associated allocation information.
@@ -1088,6 +1112,9 @@ void uk_thread_release(struct uk_thread *t)
 		uk_free(auxstack_a, auxstack);
 	if (a)
 		uk_free(a, t);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	uk_vas_put(vas_ref);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 }
 
 void uk_thread_block_until(struct uk_thread *thread, __snsec until)

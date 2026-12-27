@@ -4,6 +4,8 @@
 #include <uk/crash.h>
 #include <uk/lcpu.h>
 #include <uk/nofault.h>
+#include <uk/pcpuvar.h>
+#include <uk/plat/config.h>
 #include <uk/plat/time.h>
 #include <uk/sched.h>
 #include <uk/test.h>
@@ -39,6 +41,69 @@ static int probe_fini(struct thread_vas_probe *probe)
 {
 	uk_vas_destroy(&probe->vas);
 	return uk_paging_pt_free(&probe->pt, UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+}
+
+struct lifetime_probe {
+	struct thread_vas_probe mapping;
+	struct uk_alloc stack_allocator;
+	struct uk_alloc *backing;
+	bool reached_worker;
+	bool reached_dtor;
+	bool stack_freed;
+	bool release_after_stack;
+	unsigned int releases;
+	int free_result;
+};
+
+static void *lifetime_stack_alloc(struct uk_alloc *a, __sz align, __sz size)
+{
+	struct lifetime_probe *probe;
+
+	probe = __containerof(a, struct lifetime_probe, stack_allocator);
+	return uk_memalign(probe->backing, align, size);
+}
+
+static void lifetime_stack_free(struct uk_alloc *a, void *ptr)
+{
+	struct lifetime_probe *probe;
+
+	probe = __containerof(a, struct lifetime_probe, stack_allocator);
+	uk_free(probe->backing, ptr);
+	probe->stack_freed = true;
+}
+
+static void lifetime_thread(void *arg) __noreturn;
+static void lifetime_thread(void *arg)
+{
+	struct lifetime_probe *probe = arg;
+
+	probe->reached_worker = uk_vas_get_active() == &probe->mapping.vas &&
+				!probe->releases;
+	uk_thread_exit();
+}
+
+static void lifetime_dtor(struct uk_thread *thread)
+{
+	struct lifetime_probe *probe = thread->priv;
+
+	probe->reached_dtor = uk_thread_current() != thread &&
+			      !probe->stack_freed && !probe->releases &&
+			      uk_thread_set_vas(thread, NULL) == -ESRCH;
+}
+
+static void lifetime_release(struct uk_vas *vas)
+{
+	struct thread_vas_probe *mapping;
+	struct lifetime_probe *probe;
+
+	mapping = __containerof(vas, struct thread_vas_probe, vas);
+	probe = __containerof(mapping, struct lifetime_probe, mapping);
+	probe->release_after_stack = probe->stack_freed &&
+				     !uk_lcpu_irqs_disabled() &&
+				     uk_vas_get_active() != vas;
+	probe->free_result = probe_fini(mapping);
+	probe->releases++;
+	__atomic_store_n(&mapping->done, true, __ATOMIC_RELEASE);
 }
 
 static void probe_finish(struct uk_thread *thread __unused, void *arg)
@@ -202,6 +267,74 @@ unmap:
 					 UK_PAGING_PAGE_SIZE, 0));
 free_vas:
 	UK_TEST_EXPECT_ZERO(probe_fini(&probe));
+}
+
+UK_TESTCASE(thread_vas, release_owned_vas_after_stack)
+{
+	struct uk_vas *kernel = uk_vas_get_kernel();
+	struct uk_sched *sched = uk_sched_current();
+	struct lifetime_probe probe = {
+		.stack_allocator = {
+			.memalign = lifetime_stack_alloc,
+			.free = lifetime_stack_free,
+		},
+		.backing = sched->a_stack,
+	};
+	struct uk_vas *vas = &probe.mapping.vas;
+	struct uk_thread *thread;
+	int rc;
+
+	UK_TEST_EXPECT_NOT_NULL(kernel);
+	if (!kernel)
+		return;
+	rc = uk_paging_pt_clone_shared(&probe.mapping.pt, kernel->pt, 0,
+				       UK_VAS_KERNEL_END);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	rc = uk_vas_init_owned(vas, &probe.mapping.pt, kernel->a,
+			       lifetime_release);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc) {
+		rc = uk_paging_pt_free(&probe.mapping.pt,
+				       UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+		UK_TEST_EXPECT_ZERO(rc);
+		return;
+	}
+
+	thread = uk_thread_create_fn1(sched->a, lifetime_thread, &probe,
+				      &probe.stack_allocator, STACK_SIZE,
+				      sched->a_auxstack, AUXSTACK_SIZE,
+				      sched->a_uktls, false, "vas-lifetime",
+				      &probe, lifetime_dtor);
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		goto put;
+	rc = uk_thread_set_vas(thread, vas);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (!rc) {
+		UK_TEST_EXPECT_ZERO(uk_thread_set_vas(thread, vas));
+		rc = uk_sched_thread_add(sched, thread);
+		UK_TEST_EXPECT_ZERO(rc);
+	}
+	if (rc) {
+		uk_thread_release(thread);
+		goto put;
+	}
+	UK_TEST_EXPECT_ZERO(uk_thread_set_vas(thread, vas));
+	UK_TEST_EXPECT_SNUM_EQ(uk_thread_set_vas(thread, NULL), -EBUSY);
+	uk_vas_put(vas);
+	UK_TEST_EXPECT_ZERO(probe.releases);
+	probe_wait(&probe.mapping);
+	UK_TEST_EXPECT(probe.reached_worker);
+	UK_TEST_EXPECT(probe.reached_dtor);
+	UK_TEST_EXPECT(probe.release_after_stack);
+	UK_TEST_EXPECT_SNUM_EQ(probe.releases, 1);
+	UK_TEST_EXPECT_ZERO(probe.free_result);
+	return;
+
+put:
+	uk_vas_put(vas);
 }
 
 /* Run before the legacy VMem suite tears down the idle stacks. */

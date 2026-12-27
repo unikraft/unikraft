@@ -265,6 +265,9 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 	UK_ASSERT(a);
 
 	vas->a = a;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	vas->release = NULL;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #ifdef CONFIG_LIBUKPAGING
 	vas->pt = pt;
@@ -284,6 +287,39 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 
 	return 0;
 }
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+int uk_vas_init_owned(struct uk_vas *vas, struct uk_pagetable *pt,
+		      struct uk_alloc *a, void (*release)(struct uk_vas *))
+{
+	int rc;
+
+	if (!release)
+		return -EINVAL;
+	rc = uk_vas_init(vas, pt, a);
+	if (rc)
+		return rc;
+	uk_refcount_init(&vas->refs, 1);
+	vas->release = release;
+	return 0;
+}
+
+struct uk_vas *uk_vas_get(struct uk_vas *vas)
+{
+	if (uk_vas_is_owned(vas))
+		uk_refcount_acquire(&vas->refs);
+	return vas;
+}
+
+void uk_vas_put(struct uk_vas *vas)
+{
+	if (!uk_vas_is_owned(vas) || !uk_refcount_release(&vas->refs))
+		return;
+	if (unlikely(uk_lcpu_irqs_disabled() || uk_vas_get_active() == vas))
+		UK_CRASH("Unsafe final address space release\n");
+	vas->release(vas);
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 void uk_vas_destroy(struct uk_vas *vas)
 {

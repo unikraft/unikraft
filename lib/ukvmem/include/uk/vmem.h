@@ -43,6 +43,9 @@
 #include <uk/arch/types.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/refcount.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -69,6 +72,10 @@ struct vmem_update;
 struct uk_vas {
 	/** Allocator to use for VMAs */
 	struct uk_alloc *a;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	__atomic refs;
+	void (*release)(struct uk_vas *vas);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #ifdef CONFIG_LIBUKPAGING
 	/** Page table that represents the virtual address space */
@@ -489,6 +496,28 @@ int uk_vas_set_active(struct uk_vas *vas);
  */
 int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt,
 		struct uk_alloc *a);
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * Initialize an owned VAS with one caller reference. Binding a thread to the
+ * VAS holds a reference until the thread is rebound or its stack is freed.
+ * The final callback owns all teardown and runs with interrupts enabled and
+ * outside scheduler and paging locks.
+ */
+int uk_vas_init_owned(struct uk_vas *vas, struct uk_pagetable *pt,
+		      struct uk_alloc *a, void (*release)(struct uk_vas *));
+
+/** Acquire a reference to a VAS the caller already keeps alive. */
+struct uk_vas *uk_vas_get(struct uk_vas *vas);
+
+/** Release a reference. A last reference requires a schedulable context. */
+void uk_vas_put(struct uk_vas *vas);
+
+static inline bool uk_vas_is_owned(const struct uk_vas *vas)
+{
+	return vas && vas->release;
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 /**
  * Unmaps and frees all VMAs in the virtual address space and finalizes the

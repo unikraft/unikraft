@@ -69,6 +69,8 @@ struct uk_thread {
 	struct uk_sched *sched;
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	struct uk_vas *vas;
+	struct uk_vas *vas_ref;
+	bool vas_releasing;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	struct uk_waitq_ticket wait_ticket;
 
@@ -679,7 +681,10 @@ void uk_thread_release(struct uk_thread *t);
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 /**
  * Bind a current or unpublished thread to a VAS. NULL selects the kernel VAS.
- * The caller keeps a borrowed VAS live until the thread leaves it.
+ * The caller keeps a borrowed VAS live until the thread leaves it. A binding
+ * retains an owned VAS through thread release. The caller serializes binding
+ * and publication. Replacing an owned binding or switching the current VAS
+ * requires interrupts enabled and no caller-held locks.
  */
 int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas);
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
