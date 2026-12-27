@@ -118,4 +118,86 @@ UK_TESTCASE(vfscore, test_vma_file)
 	uk_vmem_test_vas_clean(vas);
 }
 
+/**
+ * Tests that dropping the pages of a file mapping reads the file again. The
+ * pages must stay present because the page fault handler must not wait for the
+ * file system. The mapping is longer than the buffer used for reading and
+ * consists of a writable and a read-only part. The file ends in its last page.
+ */
+#define VMEM_TEST_DONTNEED_PAGES 20
+UK_TESTCASE(vfscore, test_vma_file_dontneed)
+{
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	const __sz len = VMEM_TEST_DONTNEED_PAGES * UK_PAGING_PAGE_SIZE;
+	const __sz flen = len - UK_PAGING_PAGE_SIZE / 2;
+	unsigned int i, level, present = 0, reloaded = 0;
+	__vaddr_t va = UK_PAGING_VADDR_ANY;
+	unsigned char *buf;
+	__pte_t pte;
+	int fd, rc;
+
+	fd = open(VMEM_TEST_FILENAME, O_CREAT | O_TRUNC | O_RDWR, 0700);
+	uk_vmem_test_bug_on(fd < 0);
+
+	buf = malloc(flen);
+	uk_vmem_test_bug_on(!buf);
+
+	memset(buf, 0xdd, flen);
+	uk_vmem_test_bug_on(pwrite(fd, buf, flen, 0) != (ssize_t)flen);
+
+	rc = uk_vma_map_file(vas, &va, len, UK_PAGING_PAGE_ATTR_PROT_RW, 0,
+			     fd, 0);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	/* Change the private pages, also behind the end of the file */
+	memset((void *)va, 0xee, len);
+
+	rc = uk_vma_set_attr(vas, va + 18 * UK_PAGING_PAGE_SIZE,
+			     2 * UK_PAGING_PAGE_SIZE,
+			     UK_PAGING_PAGE_ATTR_PROT_READ, 0);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	/* Give every page of the file different contents */
+	for (i = 0; i < flen; i++)
+		buf[i] = i / UK_PAGING_PAGE_SIZE + 1;
+	uk_vmem_test_bug_on(pwrite(fd, buf, flen, 0) != (ssize_t)flen);
+
+	rc = uk_vma_advise(vas, va, len, UK_VMA_ADV_DONTNEED, 0);
+	UK_TEST_EXPECT_ZERO(rc);
+
+	for (i = 0; i < VMEM_TEST_DONTNEED_PAGES; i++) {
+		level = UK_PAGING_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(vas->pt, va + i * UK_PAGING_PAGE_SIZE,
+				       &level, __NULL, &pte);
+		if (!rc && UK_PAGING_PT_Lx_PTE_PRESENT(pte, level))
+			present++;
+	}
+	UK_TEST_EXPECT_SNUM_EQ(present, VMEM_TEST_DONTNEED_PAGES);
+
+	for (i = 0; i < flen; i++)
+		reloaded += ((unsigned char *)va)[i] == buf[i];
+	UK_TEST_EXPECT_SNUM_EQ(reloaded, flen);
+
+	/* The rest of the last page is zeroed again */
+	for (reloaded = 0; i < len; i++)
+		reloaded += ((unsigned char *)va)[i] == 0;
+	UK_TEST_EXPECT_SNUM_EQ(reloaded, len - flen);
+
+	/* The attributes do not change */
+	UK_TEST_EXPECT_ZERO(uk_vmem_test_check_vas(vas,
+		(struct uk_vmem_test_vma[]){
+			{va, va + 18 * UK_PAGING_PAGE_SIZE,
+			 UK_PAGING_PAGE_ATTR_PROT_RW},
+			{va + 18 * UK_PAGING_PAGE_SIZE, va + len,
+			 UK_PAGING_PAGE_ATTR_PROT_READ},
+		}, 2));
+
+	/* Clean up */
+	free(buf);
+	close(fd);
+	unlink(VMEM_TEST_FILENAME);
+
+	uk_vmem_test_vas_clean(vas);
+}
+
 uk_testsuite_register(vfscore, NULL);

@@ -18,6 +18,7 @@
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/config.h>
+#include <uk/isr/string.h>
 
 /*
  * Pointer to currently active virtual address space.
@@ -922,6 +923,46 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 	return 0;
 }
 
+int uk_vma_write_pages(struct uk_vma *vma, __vaddr_t vaddr, const void *buf,
+		       __sz len)
+{
+	struct uk_pagetable * const pt = vma->vas->pt;
+	const char *src = buf;
+	unsigned int level;
+	__vaddr_t kaddr;
+	__paddr_t paddr;
+	__pte_t pte;
+	int rc;
+
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(vaddr));
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
+	UK_ASSERT(vaddr >= vma->start && vaddr <= vma->end);
+	UK_ASSERT(len <= vma->end - vaddr);
+
+	for (; len; len -= UK_PAGING_PAGE_SIZE) {
+		level = UK_PAGING_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(pt, vaddr, &level, __NULL, &pte);
+		if (unlikely(rc))
+			return rc;
+		if (unlikely(!UK_PAGING_PT_Lx_PTE_PRESENT(pte, level)))
+			return -EFAULT;
+
+		paddr = UK_PAGING_PT_Lx_PTE_PADDR(pte, level) +
+			(vaddr - UK_PAGING_PAGE_Lx_ALIGN_DOWN(vaddr, level));
+		kaddr = uk_paging_page_kmap(pt, paddr, 1, 0);
+		if (unlikely(kaddr == UK_PAGING_VADDR_INV))
+			return -ENOMEM;
+
+		memcpy_isr((void *)kaddr, src, UK_PAGING_PAGE_SIZE);
+		uk_paging_page_kunmap(pt, kaddr, 1, 0);
+
+		vaddr += UK_PAGING_PAGE_SIZE;
+		src += UK_PAGING_PAGE_SIZE;
+	}
+
+	return 0;
+}
+
 static int vmem_vma_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 			   unsigned long advice)
 {
@@ -939,35 +980,35 @@ static int vmem_vma_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		  unsigned long advice, unsigned long flags)
 {
-	struct uk_vma *vma_start = __NULL, *vma_end, *vma;
 	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
-	__vaddr_t vend;
+	struct uk_vma *vma, *vma_end;
+	__sz n;
 	int rc;
 
-	if (unlikely(len == 0))
-		return 0;
+	while (len) {
+		/* The handler of the previous VMA may have blocked, and the
+		 * VMAs may have changed meanwhile. Look up what is left.
+		 */
+		vma = __NULL;
+		rc = vmem_vma_find_range(vas, &vaddr, &len, &vma, &vma_end,
+					 strict);
+		if (unlikely(rc)) {
+			if (rc == -ENOENT && !strict)
+				return 0;
 
-	rc = vmem_vma_find_range(vas, &vaddr, &len,
-				 &vma_start, &vma_end, strict);
-	if (unlikely(rc)) {
-		if (rc == -ENOENT && !strict)
-			return 0;
+			return rc;
+		}
 
-		return rc;
-	}
-
-	vend = vaddr + len;
-	vma  = vma_start;
-	while (vma != vma_end) {
-		rc = vmem_vma_advise(vma, vaddr, vma->end - vaddr, advice);
+		n = MIN(len, vma->end - vaddr);
+		rc = vmem_vma_advise(vma, vaddr, n, advice);
 		if (unlikely(rc))
 			return rc;
 
-		vma   = uk_list_next_entry(vma, vma_list);
-		vaddr = vma->start;
+		vaddr += n;
+		len -= n;
 	}
 
-	return vmem_vma_advise(vma, vaddr, vend - vaddr, advice);
+	return 0;
 }
 
 #ifdef CONFIG_LIBUKPAGING
