@@ -13,6 +13,9 @@
 #include <uk/vmem/vma_types.h>
 
 extern const struct uk_vma_ops uk_fdio_vma_ops;
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+extern const struct uk_vma_ops uk_fdio_vma_shared_ops;
+#endif
 
 struct uk_fdio_vma_args {
 	struct uk_ofile *of;
@@ -40,6 +43,23 @@ int uk_fdio_map_file(struct uk_vas *vas, __vaddr_t *vaddr,
 		.offset = offset,
 	};
 
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	if (flags & UK_VMA_FILE_SHARED) {
+		int rc;
+
+		if (UK_VMA_MAP_SIZE_TO_ORDER(flags) &&
+		    UK_VMA_MAP_SIZE_TO_ORDER(flags) != UK_PAGING_PAGE_SHIFT)
+			return -ENOTSUP;
+		rc = uk_vma_map(vas, vaddr, len, attr,
+				flags | UK_VMA_MAP_SIZE(UK_PAGING_PAGE_SHIFT),
+				__NULL, &uk_fdio_vma_shared_ops, &args);
+		if (rc == -ENODEV && (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+			return -ENOTSUP;
+		if ((attr & UK_PAGING_PAGE_ATTR_PROT_WRITE) ||
+		    (rc != -ENODEV && rc != -ENXIO))
+			return rc;
+	}
+#endif
 	return uk_vma_map(vas, vaddr, len, attr, flags, __NULL,
 			  &uk_fdio_vma_ops, &args);
 }

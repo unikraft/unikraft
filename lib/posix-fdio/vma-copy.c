@@ -126,7 +126,7 @@ __ssz file_vma_readin(const struct uk_file *f, __vaddr_t buf, __sz len,
 	return r;
 }
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 static int file_vma_populate_read(struct uk_vma *vma, void *dst,
 				  __sz len, __sz off)
 {
@@ -144,7 +144,7 @@ static int file_vma_populate_read(struct uk_vma *vma, void *dst,
 	return 0;
 }
 
-#endif /* CONFIG_HAVE_SMP */
+#endif
 static
 int file_vma_op_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
@@ -235,20 +235,29 @@ int file_vma_op_merge(struct uk_vma *vma, struct uk_vma *next)
 	return 0;
 }
 
-static
-int file_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
+static int file_vma_check_attr(struct uk_vma *vma, unsigned long attr)
 {
 	struct file_vma *fvma = (struct file_vma *)vma;
 
-	/* Writable shared mappings are not supported. */
 	if ((vma->flags & UK_VMA_FILE_SHARED) &&
-	    (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+	    (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE)) {
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+		return _CAN_WRITE(fvma->of->mode) ? -ENOTSUP : -EACCES;
+#else
 		return -EACCES;
+#endif
+	}
 	if ((attr & UK_PAGING_PAGE_ATTR_PROT_READ) &&
 	    !_CAN_READ(fvma->of->mode))
 		return -EACCES;
-	/* Default handler */
-	return uk_vma_op_set_attr(vma, attr);
+	return 0;
+}
+
+static int file_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
+{
+	int rc = file_vma_check_attr(vma, attr);
+
+	return rc ? rc : uk_vma_op_set_attr(vma, attr);
 }
 
 /* We only support private mappings. Changes are not carried through to the
@@ -260,12 +269,15 @@ const struct uk_vma_ops uk_fdio_vma_ops = {
 	.new		= file_vma_op_new,
 	.destroy	= file_vma_op_destroy,
 	.fault		= file_vma_op_fault,
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	.populate_read	= file_vma_populate_read,
-#endif /* CONFIG_HAVE_SMP */
+#endif
 	.unmap		= uk_vma_op_unmap,	/* default */
 	.split		= file_vma_op_split,
 	.merge		= file_vma_op_merge,
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	.check_attr	= file_vma_check_attr,
+#endif
 	.set_attr	= file_vma_op_set_attr,
 	.advise		= uk_vma_op_advise,	/* default */
 };

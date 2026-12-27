@@ -131,7 +131,7 @@ static int vma_file_read(struct vfscore_file *fp, __vaddr_t buf, __sz len,
 	return 0;
 }
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 static int vma_file_populate_read(struct uk_vma *vma, void *dst,
 				  __sz len, __sz off)
 {
@@ -151,7 +151,7 @@ static int vma_file_populate_read(struct uk_vma *vma, void *dst,
 	memset_isr((char *)dst + read, 0, len - read);
 	return 0;
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif
 
 static int vma_op_file_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
@@ -249,15 +249,21 @@ static int vma_op_file_merge(struct uk_vma *vma, struct uk_vma *next)
 	return 0;
 }
 
-static int vma_op_file_set_attr(struct uk_vma *vma, unsigned long attr)
+static int vma_op_file_check_attr(struct uk_vma *vma, unsigned long attr)
 {
 	/* Writable shared mappings are not supported. */
 	if ((vma->flags & UK_VMA_FILE_SHARED) &&
 	    (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
 		return -EPERM;
 
-	/* Default handler */
-	return uk_vma_op_set_attr(vma, attr);
+	return 0;
+}
+
+static int vma_op_file_set_attr(struct uk_vma *vma, unsigned long attr)
+{
+	int rc = vma_op_file_check_attr(vma, attr);
+
+	return rc ? rc : uk_vma_op_set_attr(vma, attr);
 }
 
 /* We only support private mappings. Changes are not carried through to the
@@ -275,12 +281,15 @@ const struct uk_vma_ops uk_vma_file_ops = {
 	.new		= vma_op_file_new,
 	.destroy	= vma_op_file_destroy,
 	.fault		= vma_op_file_fault,
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	.populate_read	= vma_file_populate_read,
-#endif /* CONFIG_HAVE_SMP */
+#endif
 	.unmap		= uk_vma_op_unmap,	/* default */
 	.split		= vma_op_file_split,
 	.merge		= vma_op_file_merge,
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+	.check_attr	= vma_op_file_check_attr,
+#endif
 	.set_attr	= vma_op_file_set_attr,
 	.advise		= uk_vma_op_advise,	/* default */
 };

@@ -103,7 +103,11 @@ struct uk_vas {
 	struct uk_list_head vma_list;
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
+#endif
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	struct vmem_update *update;
+#endif
+#if CONFIG_HAVE_SMP
 	/* Changes that wait for other CPUs to confirm their TLB invalidation.
 	 * No further change may begin until all of them have finished.
 	 */
@@ -391,13 +395,18 @@ struct uk_vma_ops {
 	 */
 	int (*fault)(struct uk_vma *vma, struct uk_vm_fault *fault);
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	/**
 	 * Read a range into unpublished memory in thread context before a
 	 * populated mapping is installed. The offset is relative to the VMA.
 	 */
 	int (*populate_read)(struct uk_vma *vma, void *dst, __sz len, __sz off);
-#endif /* CONFIG_HAVE_SMP */
+#endif
+
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+	/* Validate a permission change without altering the page table. */
+	int (*check_attr)(struct uk_vma *vma, unsigned long attr);
+#endif
 
 	/**
 	 * Unmaps a range of the VMA. It is the handler's responsibily to

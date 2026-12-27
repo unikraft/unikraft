@@ -54,6 +54,21 @@ static inline unsigned long prot_to_attr(int prot)
 	return attr;
 }
 
+static int mmap_vma(struct uk_vas *vas, __vaddr_t *addr, __sz len,
+		    unsigned long attr, unsigned long flags,
+		    const struct uk_vma_ops *ops, void *args)
+{
+#if CONFIG_LIBPOSIX_FDTAB && CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	if (ops == &uk_fdio_vma_ops) {
+		const struct uk_fdio_vma_args *file = args;
+
+		return uk_fdio_map_file(vas, addr, len, attr, flags, file->of,
+					file->offset);
+	}
+#endif
+	return uk_vma_map(vas, addr, len, attr, flags, NULL, ops, args);
+}
+
 static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		   off_t offset)
 {
@@ -207,15 +222,14 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* MAP_NONBLOCKED: Ignored for now */
 	/* MAP_NORESERVE : Ignored for now */
 
-	rc = uk_vma_map(vas, &vaddr, len, vattr, vflags, NULL, vops, vargs);
+	rc = mmap_vma(vas, &vaddr, len, vattr, vflags, vops, vargs);
 	if (unlikely(rc && !(flags & MAP_FIXED) &&
 		     vaddr != UK_PAGING_VADDR_ANY)) {
 		/* If addr was meant as a hint and we fail to map, we retry
 		 * without specifying an address.
 		 */
 		vaddr = UK_PAGING_VADDR_ANY;
-		rc = uk_vma_map(vas, &vaddr, len, vattr, vflags, NULL, vops,
-				vargs);
+		rc = mmap_vma(vas, &vaddr, len, vattr, vflags, vops, vargs);
 	}
 
 #if CONFIG_LIBPOSIX_FDTAB && CONFIG_LIBPOSIX_FDIO
@@ -273,6 +287,13 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	if (unlikely(prot & ~VALID_PROT_MASK))
 		return -EINVAL;
 
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	if (!UK_PAGING_PAGE_ALIGNED(vaddr))
+		return -EINVAL;
+	if (len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1) ||
+	    UK_PAGING_PAGE_ALIGN_UP(len) > __VADDR_MAX - vaddr)
+		return -ENOMEM;
+#endif
 	rc = uk_vma_set_attr(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vattr,
 			     UK_VMA_FLAG_STRICT_VMA_CHECK);
 	if (unlikely(rc)) {

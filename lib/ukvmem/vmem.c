@@ -25,9 +25,11 @@
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/config.h>
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 #include <uk/falloc.h>
 #include <uk/lcpu.h>
+#endif
+#if CONFIG_HAVE_SMP
 #include <uk/paging/batch.h>
 #include <uk/pcpuvar.h>
 #include <uk/plat/spinlock.h>
@@ -51,13 +53,19 @@ static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 static void vmem_vma_destroy(struct uk_vma *vma);
 
 struct vmem_update {
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING || \
+	CONFIG_LIBUKVMEM_ANON_COW
+	unsigned long irqf;
+#endif
 #if CONFIG_HAVE_SMP
-	unsigned long irqf;
 	struct uk_paging_batch batch;
+#endif
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	struct uk_list_head retired;
-#elif CONFIG_LIBUKVMEM_ANON_COW
-	unsigned long irqf;
-#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+#endif
+#if !CONFIG_HAVE_SMP && CONFIG_LIBUKVMEM_FILE_BACKING
+	struct vmem_update *outer;
+#endif
 };
 
 #if CONFIG_HAVE_SMP
@@ -109,6 +117,14 @@ static void vmem_update_begin(struct uk_vas *vas __maybe_unused,
 	UK_INIT_LIST_HEAD(&update->retired);
 	vas->update = update;
 	uk_paging_batch_begin(&update->batch, vas->pt);
+#elif CONFIG_LIBUKVMEM_FILE_BACKING
+	update->irqf = uk_lcpu_save_irqf();
+	UK_INIT_LIST_HEAD(&update->retired);
+	/* Splitting a VMA allocates memory. The heap can be mapped on demand
+	 * in the same address space, so its page faults nest here.
+	 */
+	update->outer = vas->update;
+	vas->update = update;
 #elif CONFIG_LIBUKVMEM_ANON_COW
 	if (vas->cow)
 		update->irqf = uk_lcpu_save_irqf();
@@ -119,8 +135,10 @@ static void vmem_update_end(struct uk_vas *vas __maybe_unused,
 			    struct vmem_update *update __maybe_unused,
 			    bool fault_irqs __maybe_unused)
 {
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	struct uk_vma *vma, *next;
+#endif
+#if CONFIG_HAVE_SMP
 #if CONFIG_ARCH_X86_64
 	bool completing = update->batch.full_flush ||
 			  update->batch.start < update->batch.end;
@@ -145,14 +163,20 @@ static void vmem_update_end(struct uk_vas *vas __maybe_unused,
 		vas->completing--;
 		ukplat_spin_unlock_irqrestore(&vas->lock, irqf);
 	}
-	uk_list_for_each_entry_safe(vma, next, &update->retired, vma_list) {
-		uk_list_del(&vma->vma_list);
-		vmem_vma_destroy(vma);
-	}
+#elif CONFIG_LIBUKVMEM_FILE_BACKING
+	UK_ASSERT(vas->update == update);
+	vas->update = update->outer;
+	uk_lcpu_restore_irqf(update->irqf);
 #elif CONFIG_LIBUKVMEM_ANON_COW
 	if (vas->cow)
 		uk_lcpu_restore_irqf(update->irqf);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
+	uk_list_for_each_entry_safe(vma, next, &update->retired, vma_list) {
+		uk_list_del(&vma->vma_list);
+		vmem_vma_destroy(vma);
+	}
+#endif
 }
 
 struct uk_vas *uk_vas_get_active(void)
@@ -303,9 +327,11 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 #if CONFIG_HAVE_SMP
 	ukarch_spin_init(&vas->lock);
-	vas->update = __NULL;
 	vas->completing = 0;
 #endif /* CONFIG_HAVE_SMP */
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
+	vas->update = __NULL;
+#endif
 
 	UK_INIT_LIST_HEAD(&vas->vma_list);
 
@@ -402,12 +428,12 @@ static void vmem_vma_destroy(struct uk_vma *vma)
 
 static inline void vmem_vma_retire(struct uk_vma *vma)
 {
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	UK_ASSERT(vma->vas->update);
 	uk_list_add_tail(&vma->vma_list, &vma->vas->update->retired);
-#else /* !CONFIG_HAVE_SMP */
+#else
 	vmem_vma_destroy(vma);
-#endif /* !CONFIG_HAVE_SMP */
+#endif
 }
 
 static void vmem_vma_unlink_and_free(struct uk_vma *vma)
@@ -747,6 +773,25 @@ static inline int vmem_vma_need_split(struct uk_vma *vma, __sz len,
 	return (len > 0) && (!attr || (vma->attr != *attr));
 }
 
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+static int vmem_vma_check_attr(struct uk_vma *start, struct uk_vma *end,
+			       unsigned long attr)
+{
+	struct uk_vma *vma;
+	int rc;
+
+	for (vma = start; ; vma = uk_list_next_entry(vma, vma_list)) {
+		if (vma->attr != attr && vma->ops->check_attr) {
+			rc = vma->ops->check_attr(vma, attr);
+			if (unlikely(rc))
+				return rc;
+		}
+		if (vma == end)
+			return 0;
+	}
+}
+#endif
+
 static int vmem_vma_split_vmas(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 			       unsigned long *attr, struct uk_vma **start,
 			       struct uk_vma **end, int strict)
@@ -773,6 +818,14 @@ static int vmem_vma_split_vmas(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 				 strict);
 	if (unlikely(rc))
 		return rc;
+
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+	if (attr) {
+		rc = vmem_vma_check_attr(vma_start, vma_end, *attr);
+		if (unlikely(rc))
+			return rc;
+	}
+#endif
 
 	vend  = vaddr + len;
 	left  = vaddr - vma_start->start;
@@ -1147,7 +1200,7 @@ static int vmem_map_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *length,
 	return 0;
 }
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 struct vmem_prefill {
 	__paddr_t *frames;
 	__sz count;
@@ -1229,7 +1282,7 @@ static int vmem_prefill_map(struct uk_vma *vma, struct vmem_prefill *fill)
 	}
 	return 0;
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 
 int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	       unsigned long attr, unsigned long flags, const char *name,
@@ -1246,11 +1299,11 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	unsigned long extf;
 	unsigned long flgs;
 	__vaddr_t va;
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	struct vmem_prefill fill = { 0 };
 	__vaddr_t new_va;
 	__sz new_len;
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 
 	UK_ASSERT(vas);
 	UK_ASSERT(vaddr);
@@ -1279,9 +1332,9 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(len, algn_lvl)))
 		return -EINVAL;
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 retry:
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 	va = *vaddr;
 	len = req_len;
 	flags = req_flags;
@@ -1328,7 +1381,7 @@ retry:
 	if (flags & UK_VMA_MAP_UNINITIALIZED)
 		vma->flags |= UK_VMA_FLAG_UNINITIALIZED;
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	/* Reading file contents may sleep, so this happens without the lock
 	 * and before any previous mapping is removed.
 	 */
@@ -1337,10 +1390,10 @@ retry:
 		if (unlikely(rc))
 			goto destroy;
 	}
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 
 	vmem_update_begin(vas, &update, false);
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	/* The VAS may have changed in the meantime. */
 	new_va = *vaddr;
 	new_len = req_len;
@@ -1364,7 +1417,7 @@ retry:
 	len = new_len;
 	vma->start = va;
 	vma->end = va + len;
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 
 	/* If this mapping replaces existing VMAs we now have to unmap them
 	 * before we attempt to map the new VMA because this entail changes to
@@ -1388,14 +1441,14 @@ retry:
 
 	UK_ASSERT(vmem_vma_find(vas, va, len) == __NULL);
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	if (fill.frames) {
 		rc = vmem_prefill_map(vma, &fill);
 		if (unlikely(rc))
 			goto unlock;
 		flags &= ~UK_VMA_MAP_POPULATE;
 	}
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 	if (flags & UK_VMA_MAP_POPULATE) {
 		unsigned long pages = len >> UK_PAGING_PAGE_Lx_SHIFT(algn_lvl);
 		struct uk_paging_page_mapx mapx = {
@@ -1423,7 +1476,7 @@ retry:
 			 * have an unrecoverable error and the address range
 			 * will be empty!
 			 */
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 			vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 #elif CONFIG_LIBUKVMEM_ANON_COW
 			if (vma->ops == &uk_vma_cow_anon_ops ||
@@ -1437,19 +1490,19 @@ retry:
 	vmem_vma_insert(vas, vma);
 	vmem_vma_try_merge(vma);
 	vmem_update_end(vas, &update, false);
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	vmem_prefill_release(vas, &fill);
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 
 	*vaddr = va;
 	return 0;
 
 unlock:
 	vmem_update_end(vas, &update, false);
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 destroy:
 	vmem_prefill_release(vas, &fill);
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING */
 	vmem_vma_destroy(vma);
 	return rc;
 }
@@ -1461,21 +1514,24 @@ int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
 	return uk_paging_page_set_attr(vma->vas->pt, vma->start, pgs, attr, 0);
 }
 
-static void vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
+static int vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
 {
 	int rc;
 
 	UK_ASSERT(vma);
 
 	if (vma->attr == attr)
-		return;
+		return 0;
 
 	/* Do not change attributes if there is no VMA handler for this */
 	if (!vma->ops->set_attr)
-		return;
+		return 0;
 
 	rc = VMA_SETATTR(vma, attr);
 	if (unlikely(rc)) {
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+		return rc;
+#else
 		/* We consider a failure to set attributes in an address range
 		 * as fatal to simplify error handling. In contrast to unmap(),
 		 * this can be changed if necessary.
@@ -1483,25 +1539,29 @@ static void vmem_vma_set_attr(struct uk_vma *vma, unsigned long attr)
 		UK_CRASH("Failed to set attributes in address range "
 			 "0x%" __PRIvaddr "-0x%" __PRIvaddr " to 0x%lx: %d",
 			 vma->start, vma->end, attr, rc);
+#endif
 	}
 
 	vma->attr = attr;
+	return 0;
 }
 
-static void vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
-				   unsigned long attr)
+static int vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
+				  unsigned long attr)
 {
-	struct uk_vma *vma = start;
+	struct uk_vma *vma;
+	int rc;
 
 	UK_ASSERT(start);
 	UK_ASSERT(end);
 
-	while (vma != end) {
-		vmem_vma_set_attr(vma, attr);
-		vma = uk_list_next_entry(vma, vma_list);
+	for (vma = start; ; vma = uk_list_next_entry(vma, vma_list)) {
+		rc = vmem_vma_set_attr(vma, attr);
+		if (unlikely(rc))
+			return rc;
+		if (vma == end)
+			break;
 	}
-
-	vmem_vma_set_attr(end, attr);
 
 	/* Do a second pass and try to merge VMAs */
 	vma = vmem_vma_try_merge_with_next(end);
@@ -1514,6 +1574,7 @@ static void vmem_vma_set_attr_vmas(struct uk_vma *start, struct uk_vma *end,
 	}
 
 	vmem_vma_try_merge_with_prev(end);
+	return 0;
 }
 
 int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
@@ -1531,7 +1592,7 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	rc = vmem_vma_split_vmas(vas, vaddr, len, &attr,
 				 &vma_start, &vma_end, strict);
 	if (!rc)
-		vmem_vma_set_attr_vmas(vma_start, vma_end, attr);
+		rc = vmem_vma_set_attr_vmas(vma_start, vma_end, attr);
 	vmem_update_end(vas, &update, false);
 	return (rc == -ENOENT && !strict) ? 0 : rc;
 }
