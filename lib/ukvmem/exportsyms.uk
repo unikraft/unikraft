@@ -35,6 +35,9 @@ uk_vma_op_deny
 uk_vma_op_unmap
 uk_vma_op_set_attr
 uk_vma_op_advise
+uk_vma_op_cow_fault
+uk_vma_op_cow_unmap
+uk_vma_op_cow_set_attr
 
 uk_vmem_test_vas_init
 uk_vmem_test_vas_clean

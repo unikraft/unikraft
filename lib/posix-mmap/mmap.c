@@ -58,7 +58,8 @@ static int mmap_vma(struct uk_vas *vas, __vaddr_t *addr, __sz len,
 		    unsigned long attr, unsigned long flags,
 		    const struct uk_vma_ops *ops, void *args)
 {
-#if CONFIG_LIBPOSIX_FDTAB && CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+#if CONFIG_LIBPOSIX_FDTAB && \
+	(CONFIG_LIBPOSIX_FDIO_VMA_SHARED || CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW)
 	if (ops == &uk_fdio_vma_ops) {
 		const struct uk_fdio_vma_args *file = args;
 
@@ -287,7 +288,7 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	if (unlikely(prot & ~VALID_PROT_MASK))
 		return -EINVAL;
 
-#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED || CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW
 	if (!UK_PAGING_PAGE_ALIGNED(vaddr))
 		return -EINVAL;
 	if (len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1) ||

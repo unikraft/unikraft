@@ -172,9 +172,8 @@ static int file_vma_read_prepare(struct uk_vma *vma, __sz off,
 	return 0;
 }
 
-static
-int file_vma_op_split(struct uk_vma *vma, __vaddr_t vaddr,
-		      struct uk_vma **new_vma)
+static int file_vma_copy(struct uk_vma *vma, __vaddr_t vaddr,
+			 struct uk_alloc *a, struct uk_vma **new_vma)
 {
 	struct file_vma *fvma = (struct file_vma *)vma;
 	struct file_vma *v;
@@ -184,7 +183,7 @@ int file_vma_op_split(struct uk_vma *vma, __vaddr_t vaddr,
 	UK_ASSERT(fvma->offset <= __OFF_MAX - off);
 	UK_ASSERT(new_vma);
 
-	v = uk_malloc(vma->vas->a, sizeof(*v));
+	v = uk_malloc(a, sizeof(*v));
 	if (unlikely(!v))
 		return -ENOMEM;
 
@@ -194,6 +193,12 @@ int file_vma_op_split(struct uk_vma *vma, __vaddr_t vaddr,
 
 	*new_vma = &v->base;
 	return 0;
+}
+
+static int file_vma_op_split(struct uk_vma *vma, __vaddr_t vaddr,
+			     struct uk_vma **new_vma)
+{
+	return file_vma_copy(vma, vaddr, vma->vas->a, new_vma);
 }
 
 static
@@ -255,8 +260,55 @@ const struct uk_vma_ops uk_fdio_vma_ops = {
 	.unmap		= uk_vma_op_unmap,	/* default */
 	.split		= file_vma_op_split,
 	.merge		= file_vma_op_merge,
-#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+#if CONFIG_LIBUKVMEM_FILE_BACKING
 	.check_attr	= file_vma_check_attr,
 #endif
 	.set_attr	= file_vma_op_set_attr,
 };
+
+#if CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW
+static int file_vma_cow_new(struct uk_vas *vas, __vaddr_t vaddr,
+			    __sz len, void *data, unsigned long attr,
+			    unsigned long *flags, struct uk_vma **out)
+{
+	const struct uk_fdio_vma_args *args = data;
+
+	if (!_CAN_READ(args->of->mode))
+		return -EACCES;
+	return file_vma_op_new(vas, vaddr, len, data, attr, flags, out);
+}
+
+static int file_vma_cow_clone(struct uk_vma *vma, struct uk_vas *dst,
+			      struct uk_vma **out)
+{
+	return file_vma_copy(vma, vma->start, dst->a, out);
+}
+
+static int file_vma_cow_advise(struct uk_vma *vma, __vaddr_t addr, __sz len,
+			       unsigned long advice)
+{
+	if (!(advice & UK_VMA_ADV_WILLNEED) ||
+	    !(vma->attr & (UK_PAGING_PAGE_ATTR_PROT_READ |
+			   UK_PAGING_PAGE_ATTR_PROT_WRITE |
+			   UK_PAGING_PAGE_ATTR_PROT_EXEC)))
+		return 0;
+	return uk_vma_op_advise(vma, addr, len, UK_VMA_ADV_WILLNEED);
+}
+
+const struct uk_vma_ops uk_fdio_vma_cow_ops = {
+	.clone_cow = file_vma_cow_clone,
+	.cow_pages = true,
+	.get_base = file_vma_op_get_base,
+	.new = file_vma_cow_new,
+	.destroy = file_vma_op_destroy,
+	.fault = uk_vma_op_cow_fault,
+	.populate_read = file_vma_populate_read,
+	.read_prepare = file_vma_read_prepare,
+	.unmap = uk_vma_op_cow_unmap,
+	.split = file_vma_op_split,
+	.merge = file_vma_op_merge,
+	.check_attr = file_vma_check_attr,
+	.set_attr = uk_vma_op_cow_set_attr,
+	.advise = file_vma_cow_advise,
+};
+#endif

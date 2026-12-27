@@ -438,6 +438,10 @@ struct uk_vma_ops {
 	/* Capture a backing reference under the VAS lock without file I/O. */
 	void (*sync_prepare)(struct uk_vma *vma, struct uk_vma_sync *sync);
 #endif
+#if CONFIG_LIBUKVMEM_FILE_COW
+	/* Eagerly prepared pages use the address space's COW ownership. */
+	bool cow_pages;
+#endif
 
 	/**
 	 * Unmaps a range of the VMA. It is the handler's responsibily to

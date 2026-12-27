@@ -179,12 +179,12 @@ static int shared_file_unmap(struct uk_vma *vma, __vaddr_t addr, __sz len)
 				    UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
 }
 
-static int shared_file_split(struct uk_vma *vma, __vaddr_t addr,
-			     struct uk_vma **out)
+static int shared_file_copy(struct uk_vma *vma, __vaddr_t addr,
+			    struct uk_alloc *a, struct uk_vma **out)
 {
 	const struct shared_file_vma *file =
 		__containerof(vma, struct shared_file_vma, base);
-	struct shared_file_vma *right = uk_malloc(vma->vas->a, sizeof(*right));
+	struct shared_file_vma *right = uk_malloc(a, sizeof(*right));
 
 	if (unlikely(!right))
 		return -ENOMEM;
@@ -195,6 +195,20 @@ static int shared_file_split(struct uk_vma *vma, __vaddr_t addr,
 	*out = &right->base;
 	return 0;
 }
+
+static int shared_file_split(struct uk_vma *vma, __vaddr_t addr,
+			     struct uk_vma **out)
+{
+	return shared_file_copy(vma, addr, vma->vas->a, out);
+}
+
+#if CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW
+static int shared_file_clone(struct uk_vma *vma, struct uk_vas *dst,
+			     struct uk_vma **out)
+{
+	return shared_file_copy(vma, vma->start, dst->a, out);
+}
+#endif
 
 static int shared_file_merge(struct uk_vma *vma, struct uk_vma *next)
 {
@@ -269,6 +283,9 @@ static void shared_file_sync_prepare(struct uk_vma *vma,
 }
 
 const struct uk_vma_ops uk_fdio_vma_shared_ops = {
+#if CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW
+	.clone_cow = shared_file_clone,
+#endif
 	.get_base = shared_file_base,
 	.new = shared_file_new,
 	.destroy = shared_file_destroy,

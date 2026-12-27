@@ -10,6 +10,7 @@
 #include "vmem.h"
 #if CONFIG_LIBUKVMEM_ANON_COW
 #include "cow.h"
+#include <uk/vmem/vma_ops.h>
 #include <uk/vmem/vma_types.h>
 
 #define VMEM_FAULT_DMA 0x40
@@ -55,6 +56,17 @@ static struct uk_vas *vmem_active_vas;
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
 static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 static void vmem_vma_destroy(struct uk_vma *vma);
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+static bool vmem_vma_private_cow(const struct uk_vma_ops *ops)
+{
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (ops->cow_pages)
+		return true;
+#endif
+	return ops == &uk_vma_cow_anon_ops;
+}
+#endif
 
 struct vmem_update {
 #if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING || \
@@ -1234,6 +1246,9 @@ static int vmem_map_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *length,
 #if VMEM_PREFILL
 struct vmem_prefill {
 	__paddr_t *frames;
+#if CONFIG_LIBUKVMEM_FILE_COW
+	struct cow_slot **slots;
+#endif
 	__sz count;
 	__sz transferred;
 	unsigned int level;
@@ -1248,16 +1263,41 @@ static void vmem_prefill_release(struct uk_vas *vas, struct vmem_prefill *fill)
 
 	if (!fill->frames)
 		return;
-	for (i = fill->transferred; i < fill->count; i++)
+	for (i = fill->transferred; i < fill->count; i++) {
+#if CONFIG_LIBUKVMEM_FILE_COW
+		if (fill->slots) {
+			vmem_cow_discard_page(fill->slots[i]);
+			continue;
+		}
+#endif
 		fa->ffree(fa, fill->frames[i], pages);
+	}
+#if CONFIG_LIBUKVMEM_FILE_COW
+	uk_free(vas->a, fill->slots);
+#endif
 	uk_free(vas->a, fill->frames);
 	*fill = (struct vmem_prefill){ 0 };
+}
+
+static int vmem_prefill_alloc_page(struct uk_vas *vas,
+				   struct vmem_prefill *fill __maybe_unused,
+				   __sz i __maybe_unused, unsigned long pages,
+				   __paddr_t *paddr)
+{
+	struct uk_falloc *fa = vas->pt->fa;
+
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (fill->slots) {
+		fill->slots[i] = vmem_cow_prepare_page(vas, paddr);
+		return fill->slots[i] ? 0 : -ENOMEM;
+	}
+#endif
+	return fa->falloc(fa, paddr, pages, FALLOC_FLAG_ALIGNED);
 }
 
 static int vmem_prefill_read(struct uk_vma *vma, struct vmem_prefill *fill,
 			     __sz len, unsigned int level)
 {
-	struct uk_falloc *fa = vma->vas->pt->fa;
 	__sz size = UK_PAGING_PAGE_Lx_SIZE(level);
 	unsigned long pages = size / UK_PAGING_PAGE_SIZE;
 	__sz count = len / size;
@@ -1272,11 +1312,20 @@ static int vmem_prefill_read(struct uk_vma *vma, struct vmem_prefill *fill,
 	if (unlikely(!fill->frames))
 		return -ENOMEM;
 
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (vma->ops->cow_pages) {
+		UK_ASSERT(level == UK_PAGING_PAGE_LEVEL);
+		fill->slots = uk_malloc(vma->vas->a,
+					count * sizeof(*fill->slots));
+		if (unlikely(!fill->slots))
+			return -ENOMEM;
+	}
+#endif
 	for (i = 0; i < count; i++) {
 		__paddr_t paddr = UK_PAGING_PADDR_ANY;
 		void *dst;
 
-		rc = fa->falloc(fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
+		rc = vmem_prefill_alloc_page(vma->vas, fill, i, pages, &paddr);
 		if (unlikely(rc))
 			return rc;
 		fill->frames[fill->count++] = paddr;
@@ -1289,6 +1338,17 @@ static int vmem_prefill_read(struct uk_vma *vma, struct vmem_prefill *fill,
 	return 0;
 }
 
+#if CONFIG_LIBUKVMEM_FILE_COW
+static void vmem_prefill_install_cow(struct vmem_prefill *fill,
+				     __vaddr_t first, __sz count)
+{
+	for (__sz i = 0; i < count; i++)
+		vmem_cow_install_page(fill->slots[i],
+				      first + i * UK_PAGING_PAGE_SIZE);
+	fill->transferred = count;
+}
+#endif
+
 static int vmem_prefill_map(struct uk_vma *vma, struct vmem_prefill *fill)
 {
 	struct uk_pagetable *pt = vma->vas->pt;
@@ -1300,17 +1360,33 @@ static int vmem_prefill_map(struct uk_vma *vma, struct vmem_prefill *fill)
 	int rc;
 
 	UK_ASSERT(count <= fill->count);
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (fill->slots && !(vma->attr & (UK_PAGING_PAGE_ATTR_PROT_READ |
+					  UK_PAGING_PAGE_ATTR_PROT_WRITE |
+					  UK_PAGING_PAGE_ATTR_PROT_EXEC))) {
+		vmem_prefill_install_cow(fill, vma->start, count);
+		return 0;
+	}
+#endif
 	for (i = 0; i < count; i++) {
 		rc = uk_paging_page_map(pt, vma->start + i * size,
 					fill->frames[i], 1, vma->attr, flags);
 		if (unlikely(rc)) {
-			if (fill->transferred)
-				vmem_vma_unmap(vma, vma->start,
-					       fill->transferred * size);
+			if (i)
+				vmem_vma_unmap(vma, vma->start, i * size);
+#if CONFIG_LIBUKVMEM_FILE_COW
+			if (fill->slots)
+				return rc;
+#endif
+			fill->transferred = i;
 			return rc;
 		}
-		fill->transferred++;
 	}
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (fill->slots)
+		vmem_prefill_install_cow(fill, vma->start, count);
+#endif
+	fill->transferred = count;
 	return 0;
 }
 #endif /* VMEM_PREFILL */
@@ -1354,7 +1430,7 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	}
 
 #if CONFIG_LIBUKVMEM_ANON_COW
-	if (ops == &uk_vma_cow_anon_ops || ops == &uk_vma_shared_anon_ops) {
+	if (vmem_vma_private_cow(ops) || ops == &uk_vma_shared_anon_ops) {
 		if (!vas->cow || (order && algn_lvl != UK_PAGING_PAGE_LEVEL))
 			return -ENOTSUP;
 		to_lvl = UK_PAGING_PAGE_LEVEL;
@@ -1510,7 +1586,7 @@ retry:
 #if VMEM_PREFILL
 			vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 #elif CONFIG_LIBUKVMEM_ANON_COW
-			if (vma->ops == &uk_vma_cow_anon_ops ||
+			if (vmem_vma_private_cow(vma->ops) ||
 			    vma->ops == &uk_vma_shared_anon_ops)
 				vmem_vma_unmap(vma, va, len);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
@@ -1864,6 +1940,13 @@ static int vmem_advise_reload(struct uk_vas *vas, __vaddr_t addr, __sz len,
 	if (unlikely(end < addr))
 		return -EINVAL;
 	while (addr < end) {
+		bool private_cow = false;
+		void *destination;
+#if CONFIG_LIBUKVMEM_FILE_COW
+		struct cow_slot *slot = NULL;
+		__paddr_t frame;
+#endif
+
 		vma = NULL;
 		start = addr;
 		span = end - addr;
@@ -1887,7 +1970,10 @@ static int vmem_advise_reload(struct uk_vas *vas, __vaddr_t addr, __sz len,
 			continue;
 		}
 
-		if (!buffer) {
+#if CONFIG_LIBUKVMEM_FILE_COW
+		private_cow = vma->ops->cow_pages;
+#endif
+		if (!private_cow && !buffer) {
 			vmem_update_end(vas, &update, false);
 			buffer = uk_malloc(vas->a, UK_PAGING_PAGE_SIZE);
 			if (unlikely(!buffer)) {
@@ -1906,18 +1992,52 @@ static int vmem_advise_reload(struct uk_vas *vas, __vaddr_t addr, __sz len,
 		uk_list_add(&reload.list, &vas->reloads);
 		vmem_update_end(vas, &update, false);
 
-		rc = source.read(source.file, buffer, UK_PAGING_PAGE_SIZE,
-				 source.offset);
+		destination = buffer;
+#if CONFIG_LIBUKVMEM_FILE_COW
+		if (private_cow) {
+			slot = vmem_cow_prepare_page(vas, &frame);
+			if (slot)
+				destination = (void *)uk_pt_frame_vaddr(frame);
+			else
+				rc = -ENOMEM;
+		}
+#endif
+		if (!rc)
+			rc = source.read(source.file, destination,
+					  UK_PAGING_PAGE_SIZE, source.offset);
 		vmem_update_begin(vas, &update, false);
 		uk_list_del(&reload.list);
 		if (reload.stale) {
 			vmem_update_end(vas, &update, false);
+#if CONFIG_LIBUKVMEM_FILE_COW
+			if (slot)
+				vmem_cow_discard_page(slot);
+#endif
 			source.release(source.file);
 			continue;
 		}
-		if (!rc)
-			rc = vmem_reload_apply(vas, start, buffer);
+		if (!rc) {
+#if CONFIG_LIBUKVMEM_FILE_COW
+			if (slot) {
+				/* The VMA may have been split meanwhile */
+				vma = vmem_vma_find(vas, start, 0);
+				UK_ASSERT(vma);
+				rc = uk_vma_op_cow_unmap(vma, start,
+							 UK_PAGING_PAGE_SIZE);
+				if (!rc) {
+					vmem_cow_install_page(slot, start);
+					slot = NULL;
+				}
+			}
+			if (!private_cow)
+#endif
+				rc = vmem_reload_apply(vas, start, buffer);
+		}
 		vmem_update_end(vas, &update, false);
+#if CONFIG_LIBUKVMEM_FILE_COW
+		if (slot)
+			vmem_cow_discard_page(slot);
+#endif
 		source.release(source.file);
 		if (unlikely(rc))
 			break;
@@ -2138,7 +2258,7 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 #if CONFIG_LIBUKVMEM_ANON_COW
 	if (rc && (ctx.type & UK_VMA_FAULT_NONPRESENT) &&
 	    (type & UK_VMA_FAULT_IRQS_ENABLED) &&
-	    (ctx.vma->ops == &uk_vma_cow_anon_ops ||
+	    (vmem_vma_private_cow(ctx.vma->ops) ||
 	     ctx.vma->ops == &uk_vma_shared_anon_ops)) {
 		/* Reclaim empty tables only when we can wait for shootdown. */
 		lvl = UK_PAGING_PAGE_LEVEL;
@@ -2172,7 +2292,7 @@ int uk_vas_prepare_dma(struct uk_vas *vas, __vaddr_t addr, __sz len)
 	for (; len; len -= UK_PAGING_PAGE_SIZE, addr += UK_PAGING_PAGE_SIZE) {
 		vmem_update_begin(vas, &update, false);
 		vma = vmem_vma_find(vas, addr, 0);
-		if (vma && vma->ops == &uk_vma_cow_anon_ops) {
+		if (vma && vmem_vma_private_cow(vma->ops)) {
 			rc = vmem_cow_copy_needed(vas, addr);
 			if (rc > 0)
 				rc = vmem_handle_fault(vas, addr, type, NULL);

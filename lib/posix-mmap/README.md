@@ -27,3 +27,9 @@ Pages that have yet to be updated keep their contents if a file read fails.
 Allocating the temporary page can fail with `ENOMEM`. If another thread
 unmaps or replaces the page during the read, Unikraft checks the range again
 and repeats the read.
+
+`LIBPOSIX_FDIO_VMA_FILE_COW` preserves file mappings when cloning a process
+address space. Shared mappings refer to the same pinned file pages in both
+address spaces. Private mappings load the file at `mmap()` time and copy a
+page on the first write after cloning. `MADV_DONTNEED` prepares each
+replacement in the frame that will back the mapping.

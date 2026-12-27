@@ -24,10 +24,20 @@ config LIBPOSIX_MMAP_FILE_TEST
 	depends on LIBPOSIX_MMAP_FILE_TEST_AVAILABLE
 	select LIBUKTEST
 
+config LIBPOSIX_MMAP_FILE_COW_TEST_AVAILABLE
+	def_bool y
+	depends on LIBPOSIX_FDIO_VMA_FILE_COW && LIBPOSIX_VFS_SYSCALLS
+	depends on LIBUKFS_RAMFS || LIBUKFS_VIRTIOFS
+
+config LIBPOSIX_MMAP_FILE_COW_TEST
+	bool "Test cloned file mappings"
+	depends on LIBPOSIX_MMAP_FILE_COW_TEST_AVAILABLE
+	select LIBUKTEST
+
 config LIBPOSIX_MMAP_FILE_TEST_DIR
 	string "Directory for shared file mapping tests"
-	depends on LIBPOSIX_MMAP_FILE_TEST_AVAILABLE
-	depends on LIBPOSIX_MMAP_FILE_TEST || LIBUKTEST_ALL
+	depends on LIBPOSIX_MMAP_FILE_TEST_AVAILABLE || LIBPOSIX_MMAP_FILE_COW_TEST_AVAILABLE
+	depends on LIBPOSIX_MMAP_FILE_TEST || LIBPOSIX_MMAP_FILE_COW_TEST || LIBUKTEST_ALL
 	default "/"
 	help
 	  Select a writable directory on the RAMFS or VirtioFS mount to test.

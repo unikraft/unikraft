@@ -195,6 +195,31 @@ free_slot:
 	return NULL;
 }
 
+#if CONFIG_LIBUKVMEM_FILE_COW
+struct cow_slot *vmem_cow_prepare_page(struct uk_vas *vas, __paddr_t *paddr)
+{
+	struct cow_slot *slot = cow_slot_alloc(vas, 0);
+
+	if (slot)
+		*paddr = slot->frame->paddr;
+	return slot;
+}
+
+void vmem_cow_discard_page(struct cow_slot *slot)
+{
+	cow_slot_free(slot);
+}
+
+void vmem_cow_install_page(struct cow_slot *slot, __vaddr_t addr)
+{
+	struct cow_slot *existing __maybe_unused;
+
+	slot->addr = addr;
+	existing = UK_RB_INSERT(cow_slots, &slot->vas->cow->slots, slot);
+	UK_ASSERT(!existing);
+}
+#endif
+
 #if CONFIG_HAVE_SMP
 static void cow_finish_copy(void *arg)
 {
@@ -240,6 +265,10 @@ static void cow_fault_result(struct uk_vm_fault_op *op, int status,
 		return;
 #if CONFIG_HAVE_SMP
 	UK_ASSERT(batch);
+	if (!slot->attr) {
+		uk_paging_batch_defer(batch, &old->retire, cow_slot_free, old);
+		return;
+	}
 	slot->replaced = old;
 	vmem_cow_set_pending(slot->vas, true);
 	uk_paging_batch_defer(batch, &slot->retire, cow_finish_copy, slot);
@@ -259,7 +288,7 @@ int vmem_cow_copy_needed(struct uk_vas *vas, __vaddr_t addr)
 	return uk_refcount_read(&slot->frame->refs) != 1;
 }
 
-static int cow_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
+int uk_vma_op_cow_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 	struct uk_vas *vas = vma->vas;
 	struct cow_slot key = { .addr = fault->vbase };
@@ -277,6 +306,10 @@ static int cow_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 	if (present && !(fault->type & UK_VMA_FAULT_IRQS_ENABLED))
 		return -EWOULDBLOCK;
 	old = UK_RB_FIND(cow_slots, &vas->cow->slots, &key);
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (unlikely(!old && vma->ops->cow_pages))
+		return -EFAULT;
+#endif
 	if (unlikely(present && !old))
 		return -EFAULT;
 	if (old && uk_refcount_read(&old->frame->refs) == 1) {
@@ -295,9 +328,13 @@ static int cow_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 				   (void *)uk_pt_frame_vaddr(old->frame->paddr),
 				   UK_PAGING_PAGE_SIZE);
 #if CONFIG_HAVE_SMP
-			/* Keep the new PTE read-only until TLB completion. */
-			slot->attr = attr;
-			attr &= ~UK_PAGING_PAGE_ATTR_PROT_WRITE;
+			/* Keep the new PTE read-only until TLB completion. An
+			 * absent page has no older translation to wait for.
+			 */
+			if (present) {
+				slot->attr = attr;
+				attr &= ~UK_PAGING_PAGE_ATTR_PROT_WRITE;
+			}
 #endif /* CONFIG_HAVE_SMP */
 		} else if (!(vma->flags & UK_VMA_FLAG_UNINITIALIZED)) {
 			memset_isr(dst, 0, UK_PAGING_PAGE_SIZE);
@@ -311,7 +348,7 @@ static int cow_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 	return 0;
 }
 
-static int cow_anon_unmap(struct uk_vma *vma, __vaddr_t addr, __sz len)
+int uk_vma_op_cow_unmap(struct uk_vma *vma, __vaddr_t addr, __sz len)
 {
 	struct uk_vas *vas = vma->vas;
 	struct cow_slot key = { .addr = addr };
@@ -341,13 +378,25 @@ static int cow_anon_unmap(struct uk_vma *vma, __vaddr_t addr, __sz len)
 	return 0;
 }
 
-static int cow_anon_set_attr(struct uk_vma *vma, unsigned long attr)
+int uk_vma_op_cow_set_attr(struct uk_vma *vma, unsigned long attr)
 {
 	struct uk_vas *vas = vma->vas;
 	struct cow_slot key = { .addr = vma->start };
 	struct cow_slot *slot;
+#if CONFIG_LIBUKVMEM_FILE_COW
+	const __sz pages = uk_vma_len(vma) / UK_PAGING_PAGE_SIZE;
+#endif
 	unsigned long effective;
 	int rc;
+
+#if CONFIG_LIBUKVMEM_FILE_COW
+	if (vma->ops->cow_pages &&
+	    !(attr & (UK_PAGING_PAGE_ATTR_PROT_READ |
+		      UK_PAGING_PAGE_ATTR_PROT_WRITE |
+		      UK_PAGING_PAGE_ATTR_PROT_EXEC)))
+		return uk_paging_page_unmap(vas->pt, vma->start, pages,
+					    UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+#endif
 
 	for (slot = UK_RB_NFIND(cow_slots, &vas->cow->slots, &key);
 	     slot && slot->addr < vma->end;
@@ -367,7 +416,7 @@ static int cow_anon_advise(struct uk_vma *vma, __vaddr_t addr, __sz len,
 			   unsigned long advice)
 {
 	if ((advice & UK_VMA_ADV_DONTNEED) && !(advice & UK_VMA_ADV_WILLNEED))
-		return cow_anon_unmap(vma, addr, len);
+		return uk_vma_op_cow_unmap(vma, addr, len);
 	return uk_vma_op_advise(vma, addr, len, advice);
 }
 
@@ -380,9 +429,9 @@ static int cow_anon_clone(struct uk_vma *vma __unused,
 
 const struct uk_vma_ops uk_vma_cow_anon_ops = {
 	.clone_cow = cow_anon_clone,
-	.fault = cow_anon_fault,
-	.unmap = cow_anon_unmap,
-	.set_attr = cow_anon_set_attr,
+	.fault = uk_vma_op_cow_fault,
+	.unmap = uk_vma_op_cow_unmap,
+	.set_attr = uk_vma_op_cow_set_attr,
 	.advise = cow_anon_advise,
 };
 
@@ -394,6 +443,7 @@ int vmem_cow_clone_frames(struct uk_vas *src, struct uk_vas *dst)
 	unsigned int level;
 	unsigned long ro;
 	__pte_t pte;
+	bool present;
 	int rc;
 
 	/* Fully prepare the unpublished clone before touching source PTEs. */
@@ -402,9 +452,15 @@ int vmem_cow_clone_frames(struct uk_vas *src, struct uk_vas *dst)
 		rc = uk_paging_pt_walk(src->pt, slot->addr, &level, NULL, &pte);
 		if (rc)
 			return rc;
-		if (level != UK_PAGING_PAGE_LEVEL ||
-		    !UK_PAL_PT_Lx_PTE_PRESENT(pte, level) ||
-		    UK_PAL_PT_Lx_PTE_PADDR(pte, level) != slot->frame->paddr)
+		present = UK_PAL_PT_Lx_PTE_PRESENT(pte, level);
+#if !CONFIG_LIBUKVMEM_FILE_COW
+		if (!present)
+			return -EFAULT;
+#endif
+		if (present && level != UK_PAGING_PAGE_LEVEL)
+			return -EFAULT;
+		if (present && UK_PAL_PT_Lx_PTE_PADDR(pte, level) !=
+		    slot->frame->paddr)
 			return -EFAULT;
 
 		copy = uk_malloc(dst->cow->pool->objects, sizeof(*copy));
@@ -414,9 +470,12 @@ int vmem_cow_clone_frames(struct uk_vas *src, struct uk_vas *dst)
 		copy->addr = slot->addr;
 		copy->vas = dst;
 		copy->frame = slot->frame;
-		copy->attr = uk_pal_attr_from_pte(pte, level);
+		if (present)
+			copy->attr = uk_pal_attr_from_pte(pte, level);
 		uk_refcount_acquire(&copy->frame->refs);
 		UK_RB_INSERT(cow_slots, dst_slots, copy);
+		if (!present)
+			continue;
 		ro = copy->attr & ~UK_PAGING_PAGE_ATTR_PROT_WRITE;
 		rc = uk_paging_page_map(dst->pt, copy->addr, copy->frame->paddr,
 					1, ro, COW_PAGE_FLAGS);
