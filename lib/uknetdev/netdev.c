@@ -32,6 +32,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 #define _GNU_SOURCE /* for asprintf() */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,6 +182,8 @@ int uk_netdev_drv_register(struct uk_netdev *dev, struct uk_alloc *a,
 		      && !dev->ops->rxq_intr_disable));
 	UK_ASSERT(dev->rx_one);
 	UK_ASSERT(dev->tx_one);
+	if (!!dev->tx_one_deferred != !!dev->tx_flush)
+		return -EINVAL;
 
 	dev->_data = _alloc_data(a, netdev_count, drv_name);
 	if (!dev->_data)

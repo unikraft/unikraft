@@ -64,6 +64,7 @@ extern "C" {
  *   device is registered.
  * @return
  *   - (-ENOMEM): Allocation of private
+ *   - (-EINVAL): Only one of the two TX deferral callbacks was provided
  *   - (>=0): Network device ID on success
  */
 int uk_netdev_drv_register(struct uk_netdev *dev, struct uk_alloc *a,
