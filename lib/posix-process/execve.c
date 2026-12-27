@@ -51,11 +51,15 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	/* If we're coming from VFORK it's time to wake up the parent.
 	 * Otherwise, free the old stack.
 	 */
-	if (pthread_parent->state == POSIX_THREAD_BLOCKED_VFORK) {
-		uk_pr_debug("Waking up parent (tid %d)\n", pthread_parent->tid);
-		uk_thread_wake(tid2ukthread(pthread_parent->tid));
-		pthread_parent->state = POSIX_THREAD_RUNNING;
-	} else {
+	if (pthread->vfork) {
+		pthread->vfork = false;
+		if (pthread_parent->state == POSIX_THREAD_BLOCKED_VFORK) {
+			uk_pr_debug("Waking up parent (tid %d)\n",
+				    pthread_parent->tid);
+			pthread_parent->state = POSIX_THREAD_RUNNING;
+			uk_thread_wake(pthread_parent->thread);
+		}
+	} else if (stack_old) {
 		uk_free(this_thread->_mem.stack_a, stack_old);
 	}
 
