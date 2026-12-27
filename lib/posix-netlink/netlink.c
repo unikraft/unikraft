@@ -268,9 +268,12 @@ static ssize_t nl_sendto(posix_sock *s,
 			return -EAFNOSUPPORT;
 		if (unlikely(nl_addr->nl_pid != 0))
 			return -EHOSTUNREACH;
-	} else if (unlikely(!(nl_ctx->flags & NL_CONNECTED))) {
-		return -EDESTADDRREQ;
 	}
+	/* Without an explicit destination, the message goes to the kernel,
+	 * which is the only possible peer. As on Linux, this does not require
+	 * a prior connect(), so that write() and send() on a fresh socket
+	 * work.
+	 */
 
 	ret = nl_handle(nl_ctx, buf, len);
 	if (unlikely(ret))
