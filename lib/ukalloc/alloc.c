@@ -461,12 +461,13 @@ int uk_posix_memalign_ifmalloc(struct uk_alloc *a,
 	 * pointers aligned at `align` we need to reserve at least that much
 	 * space for the size information.
 	 */
-	if (align < METADATA_IFMALLOC_SIZE_POW2) {
+	if (align < METADATA_IFMALLOC_SIZE_POW2)
 		align = METADATA_IFMALLOC_SIZE_POW2;
-		padding = 0;
-	} else {
-		padding = METADATA_IFMALLOC_SIZE_POW2;
-	}
+	/* The backend may return memory with a smaller alignment than
+	 * METADATA_IFMALLOC_SIZE_POW2 (TLSF: 8 bytes on 32-bit), so the
+	 * alignment below can take up to align - 1 bytes in every case.
+	 */
+	padding = METADATA_IFMALLOC_SIZE_POW2;
 
 	realsize = size + padding + align;
 
