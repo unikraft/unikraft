@@ -82,6 +82,63 @@ out:
 	UK_TEST_EXPECT_ZERO(unlink(FILE_PATH));
 }
 
+UK_TESTCASE(posix_mmap_file, shared_memory_identity)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	unsigned char *first = MAP_FAILED, *second = MAP_FAILED;
+	unsigned char *private = MAP_FAILED;
+	struct uk_vma_shared_id a, b;
+	bool shared;
+	int fd, rc;
+
+	fd = open(FILE_PATH, O_CREAT | O_EXCL | O_RDWR, 0600);
+	UK_TEST_EXPECT_SNUM_GE(fd, 0);
+	if (fd < 0)
+		return;
+	rc = ftruncate(fd, 3 * PAGE);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto out;
+	first = mmap(NULL, 3 * PAGE, PROT_READ, MAP_SHARED, fd, 0);
+	second = mmap(NULL, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED,
+		      fd, PAGE);
+	private = mmap(NULL, PAGE, PROT_READ, MAP_PRIVATE, fd, 0);
+	UK_TEST_EXPECT(first != MAP_FAILED);
+	UK_TEST_EXPECT(second != MAP_FAILED);
+	UK_TEST_EXPECT(private != MAP_FAILED);
+	if (first == MAP_FAILED || second == MAP_FAILED ||
+	    private == MAP_FAILED)
+		goto out;
+
+	shared = uk_vma_shared_id(vas, (__vaddr_t)private, &a);
+	UK_TEST_EXPECT(!shared);
+	shared = uk_vma_shared_id(vas, (__vaddr_t)&first[2 * PAGE + 4], &a) &&
+		 uk_vma_shared_id(vas, (__vaddr_t)&second[PAGE + 4], &b);
+	UK_TEST_EXPECT(shared);
+	if (!shared)
+		goto out;
+	UK_TEST_EXPECT_PTR_EQ(a.object, b.object);
+	UK_TEST_EXPECT(a.offset == b.offset);
+
+	/* Both mappings keep the page while the file is shorter. */
+	UK_TEST_EXPECT_ZERO(ftruncate(fd, PAGE));
+	UK_TEST_EXPECT_ZERO(ftruncate(fd, 3 * PAGE));
+	UK_TEST_EXPECT_ZERO(munmap(first, PAGE));
+	shared = uk_vma_shared_id(vas, (__vaddr_t)&first[2 * PAGE + 4], &b);
+	UK_TEST_EXPECT(shared && a.offset == b.offset);
+	shared = uk_vma_shared_id(vas, (__vaddr_t)&second[4], &b);
+	UK_TEST_EXPECT(shared && a.offset != b.offset);
+out:
+	if (private != MAP_FAILED)
+		UK_TEST_EXPECT_ZERO(munmap(private, PAGE));
+	if (second != MAP_FAILED)
+		UK_TEST_EXPECT_ZERO(munmap(second, 2 * PAGE));
+	if (first != MAP_FAILED)
+		UK_TEST_EXPECT_ZERO(munmap(first, 3 * PAGE));
+	UK_TEST_EXPECT_ZERO(close(fd));
+	UK_TEST_EXPECT_ZERO(unlink(FILE_PATH));
+}
+
 UK_TESTCASE(posix_mmap_file, access_errors_and_read_copy)
 {
 	struct uk_vas *vas = uk_vas_get_active();

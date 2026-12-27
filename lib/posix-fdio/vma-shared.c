@@ -282,6 +282,23 @@ static void shared_file_sync_prepare(struct uk_vma *vma,
 	};
 }
 
+/*
+ * Every mapping has its own pin, but all pins of a file page refer to the
+ * same frame. It stays allocated while a mapping exists, also if the file
+ * is truncated.
+ */
+static void shared_file_id(struct uk_vma *vma, __vaddr_t vaddr,
+			   struct uk_vma_shared_id *id)
+{
+	const struct shared_file_vma *file =
+		__containerof(vma, struct shared_file_vma, base);
+	__sz off = vaddr - vma->start;
+	__sz page = file->first + off / UK_PAGING_PAGE_SIZE;
+
+	id->object = &uk_fdio_vma_shared_ops;
+	id->offset = file->pin->frames[page] + off % UK_PAGING_PAGE_SIZE;
+}
+
 const struct uk_vma_ops uk_fdio_vma_shared_ops = {
 #if CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW
 	.clone_cow = shared_file_clone,
@@ -295,6 +312,7 @@ const struct uk_vma_ops uk_fdio_vma_shared_ops = {
 	.merge = shared_file_merge,
 	.check_attr = shared_file_check_attr,
 	.sync_prepare = shared_file_sync_prepare,
+	.shared_id = shared_file_id,
 	.set_attr = shared_file_set_attr,
 	.advise = shared_file_advise,
 };
