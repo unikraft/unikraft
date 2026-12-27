@@ -669,6 +669,17 @@ struct uk_paging_page_mapx {
 	uk_paging_page_mapx_func_t map;
 	/** Optional user context */
 	void *ctx;
+#if CONFIG_LIBUKPAGING_MAPX_RESULT
+	/**
+	 * Optional result of each mapper invocation, under the page table
+	 * lock. Zero means the proposed PTE was written. An error or mapper
+	 * control code means it was not. This callback must not reenter
+	 * paging or wait for TLB invalidation.
+	 */
+	void (*result)(struct uk_pagetable *pt, __vaddr_t vaddr,
+		       __vaddr_t table, unsigned int level, int status,
+		       void *ctx);
+#endif /* CONFIG_LIBUKPAGING_MAPX_RESULT */
 };
 
 /**

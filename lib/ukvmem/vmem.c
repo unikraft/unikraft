@@ -900,11 +900,57 @@ static __vaddr_t vmem_first_fit(struct uk_vas *vas, __vaddr_t base, __sz align,
 	return ALIGN_UP(vaddr, align);
 }
 
+struct mapx_pagefault_ctx {
+	/** Faulting virtual address */
+	__vaddr_t vaddr;
+	/** Type of the fault */
+	unsigned int type;
+	/** Trap frame */
+	struct uk_lcpu_regs *regs;
+	/** VMA in which the fault happens */
+	struct uk_vma *vma;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	struct uk_vm_fault_op *operation;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+};
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+static void vmem_mapx_result(struct uk_pagetable *pt __maybe_unused,
+			     __vaddr_t vaddr __unused,
+			     __vaddr_t table __unused,
+			     unsigned int level __unused, int status, void *arg)
+{
+	struct mapx_pagefault_ctx *ctx = arg;
+	struct uk_vm_fault_op *op = ctx->operation;
+	struct uk_paging_batch *batch = __NULL;
+
+	ctx->operation = __NULL;
+	if (!op)
+		return;
+#if CONFIG_LIBUKPAGING_DEFERRED_RELEASE
+	batch = uk_paging_batch_current(pt);
+	UK_ASSERT(batch);
+	if (unlikely(!batch))
+		UK_CRASH("Cannot stage a VMA mapping outside a paging batch\n");
+#endif /* CONFIG_LIBUKPAGING_DEFERRED_RELEASE */
+	op->result(op, status, batch);
+}
+
+#define VMEM_MAPX_VMA(vma_) (&(struct mapx_pagefault_ctx){ .vma = (vma_) })
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
+#define VMEM_MAPX_VMA(vma) (vma)
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
+
 static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 			      __vaddr_t vaddr, __vaddr_t pt_vaddr __unused,
 			      unsigned int level, __pte_t *pte, void *user)
 {
+#if CONFIG_LIBUKVMEM_ANON_COW
+	struct mapx_pagefault_ctx *ctx = user;
+	struct uk_vma *vma = ctx->vma;
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	struct uk_vma *vma = (struct uk_vma *)user;
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 	struct uk_vm_fault fault = {
 		.vaddr = vaddr,
 		.vbase = vaddr,
@@ -914,6 +960,9 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 		.pte   = *pte,
 		.level = level,
 		.regs  = __NULL,
+#if CONFIG_LIBUKVMEM_ANON_COW
+		.operation = &ctx->operation,
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	};
 	int rc;
 
@@ -1266,6 +1315,15 @@ retry:
 	}
 #endif /* CONFIG_HAVE_SMP */
 	if (flags & UK_VMA_MAP_POPULATE) {
+		unsigned long pages = len >> UK_PAGING_PAGE_Lx_SHIFT(algn_lvl);
+		struct uk_paging_page_mapx mapx = {
+			.map = vmem_mapx_populate,
+#if CONFIG_LIBUKVMEM_ANON_COW
+			.result = vmem_mapx_result,
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+			.ctx = VMEM_MAPX_VMA(vma),
+		};
+
 		UK_ASSERT(vma->ops->fault);
 
 		if (vma->page_lvl >= 0) {
@@ -1276,13 +1334,8 @@ retry:
 			flgs = 0;
 		}
 
-		rc = uk_paging_page_mapx(vas->pt, vma->start, 0,
-					 len >> UK_PAGING_PAGE_Lx_SHIFT(algn_lvl),
-					 vma->attr, flgs,
-					 &(struct uk_paging_page_mapx){
-						.map = vmem_mapx_populate,
-						.ctx = vma,
-					 });
+		rc = uk_paging_page_mapx(vas->pt, vma->start, 0, pages,
+					 vma->attr, flgs, &mapx);
 		if (unlikely(rc)) {
 			/* If the address range replaces existing mappings, we
 			 * have an unrecoverable error and the address range
@@ -1427,6 +1480,14 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 
 	/* WILLNEED takes precedence over DONTNEED */
 	if (advice & UK_VMA_ADV_WILLNEED) {
+		struct uk_paging_page_mapx mapx = {
+			.map = vmem_mapx_advise,
+#if CONFIG_LIBUKVMEM_ANON_COW
+			.result = vmem_mapx_result,
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+			.ctx = VMEM_MAPX_VMA(vma),
+		};
+
 		if (vma->page_lvl >= 0) {
 			flgs = UK_PAGING_PAGE_FLAG_SIZE(vma->page_lvl) |
 				UK_PAGING_PAGE_FLAG_FORCE_SIZE;
@@ -1438,11 +1499,7 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 
 		rc = uk_paging_page_mapx(vma->vas->pt, vaddr, 0,
 					 len >> UK_PAGING_PAGE_Lx_SHIFT(lvl),
-					 vma->attr, flgs,
-					 &(struct uk_paging_page_mapx){
-						.map = vmem_mapx_advise,
-						.ctx = vma,
-					 });
+					 vma->attr, flgs, &mapx);
 		if (unlikely(rc))
 			return rc;
 	} else if (advice & UK_VMA_ADV_DONTNEED) {
@@ -1555,17 +1612,6 @@ static inline int vmem_access_allowed(unsigned long attr,
 	return 0;
 }
 
-struct mapx_pagefault_ctx {
-	/** Faulting virtual address */
-	__vaddr_t vaddr;
-	/** Type of the fault */
-	unsigned int type;
-	/** Trap frame */
-	struct uk_lcpu_regs *regs;
-	/** VMA in which the fault happens */
-	struct uk_vma *vma;
-};
-
 static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 			       __vaddr_t vaddr,
 			       __vaddr_t pt_vaddr __maybe_unused,
@@ -1586,6 +1632,9 @@ static int vmem_mapx_pagefault(struct uk_pagetable *pt __unused,
 		.pte   = *pte,
 		.level = level,
 		.regs  = ctx->regs,
+#if CONFIG_LIBUKVMEM_ANON_COW
+		.operation = &ctx->operation,
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	};
 
 	rc = ctx->vma->ops->fault(ctx->vma, &fault);
@@ -1617,6 +1666,9 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	};
 	struct uk_paging_page_mapx mapx = {
 		.map = vmem_mapx_pagefault,
+#if CONFIG_LIBUKVMEM_ANON_COW
+		.result = vmem_mapx_result,
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 		.ctx = &ctx,
 	};
 	__vaddr_t vbase;

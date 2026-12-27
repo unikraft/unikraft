@@ -653,6 +653,9 @@ static inline void pg_batch_init(struct uk_paging_batch *batch,
 	batch->full_flush = false;
 	batch->count = 0;
 	batch->chunks = __NULL;
+#if CONFIG_LIBUKPAGING_DEFERRED_RELEASE
+	batch->calls = __NULL;
+#endif /* CONFIG_LIBUKPAGING_DEFERRED_RELEASE */
 }
 
 void uk_paging_batch_begin(struct uk_paging_batch *batch,
@@ -670,6 +673,31 @@ void uk_paging_batch_end(struct uk_paging_batch *batch __maybe_unused)
 	UK_ASSERT(uk_pcpuvar_current_get(pg_outer_batch) == batch);
 	uk_pcpuvar_current_set(pg_outer_batch, __NULL);
 }
+
+#if CONFIG_LIBUKPAGING_DEFERRED_RELEASE
+struct uk_paging_batch *uk_paging_batch_current(struct uk_pagetable *pt)
+{
+	struct uk_paging_batch *batch;
+
+	UK_ASSERT(uk_lcpu_irqs_disabled());
+	batch = uk_pcpuvar_current_get(pg_outer_batch);
+	return batch && batch->pt == pt ? batch : __NULL;
+}
+
+void uk_paging_batch_defer(struct uk_paging_batch *batch,
+			   struct uk_paging_deferred_call *call,
+			   void (*release)(void *arg), void *arg)
+{
+	UK_ASSERT(batch);
+	UK_ASSERT(call);
+	UK_ASSERT(release);
+
+	call->release = release;
+	call->arg = arg;
+	call->next = batch->calls;
+	batch->calls = call;
+}
+#endif /* CONFIG_LIBUKPAGING_DEFERRED_RELEASE */
 
 static inline void pg_batch_record_tlb(struct uk_pagetable *pt,
 				       __vaddr_t start, __sz len)
@@ -845,6 +873,14 @@ void uk_paging_batch_finish(struct uk_paging_batch *batch)
 		pg_ffree(pt, chunk->paddr, UK_PAL_PAGE_LEVEL);
 		chunk = next;
 	}
+#if CONFIG_LIBUKPAGING_DEFERRED_RELEASE
+	while (batch->calls) {
+		struct uk_paging_deferred_call *call = batch->calls;
+
+		batch->calls = call->next;
+		call->release(call->arg);
+	}
+#endif /* CONFIG_LIBUKPAGING_DEFERRED_RELEASE */
 }
 #else /* !CONFIG_HAVE_SMP */
 static inline void pg_batch_record_tlb(struct uk_pagetable *pt __unused,
@@ -989,6 +1025,20 @@ static inline int pg_largest_level(__vaddr_t vaddr, __paddr_t paddr, __sz len,
 	}
 
 	return lvl;
+}
+
+static inline void
+pg_mapx_result(struct uk_paging_page_mapx *mapx __maybe_unused,
+	       struct uk_pagetable *pt __maybe_unused,
+	       __vaddr_t vaddr __maybe_unused,
+	       __vaddr_t table __maybe_unused,
+	       unsigned int level __maybe_unused,
+	       int status __maybe_unused)
+{
+#if CONFIG_LIBUKPAGING_MAPX_RESULT
+	if (mapx && mapx->result)
+		mapx->result(pt, vaddr, table, level, status, mapx->ctx);
+#endif /* CONFIG_LIBUKPAGING_MAPX_RESULT */
 }
 
 static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
@@ -1188,6 +1238,8 @@ TOO_BIG:
 			rc = mapx->map(pt, vaddr, pt_vaddr, lvl, &pte,
 				       mapx->ctx);
 			if (unlikely(rc)) {
+				pg_mapx_result(mapx, pt, vaddr, pt_vaddr, lvl,
+					       rc);
 				if (alloc_pmem &&
 				    !UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl))
 					pg_ffree(pt, paddr, lvl);
@@ -1212,14 +1264,25 @@ TOO_BIG:
 			/* The old mapping may be cached on another CPU. */
 			rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx,
 					      UK_PAL_PT_Lx_PTE_INVALID(lvl));
-			if (unlikely(rc))
+			if (unlikely(rc)) {
+				pg_mapx_result(mapx, pt, vaddr, pt_vaddr, lvl,
+					       rc);
 				return rc;
+			}
 			uk_pal_tlb_flush_entry(vaddr);
 		}
 #endif /* CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64 */
 		rc = uk_pt_pte_write_at(&pt->pt, pt_vaddr, lvl, pte_idx,
 					UK_PAL_VADDR_INV, pte);
 		if (unlikely(rc)) {
+#if CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
+			/* The break may already have cleared the old PTE. */
+			if (mapx && mapx->result &&
+			    UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl) &&
+			    uk_pal_pte_write(pt_vaddr, lvl, pte_idx, orig_pte))
+				UK_CRASH("Cannot restore PTE at %#lx\n", vaddr);
+#endif
+			pg_mapx_result(mapx, pt, vaddr, pt_vaddr, lvl, rc);
 			if (alloc_pmem &&
 			    !UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl))
 				pg_ffree(pt, paddr, lvl);
@@ -1238,6 +1301,7 @@ TOO_BIG:
 			uk_pt_flush_entry(&pt->pt, vaddr);
 			pg_batch_record_tlb(pt, vaddr, page_size);
 		}
+		pg_mapx_result(mapx, pt, vaddr, pt_vaddr, lvl, 0);
 
 NEXT_PTE:
 		UK_ASSERT(len >= page_size);

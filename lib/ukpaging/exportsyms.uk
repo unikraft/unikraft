@@ -1,5 +1,7 @@
 uk_paging_init
 uk_paging_batch_begin
+uk_paging_batch_current
+uk_paging_batch_defer
 uk_paging_batch_end
 uk_paging_batch_finish
 uk_paging_page_kmap

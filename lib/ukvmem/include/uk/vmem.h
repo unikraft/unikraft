@@ -184,6 +184,22 @@ static inline __sz uk_vma_len(struct uk_vma *vma)
 	return vma->end - vma->start;
 }
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+struct uk_paging_batch;
+
+/**
+ * Complete ownership of a proposed mapping under the VAS and paging locks.
+ * A zero status commits it and any other status discards it. Keep the
+ * descriptor alive until the callback. A non-NULL batch keeps replaced
+ * mappings alive until TLB invalidation completes. The callback must not
+ * block or reenter the VAS or paging code.
+ */
+struct uk_vm_fault_op {
+	void (*result)(struct uk_vm_fault_op *op, int status,
+		       struct uk_paging_batch *batch);
+};
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+
 /** Page fault context */
 struct uk_vm_fault {
 	/** Faulting virtual address */
@@ -236,6 +252,10 @@ struct uk_vm_fault {
 
 	/** Trap frame */
 	struct uk_lcpu_regs *regs;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	/** Set by a backend that needs to commit or undo a new mapping. */
+	struct uk_vm_fault_op **operation;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 #endif /* CONFIG_LIBUKPAGING */
 };
 
