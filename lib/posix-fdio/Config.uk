@@ -17,6 +17,7 @@ choice LIBPOSIX_FDIO_VMA
 
 config LIBPOSIX_FDIO_VMA_COPY
 	bool "Private copies"
+	select LIBUKVMEM_FILE_RELOAD
 	help
 	  File mappings are created as private copies on allocation.
 	  This mimics the behavior of legacy vfscore file mappings.

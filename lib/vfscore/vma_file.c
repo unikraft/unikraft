@@ -9,7 +9,6 @@
 
 #include <uk/config.h>
 #include <uk/assert.h>
-#include <uk/falloc.h>
 #include <uk/vmem/vma_ops.h>
 #include <uk/arch/limits.h>
 #ifdef CONFIG_LIBUKPAGING
@@ -131,72 +130,53 @@ static int vma_file_read(struct vfscore_file *fp, __vaddr_t buf, __sz len,
 	return 0;
 }
 
-#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
-static int vma_file_populate_read(struct uk_vma *vma, void *dst,
-				  __sz len, __sz off)
+static int vma_file_read_copy(const void *file, void *dst, __sz len,
+			      __off offset)
 {
-	struct uk_vma_file *file = (struct uk_vma_file *)vma;
 	__sz read;
 	int rc;
 
-	if (vma->flags & UK_VMA_FLAG_UNINITIALIZED)
-		return 0;
-	if (off > (__sz)(__OFF_MAX - file->offset) ||
-	    len > (__sz)(__OFF_MAX - file->offset) - off)
+	if (len > (__sz)(__OFF_MAX - offset))
 		return -EOVERFLOW;
-	rc = vma_file_read(file->f, (__vaddr_t)dst, len,
-			   file->offset + (__off)off, &read);
+	rc = vma_file_read((struct vfscore_file *)file, (__vaddr_t)dst, len,
+			   offset, &read);
 	if (unlikely(rc))
 		return rc;
 	memset_isr((char *)dst + read, 0, len - read);
 	return 0;
 }
-#endif
 
-static int vma_op_file_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
+static int vma_file_populate_read(struct uk_vma *vma, void *dst,
+				  __sz len, __sz off)
 {
-	struct uk_vma_file *vma_file = (struct uk_vma_file *)vma;
-	struct uk_pagetable * const pt = vma->vas->pt;
-	unsigned long pages = fault->len / UK_PAGING_PAGE_SIZE;
-	__paddr_t paddr = UK_PAGING_PADDR_ANY;
-	__vaddr_t vaddr;
-	__sz bytes;
-	__off off;
-	int rc;
+	struct uk_vma_file *file = (struct uk_vma_file *)vma;
 
-	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(fault->len));
-	UK_ASSERT(fault->len == UK_PAGING_PAGE_Lx_SIZE(fault->level));
-	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
+	if (vma->flags & UK_VMA_FLAG_UNINITIALIZED)
+		return 0;
+	if (off > (__sz)(__OFF_MAX - file->offset))
+		return -EOVERFLOW;
+	return vma_file_read_copy(file->f, dst, len, file->offset + (__off)off);
+}
 
-	rc = pt->fa->falloc(pt->fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
-	if (unlikely(rc))
-		return rc;
+static void vma_file_read_release(const void *file)
+{
+	fdrop((struct vfscore_file *)file);
+}
 
-	if (!(vma->flags & UK_VMA_FLAG_UNINITIALIZED)) {
-		vaddr = uk_paging_page_kmap(pt, paddr, pages, 0);
-		if (unlikely(vaddr == UK_PAGING_VADDR_INV)) {
-			pt->fa->ffree(pt->fa, paddr, pages);
-			return -ENOMEM;
-		}
+static int vma_file_read_prepare(struct uk_vma *vma, __sz off,
+				 struct uk_vma_file_read *read)
+{
+	struct uk_vma_file *file = (struct uk_vma_file *)vma;
 
-		off = (fault->vbase - vma->start) + vma_file->offset;
-
-		rc = vma_file_read(vma_file->f, vaddr, fault->len, off, &bytes);
-		if (unlikely(rc)) {
-			uk_paging_page_kunmap(pt, vaddr, pages, 0);
-			pt->fa->ffree(pt->fa, paddr, pages);
-
-			return rc;
-		}
-
-		/* Fill the remaining space with zeros */
-		UK_ASSERT(fault->len >= bytes);
-
-		memset_isr((void *)(vaddr + bytes), 0, fault->len - bytes);
-		uk_paging_page_kunmap(pt, vaddr, pages, 0);
-	}
-
-	fault->paddr = paddr;
+	if (off > (__sz)(__OFF_MAX - file->offset))
+		return -EOVERFLOW;
+	fhold(file->f);
+	*read = (struct uk_vma_file_read) {
+		.file = file->f,
+		.offset = file->offset + (__off)off,
+		.read = vma_file_read_copy,
+		.release = vma_file_read_release,
+	};
 	return 0;
 }
 
@@ -280,10 +260,8 @@ const struct uk_vma_ops uk_vma_file_ops = {
 #endif /* !CONFIG_LIBUKVMEM_FILE_BASE */
 	.new		= vma_op_file_new,
 	.destroy	= vma_op_file_destroy,
-	.fault		= vma_op_file_fault,
-#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
 	.populate_read	= vma_file_populate_read,
-#endif
+	.read_prepare	= vma_file_read_prepare,
 	.unmap		= uk_vma_op_unmap,	/* default */
 	.split		= vma_op_file_split,
 	.merge		= vma_op_file_merge,
@@ -291,5 +269,4 @@ const struct uk_vma_ops uk_vma_file_ops = {
 	.check_attr	= vma_op_file_check_attr,
 #endif
 	.set_attr	= vma_op_file_set_attr,
-	.advise		= uk_vma_op_advise,	/* default */
 };

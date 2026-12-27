@@ -19,3 +19,11 @@ Truncation preserves already mapped pages. It zeroes bytes beyond the new
 end and limits writeback to the current file size. Linux raises `SIGBUS`
 when accessing a mapped page entirely beyond the end of the file. Unikraft
 keeps that page accessible while the mapping holds it.
+
+On copied file mappings, `MADV_DONTNEED` reads replacement data in the
+calling thread before updating each affected page. Unikraft restores the
+contents from the time of the call. Linux may fetch them on the next access.
+Pages that have yet to be updated keep their contents if a file read fails.
+Allocating the temporary page can fail with `ENOMEM`. If another thread
+unmaps or replaces the page during the read, Unikraft checks the range again
+and repeats the read.

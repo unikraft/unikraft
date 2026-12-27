@@ -30,6 +30,9 @@ config LIBUKVMEM_ANON_COW
 config LIBUKVMEM_FILE_BACKING
 	bool
 
+config LIBUKVMEM_FILE_RELOAD
+	bool
+
 config LIBUKVMEM_DEMAND_PAGE_IN_SIZE
 	int "Page size in log2 for demand-paging"
 	default 12

@@ -32,4 +32,14 @@ config LIBPOSIX_MMAP_FILE_TEST_DIR
 	help
 	  Select a writable directory on the RAMFS or VirtioFS mount to test.
 
+config LIBPOSIX_MMAP_COPY_TEST_AVAILABLE
+	def_bool y
+	depends on LIBPOSIX_FDIO_VMA_COPY && LIBPOSIX_FDTAB
+	depends on LIBPOSIX_FD_HEAPOFD
+
+config LIBPOSIX_MMAP_COPY_TEST
+	bool "Test reloading copied file mappings"
+	depends on LIBPOSIX_MMAP_COPY_TEST_AVAILABLE
+	select LIBUKTEST
+
 endif

@@ -101,6 +101,10 @@ struct uk_vas {
 
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
+#if CONFIG_LIBUKVMEM_FILE_RELOAD
+	/* Pages whose new contents are being read without the lock */
+	struct uk_list_head reloads;
+#endif
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
 #endif
@@ -295,6 +299,15 @@ struct uk_vma_sync {
 };
 #endif
 
+#if CONFIG_LIBUKVMEM_FILE_RELOAD
+struct uk_vma_file_read {
+	const void *file;
+	__off offset;
+	int (*read)(const void *file, void *dst, __sz len, __off offset);
+	void (*release)(const void *file);
+};
+#endif
+
 struct uk_vma_ops {
 #if CONFIG_LIBUKVMEM_ANON_COW
 	/**
@@ -404,12 +417,19 @@ struct uk_vma_ops {
 	 */
 	int (*fault)(struct uk_vma *vma, struct uk_vm_fault *fault);
 
-#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING || \
+	CONFIG_LIBUKVMEM_FILE_RELOAD
 	/**
 	 * Read a range into unpublished memory in thread context before a
 	 * populated mapping is installed. The offset is relative to the VMA.
 	 */
 	int (*populate_read)(struct uk_vma *vma, void *dst, __sz len, __sz off);
+#endif
+
+#if CONFIG_LIBUKVMEM_FILE_RELOAD
+	/* Hold a file reference for an unlocked, VMA-relative read. */
+	int (*read_prepare)(struct uk_vma *vma, __sz off,
+			    struct uk_vma_file_read *read);
 #endif
 
 #if CONFIG_LIBUKVMEM_FILE_BACKING
