@@ -939,35 +939,35 @@ static int vmem_vma_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 int uk_vma_advise(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		  unsigned long advice, unsigned long flags)
 {
-	struct uk_vma *vma_start = __NULL, *vma_end, *vma;
 	int strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
-	__vaddr_t vend;
+	struct uk_vma *vma, *vma_end;
+	__sz n;
 	int rc;
 
-	if (unlikely(len == 0))
-		return 0;
+	while (len) {
+		/* The handler of the previous VMA may have blocked, and the
+		 * VMAs may have changed meanwhile. Look up what is left.
+		 */
+		vma = __NULL;
+		rc = vmem_vma_find_range(vas, &vaddr, &len, &vma, &vma_end,
+					 strict);
+		if (unlikely(rc)) {
+			if (rc == -ENOENT && !strict)
+				return 0;
 
-	rc = vmem_vma_find_range(vas, &vaddr, &len,
-				 &vma_start, &vma_end, strict);
-	if (unlikely(rc)) {
-		if (rc == -ENOENT && !strict)
-			return 0;
+			return rc;
+		}
 
-		return rc;
-	}
-
-	vend = vaddr + len;
-	vma  = vma_start;
-	while (vma != vma_end) {
-		rc = vmem_vma_advise(vma, vaddr, vma->end - vaddr, advice);
+		n = MIN(len, vma->end - vaddr);
+		rc = vmem_vma_advise(vma, vaddr, n, advice);
 		if (unlikely(rc))
 			return rc;
 
-		vma   = uk_list_next_entry(vma, vma_list);
-		vaddr = vma->start;
+		vaddr += n;
+		len -= n;
 	}
 
-	return vmem_vma_advise(vma, vaddr, vend - vaddr, advice);
+	return 0;
 }
 
 #ifdef CONFIG_LIBUKPAGING
