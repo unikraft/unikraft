@@ -6,3 +6,10 @@ config LIBVIRTIO_NET
 	select LIBUKBITOPS
 	help
 		Virtual network driver.
+
+config LIBVIRTIO_NET_TX_DEFERRED
+	bool "Support deferred transmit notifications"
+	depends on LIBVIRTIO_NET
+	help
+	  Allow users of uk_netdev_tx_one_deferred() to publish multiple
+	  transmit buffers before notifying the device with uk_netdev_tx_flush().
