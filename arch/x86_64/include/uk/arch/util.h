@@ -1026,7 +1026,7 @@ static inline void __noreturn uk_arch_x86_64_jump_to(__u64 sp, __u64 ip)
 		"jmp	*%1\n"
 		:
 		: "r" (sp), "r" (ip)
-		: /* clobbers not needed */);
+		: "memory");
 
 	/* just make the compiler happy about returning function */
 	__builtin_unreachable();
@@ -1070,7 +1070,7 @@ void __noreturn uk_arch_x86_64_jump_to_with_arg(__u64 sp, __u64 ip, __u64 arg)
 		"jmp	*%1\n"
 		:
 		: "r" (sp), "r" (ip), "D" (arg)
-		: /* clobbers not needed */);
+		: "memory");
 
 	/* just make the compiler happy about noreturn function */
 	__builtin_unreachable();

@@ -197,7 +197,7 @@ void __noreturn uk_arch_arm64_jump_to(__u64 sp, __u64 entry)
 			"br	%1\n"       /* branch to the entry func */
 			:
 			: "r"(x17), "r"(x16)
-			: /* sp not needed */);
+			: "memory");
 
 	__builtin_unreachable();
 }
@@ -228,7 +228,7 @@ void __noreturn uk_arch_arm64_jump_to_with_arg(__u64 sp, __u64 entry, __u64 arg)
 			"br	%1\n"       /* branch to the entry func */
 			:
 			: "r"(x17), "r"(x16), "r"(x0)
-			: /* sp not needed */);
+			: "memory");
 
 	__builtin_unreachable();
 }
