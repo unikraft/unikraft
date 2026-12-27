@@ -337,5 +337,100 @@ put:
 	uk_vas_put(vas);
 }
 
+static void leave_probe(void *arg)
+{
+	struct thread_vas_probe *probe = arg;
+	__u64 *word = (__u64 *)probe->address;
+	__u64 value = 0;
+
+	/* The page only exists in the address space of the thread. */
+	probe->isolated = uk_vas_get_active() == &probe->vas &&
+			  uk_nofault_try_read(value, word) &&
+			  value == probe->marker &&
+			  uk_nofault_try_write(++probe->marker, word);
+	__atomic_store_n(&probe->done, true, __ATOMIC_RELEASE);
+}
+
+static void leave_self_exit(void *arg) __noreturn;
+static void leave_self_exit(void *arg)
+{
+	uk_thread_set_leave_fn(uk_thread_current(), leave_probe, arg);
+	uk_thread_exit();
+}
+
+static void leave_block(void *arg) __noreturn;
+static void leave_block(void *arg)
+{
+	uk_thread_set_leave_fn(uk_thread_current(), leave_probe, arg);
+	uk_thread_block(uk_thread_current());
+	uk_sched_yield();
+	UK_CRASH("Resumed a blocked thread\n");
+}
+
+UK_TESTCASE(thread_vas, leave_function_in_thread_vas)
+{
+	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
+	const uk_thread_fn1_t run[] = {
+		leave_self_exit,	/* never starts */
+		leave_self_exit,	/* exits on its own */
+		leave_block,		/* is terminated */
+	};
+	struct uk_vas *kernel = uk_vas_get_kernel();
+	struct uk_sched *sched = uk_sched_current();
+	struct thread_vas_probe probe = { .address = UK_VAS_KERNEL_END };
+	struct uk_thread *t;
+	unsigned int idx;
+	int rc;
+
+	UK_TEST_EXPECT_NOT_NULL(kernel);
+	if (!kernel)
+		return;
+	rc = probe_init(&probe, kernel);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	rc = uk_vma_map_anon(&probe.vas, &probe.address, UK_PAGING_PAGE_SIZE,
+			     rw, UK_VMA_MAP_POPULATE, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto free_vas;
+	for (idx = 0; idx < ARRAY_SIZE(run); idx++) {
+		probe.done = false;
+		probe.isolated = false;
+		t = uk_thread_create_fn1(sched->a, run[idx], &probe,
+					 sched->a_stack, 0, sched->a_auxstack,
+					 0, sched->a_uktls, false,
+					 "leave-fn-test", NULL, NULL);
+		UK_TEST_EXPECT_NOT_NULL(t);
+		if (!t)
+			goto free_vas;
+		rc = uk_thread_set_vas(t, &probe.vas);
+		UK_TEST_EXPECT_ZERO(rc);
+		if (!rc && idx) {
+			rc = uk_sched_thread_add(sched, t);
+			UK_TEST_EXPECT_ZERO(rc);
+		}
+		if (rc) {
+			uk_thread_release(t);
+			goto free_vas;
+		}
+		if (!idx) {
+			uk_thread_set_leave_fn(t, leave_probe, &probe);
+			uk_thread_release(t);
+		} else if (run[idx] == leave_block) {
+			while (uk_thread_is_runnable(t))
+				uk_sched_yield();
+			UK_TEST_EXPECT(!probe.done);
+			uk_sched_thread_terminate(t);
+		}
+		probe_wait(&probe);
+		UK_TEST_EXPECT(probe.isolated);
+		UK_TEST_EXPECT_PTR_EQ(uk_vas_get_active(), kernel);
+		UK_TEST_EXPECT_SNUM_EQ(probe.marker, idx + 1);
+	}
+free_vas:
+	UK_TEST_EXPECT_ZERO(probe_fini(&probe));
+}
+
 /* Run before the legacy VMem suite tears down the idle stacks. */
 uk_testsuite_prio(thread_vas, NULL, UK_PRIO_BEFORE(UK_PRIO_LATEST));

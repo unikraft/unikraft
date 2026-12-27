@@ -507,7 +507,7 @@ static void __noreturn sched_thread_leave(struct uk_thread *thread)
 	UK_CRASH("Unexpectedly returned to exited thread %p\n", thread);
 }
 
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
 static void __noreturn sched_thread_leave_aux(__u64 arg)
 {
 	struct uk_thread *thread = (struct uk_thread *)arg;
@@ -518,7 +518,7 @@ static void __noreturn sched_thread_leave_aux(__u64 arg)
 	fn(thread->_leave_arg);
 	sched_thread_leave(thread);
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 static void sched_thread_terminate(struct uk_thread *thread,
 				   bool sync __maybe_unused)
@@ -598,7 +598,7 @@ static void sched_thread_terminate(struct uk_thread *thread,
 		 * assigned to its scheduler because the functions can block.
 		 */
 		uk_thread_set_exited(thread);
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
 		if (thread->_leave_fn) {
 			struct ukarch_auxspcb *auxspcb;
 			__uptr sp;
@@ -611,7 +611,7 @@ static void sched_thread_terminate(struct uk_thread *thread,
 						 (__uptr)sched_thread_leave_aux,
 						 (__uptr)thread);
 		}
-#endif
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 		sched_thread_leave(thread);
 	}
 

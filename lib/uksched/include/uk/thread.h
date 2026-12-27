@@ -52,9 +52,14 @@ struct uk_sched_exit_wait;
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
-#if CONFIG_HAVE_SMP
+
+/* Exiting threads can run a function after their last use of the stack */
+#define UK_THREAD_HAS_LEAVE_FN						\
+	(CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS)
+
+#if UK_THREAD_HAS_LEAVE_FN
 typedef void (*uk_thread_leave_t)(void *);
-#endif
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 typedef void (*uk_thread_fn0_t)(void) __noreturn;
 typedef void (*uk_thread_fn1_t)(void *) __noreturn;
@@ -89,9 +94,11 @@ struct uk_thread {
 	} _mem;				/**< Associated allocs (internal!) */
 	uk_thread_gc_t _gc_fn;		/**< Extra gc function (internal!) */
 	void *_gc_argp;			/**< Argument for gc fn (internal!) */
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
 	uk_thread_leave_t _leave_fn;
 	void *_leave_arg;
+#endif /* UK_THREAD_HAS_LEAVE_FN */
+#if CONFIG_HAVE_SMP
 	__u64 _exit_wait_id;
 	struct uk_sched_exit_wait *_waiting_for_exit;
 #endif
@@ -120,11 +127,12 @@ struct uk_thread *uk_thread_current(void)
 	return uk_pcpuvar_current_get(__uk_sched_thread_current);
 }
 
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
 /**
  * Call a nonblocking function after the target's stack and TLS are idle.
  * A self-exit runs it on the auxiliary stack. An external exit runs it
- * during release after the termination functions have finished.
+ * during release after the termination functions have finished. In both
+ * cases, the address space of the target is active.
  */
 static inline void uk_thread_set_leave_fn(struct uk_thread *thread,
 					  uk_thread_leave_t fn, void *arg)
@@ -135,7 +143,7 @@ static inline void uk_thread_set_leave_fn(struct uk_thread *thread,
 	thread->_leave_arg = arg;
 	thread->_leave_fn = fn;
 }
-#endif /* CONFIG_HAVE_SMP */
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 /**
  * Return thread containing the waitqueue ticket `ticket`.

@@ -1060,6 +1060,32 @@ int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas)
 }
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
+#if UK_THREAD_HAS_LEAVE_FN
+struct uk_vas;
+
+/* The thread may be gone already, but its address space still exists. */
+static void thread_call_leave_fn(uk_thread_leave_t fn, void *arg,
+				 struct uk_vas *vas __maybe_unused)
+{
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *prev = uk_vas_get_active();
+
+	if (!vas)
+		vas = uk_vas_get_kernel();
+	if (vas && vas != prev) {
+		if (unlikely(uk_vas_set_active(vas)))
+			UK_CRASH("Failed to activate address space %p\n", vas);
+		fn(arg);
+		if (unlikely(uk_vas_set_active(prev)))
+			UK_CRASH("Failed to activate address space %p\n",
+				 prev);
+		return;
+	}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+	fn(arg);
+}
+#endif /* UK_THREAD_HAS_LEAVE_FN */
+
 void uk_thread_release(struct uk_thread *t)
 {
 	struct uk_alloc *a;
@@ -1072,10 +1098,11 @@ void uk_thread_release(struct uk_thread *t)
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	struct uk_vas *vas_ref;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
+	struct uk_vas *leave_vas = NULL;
 	uk_thread_leave_t leave_fn;
 	void *leave_arg;
-#endif
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
@@ -1102,10 +1129,13 @@ void uk_thread_release(struct uk_thread *t)
 	auxstack = t->_mem.auxstack;
 	tls_a = t->_mem.uktls_a;
 	tls = t->_mem.uktls;
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
 	leave_fn = t->_leave_fn;
 	leave_arg = t->_leave_arg;
-#endif
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	leave_vas = t->vas;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 #if CONFIG_LIBUKSCHED_TCB_INIT
 	if (tls_a && tls)
@@ -1113,10 +1143,10 @@ void uk_thread_release(struct uk_thread *t)
 #endif /* CONFIG_LIBUKSCHED_TCB_INIT */
 	if (t->dtor)
 		t->dtor(t);
-#if CONFIG_HAVE_SMP
+#if UK_THREAD_HAS_LEAVE_FN
 	if (leave_fn)
-		leave_fn(leave_arg);
-#endif
+		thread_call_leave_fn(leave_fn, leave_arg, leave_vas);
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 	/* Free memory that was allocated by us */
 	if (tls_a   && tls)
