@@ -15,3 +15,9 @@ endif
 
 LIBPOSIX_MMAP_SRCS-$(CONFIG_LIBUKVMEM_ANON_COW_TEST) += \
 	$(LIBPOSIX_MMAP_BASE)/tests/test_mmap_cow.c
+
+ifeq ($(CONFIG_LIBPOSIX_MMAP_FILE_TEST_AVAILABLE),y)
+ifneq ($(filter y,$(CONFIG_LIBPOSIX_MMAP_FILE_TEST) $(CONFIG_LIBUKTEST_ALL)),)
+LIBPOSIX_MMAP_SRCS-y += $(LIBPOSIX_MMAP_BASE)/tests/test_mmap_file.c
+endif
+endif

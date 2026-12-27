@@ -339,10 +339,22 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 
 UK_SYSCALL_R_DEFINE(int, msync, void*, addr, size_t, length, int, flags)
 {
-	/* Since writing mmap memory back to file is not supported,
-	 * this doesn't make sense.
-	 */
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	const __vaddr_t start = (__vaddr_t)addr;
+
+	if (!UK_PAGING_PAGE_ALIGNED(start) ||
+	    (flags & ~(MS_SYNC | MS_ASYNC | MS_INVALIDATE)) ||
+	    (flags & (MS_SYNC | MS_ASYNC)) == (MS_SYNC | MS_ASYNC))
+		return -EINVAL;
+	if (!(flags & MS_SYNC))
+		return 0;
+	if (length > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1))
+		return -ENOMEM;
+	length = UK_PAGING_PAGE_ALIGN_UP(length);
+	return uk_vma_sync(uk_vas_get_active(), start, length);
+#else
 	return 0;
+#endif
 }
 
 UK_SYSCALL_R_DEFINE(int, mlock, const void*, addr, size_t, len)

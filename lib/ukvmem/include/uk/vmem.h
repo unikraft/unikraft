@@ -286,6 +286,15 @@ int uk_vas_prepare_dma(struct uk_vas *vas, __vaddr_t addr, __sz len);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /** VMA operations */
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+/* A reference to a backing object that can be used after unlocking the VAS. */
+struct uk_vma_sync {
+	const void *target;
+	int (*writeback)(const void *target);
+	void (*release)(const void *target);
+};
+#endif
+
 struct uk_vma_ops {
 #if CONFIG_LIBUKVMEM_ANON_COW
 	/**
@@ -406,6 +415,8 @@ struct uk_vma_ops {
 #if CONFIG_LIBUKVMEM_FILE_BACKING
 	/* Validate a permission change without altering the page table. */
 	int (*check_attr)(struct uk_vma *vma, unsigned long attr);
+	/* Capture a backing reference under the VAS lock without file I/O. */
+	void (*sync_prepare)(struct uk_vma *vma, struct uk_vma_sync *sync);
 #endif
 
 	/**
@@ -805,6 +816,11 @@ int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr);
  */
 int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		    unsigned long attr, unsigned long flags);
+
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+/* Synchronize the shared backing objects in a fully mapped address range. */
+int uk_vma_sync(struct uk_vas *vas, __vaddr_t addr, __sz len);
+#endif
 
 /* VMA advices */
 #define UK_VMA_ADV_DONTNEED		0x01 /* Physical memory can be freed */

@@ -237,6 +237,37 @@ static int shared_file_advise(struct uk_vma *vma, __vaddr_t addr, __sz len,
 	return uk_vma_op_advise(vma, addr, len, advice);
 }
 
+static int shared_file_sync(const void *target)
+{
+	const struct uk_file *f = target;
+	int rc;
+
+	uk_file_wlock(f);
+	rc = uk_file_mmap_sync(f, 1);
+	uk_file_wunlock(f);
+	return rc;
+}
+
+static void shared_file_sync_release(const void *target)
+{
+	uk_file_release(target);
+}
+
+static void shared_file_sync_prepare(struct uk_vma *vma,
+				     struct uk_vma_sync *sync)
+{
+	const struct shared_file_vma *file =
+		__containerof(vma, struct shared_file_vma, base);
+	const struct uk_file *f = file->pin->file;
+
+	uk_file_acquire(f);
+	*sync = (struct uk_vma_sync) {
+		.target = f,
+		.writeback = shared_file_sync,
+		.release = shared_file_sync_release,
+	};
+}
+
 const struct uk_vma_ops uk_fdio_vma_shared_ops = {
 	.get_base = shared_file_base,
 	.new = shared_file_new,
@@ -246,6 +277,7 @@ const struct uk_vma_ops uk_fdio_vma_shared_ops = {
 	.split = shared_file_split,
 	.merge = shared_file_merge,
 	.check_attr = shared_file_check_attr,
+	.sync_prepare = shared_file_sync_prepare,
 	.set_attr = shared_file_set_attr,
 	.advise = shared_file_advise,
 };

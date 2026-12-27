@@ -1597,6 +1597,85 @@ int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	return (rc == -ENOENT && !strict) ? 0 : rc;
 }
 
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+static __sz vmem_sync_range(struct uk_vas *vas, struct uk_vma *vma,
+			    __vaddr_t addr, __vaddr_t end, bool *hole)
+{
+	__sz count = 0;
+
+	*hole = false;
+	while (vma && vma->start < end) {
+		if (addr < vma->start)
+			*hole = true;
+		if (vma->ops->sync_prepare)
+			count++;
+		addr = vma->end;
+		if (addr >= end || vma->vma_list.next == &vas->vma_list)
+			break;
+		vma = uk_list_next_entry(vma, vma_list);
+	}
+	*hole |= addr < end;
+	return count;
+}
+
+int uk_vma_sync(struct uk_vas *vas, __vaddr_t addr, __sz len)
+{
+	struct uk_vma_sync *sync = NULL;
+	struct uk_vma *first, *vma;
+	struct vmem_update update;
+	__vaddr_t end = addr + len;
+	__sz capacity = 0, count, used = 0;
+	bool hole;
+	int rc = 0;
+
+	if (!len)
+		return 0;
+	if (end < addr)
+		return -ENOMEM;
+
+retry:
+	vmem_update_begin(vas, &update, false);
+	first = vmem_vma_find(vas, addr, len);
+	count = vmem_sync_range(vas, first, addr, end, &hole);
+	if (!count) {
+		vmem_update_end(vas, &update, false);
+		uk_free(vas->a, sync);
+		return hole ? -ENOMEM : 0;
+	}
+	if (count > capacity) {
+		vmem_update_end(vas, &update, false);
+		uk_free(vas->a, sync);
+		sync = uk_malloc(vas->a, count * sizeof(*sync));
+		if (unlikely(!sync))
+			return -ENOMEM;
+		capacity = count;
+		goto retry;
+	}
+	for (vma = first; vma->start < end;
+	     vma = uk_list_next_entry(vma, vma_list)) {
+		if (vma->ops->sync_prepare)
+			vma->ops->sync_prepare(vma, &sync[used++]);
+		if (vma->end >= end || vma->vma_list.next == &vas->vma_list)
+			break;
+	}
+	vmem_update_end(vas, &update, false);
+
+	for (__sz i = 0; i < used; i++) {
+		int result = 0;
+
+		if (!i || sync[i].target != sync[i - 1].target ||
+		    sync[i].writeback != sync[i - 1].writeback)
+			result = sync[i].writeback(sync[i].target);
+		if (!rc)
+			rc = result;
+	}
+	for (__sz i = 0; i < used; i++)
+		sync[i].release(sync[i].target);
+	uk_free(vas->a, sync);
+	return rc ? rc : (hole ? -ENOMEM : 0);
+}
+#endif /* CONFIG_LIBUKVMEM_FILE_BACKING */
+
 static int vmem_mapx_advise(struct uk_pagetable *pt,
 			    __vaddr_t vaddr, __vaddr_t pt_vaddr,
 			    unsigned int level, __pte_t *pte, void *user)
