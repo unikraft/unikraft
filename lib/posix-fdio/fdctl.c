@@ -112,16 +112,31 @@ int uk_sys_flock(struct uk_ofile *of __unused, int cmd)
 	}
 }
 
+static int file_sync(struct uk_ofile *of, uintptr_t full)
+{
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	const struct uk_file *f = of->file;
+	int r;
+
+	if (_SHOULD_LOCK(of->mode)) {
+		uk_file_wlock(f);
+		r = uk_file_mmap_sync(f, full);
+		uk_file_wunlock(f);
+		return r;
+	}
+#endif
+	return uk_file_ctl(of->file, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC,
+			   full, 0, 0);
+}
+
 int uk_sys_fsync(struct uk_ofile *of)
 {
-	return uk_file_ctl(of->file, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC,
-			   -1, 0, 0);
+	return file_sync(of, -1);
 }
 
 int uk_sys_fdatasync(struct uk_ofile *of)
 {
-	return uk_file_ctl(of->file, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC,
-			   0, 0, 0);
+	return file_sync(of, 0);
 }
 
 int uk_sys_ftruncate(struct uk_ofile *of, off_t len)

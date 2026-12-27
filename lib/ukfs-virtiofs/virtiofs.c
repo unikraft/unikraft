@@ -404,7 +404,15 @@ ssize_t _io_read(struct viofs_node *n, struct virtiofs_iodest_ctx *ioctx,
 	if (buf) {
 		/* Read from local iomem */
 		UK_ASSERT(len);
+#if VIRTIOFS_IOMEM_PINNED
+		if (off >= n->attr.size)
+			return 0;
+		return uk_iov_scatter(iov, iovcnt, buf,
+				      MIN(toread, n->attr.size - off),
+				      iov_i, iov_off);
+#else
 		r = uk_iov_scatter(iov, iovcnt, buf, toread, iov_i, iov_off);
+#endif
 	} else {
 		/* Read directly from device */
 		if (*iov_off) {
@@ -499,9 +507,17 @@ ssize_t _io_write(struct viofs_node *n, struct virtiofs_iodest_ctx *ioctx,
 		/* Write to local iomem */
 		UK_ASSERT(len);
 		r = uk_iov_gather(buf, iov, iovcnt, towrite, iov_i, iov_off);
+#if VIRTIOFS_IOMEM_PINNED
+		if (r > 0)
+			uk_file_state_mmap_mark_writable(&n->fstate);
+#endif
 	} else {
 		/* Write directly to device */
+#if VIRTIOFS_IOMEM_PINNED
+		if (*iov_off || towrite < rem) {
+#else
 		if (*iov_off) {
+#endif
 			/* Issue write from partial iov */
 			const size_t iolen = MIN(iov[*iov_i].iov_len - *iov_off,
 						 towrite);
@@ -575,9 +591,14 @@ ssize_t virtiofs_live_write(struct viofs_node *n,
 	if (unlikely(r))
 		return r;
 	r = _do_write(n, iov, iovcnt, off, flags);
-	if (r > 0 && off + r > n->attr.size)
+	if (r > 0 && off + r > n->attr.size) {
+#if CONFIG_LIBUKFS_VIRTIOFS_IOMEM && VIRTIOFS_IOMEM_PINNED
+		virtiofs_iomem_clear(&viofs_node2reg(n)->iomem, n->attr.size,
+				     off);
+#endif
 		/* Update local file size if it has grown */
 		n->attr.size = off + r;
+	}
 	return r;
 }
 
@@ -602,18 +623,38 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 	if (unlikely(virtiofs_node_fmode(n) == S_IFLNK))
 		return -EBADF;
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	if (op == UKFILE_MEM_PIN || op == UKFILE_MEM_UNPIN) {
+		UK_ASSERT(UK_PAGING_PAGE_ALIGNED(off));
+		UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
+	}
+	if (op == UKFILE_MEM_PIN && len) {
+		if (!VIRTIOFS_IOMEM_PINNED || virtiofs_node_fmode(n) != S_IFREG)
+			return -ENODEV;
+		if (!n->attr.size ||
+		    uk_sparsebuf_pgoff(off + len - 1) >
+		    uk_sparsebuf_pgoff(n->attr.size - 1))
+			return -ENXIO;
+	}
+#endif
 	switch (op) {
 	case UKFILE_MEM_RETRIEVE:
 	case UKFILE_MEM_BORROW:
 		if (unlikely(!iovcnt))
 			return 0;
 		__fallthrough;
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_PIN:
+#endif
 	case UKFILE_MEM_ACQUIRE:
 		if (unlikely(off >= n->attr.size))
 			return 0;
 		if (off + len > n->attr.size)
 			len = n->attr.size - off;
 		break;
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_UNPIN:
+#endif
 	case UKFILE_MEM_RELEASE:
 		/* The file may have shrunk since the range was acquired */
 		break;
@@ -635,6 +676,9 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 		return r;
 
 	switch (op) {
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_PIN:
+#endif
 	case UKFILE_MEM_ACQUIRE:
 		r = uk_sparsebuf_fill(
 			&ctx, UK_SPARSEBUF_EMBED_HEADP(iohead, &rn->iomem.io),
@@ -642,7 +686,14 @@ ssize_t virtiofs_live_mem(struct viofs_node *n,
 		);
 		if (unlikely(r <= 0))
 			return r;
+#if VIRTIOFS_IOMEM_PINNED
+		if (op == UKFILE_MEM_ACQUIRE)
+			uk_file_state_mmap_mark_writable(&n->fstate);
+#endif
 		return (pgoff + r) * UK_PAGING_PAGE_SIZE - off;
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_UNPIN:
+#endif
 	case UKFILE_MEM_RELEASE:
 		r = uk_sparsebuf_ref_release(
 			&ctx, UK_SPARSEBUF_EMBED_HEADP(iohead, &rn->iomem.io),
@@ -848,9 +899,22 @@ int virtiofs_ftrunc(struct viofs_node *n, uint64_t len)
 	/* Update local iomem */
 	if (virtiofs_node_fmode(n) == S_IFREG && len < prevlen) {
 		r = virtiofs_iomem_trunc(&viofs_node2reg(n)->iomem, len, n);
+#if VIRTIOFS_IOMEM_PINNED
+		/* If a slice could not be split, zero the retained tail. */
+		if (unlikely(r)) {
+			virtiofs_iomem_clear(&viofs_node2reg(n)->iomem, len,
+					     __SZ_MAX);
+			r = 0;
+		}
+#else
 		/* Cannot gracefully undo, assert success */
 		UK_ASSERT(!r);
+#endif
 	}
+#if VIRTIOFS_IOMEM_PINNED
+	if (virtiofs_node_fmode(n) == S_IFREG && len > prevlen)
+		virtiofs_iomem_clear(&viofs_node2reg(n)->iomem, prevlen, len);
+#endif
 #endif /* CONFIG_LIBUKFS_VIRTIOFS_IOMEM */
 	return r;
 }
@@ -860,6 +924,9 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 		    uint64_t off, uint64_t len)
 {
 	struct viofs_regnode *rn __maybe_unused = viofs_node2reg(n);
+#if VIRTIOFS_IOMEM_PINNED
+	const __u64 prevlen = n->attr.size;
+#endif
 	int r;
 
 	if (unlikely(virtiofs_node_fmode(n) != S_IFREG))
@@ -889,6 +956,10 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 	switch (mode) {
 	case FALLOC_FL_COLLAPSE_RANGE:
 	case FALLOC_FL_INSERT_RANGE:
+#if VIRTIOFS_IOMEM_PINNED
+		if (virtiofs_iomem_has_refs_after(&rn->iomem, off))
+			return -EBUSY;
+#endif
 		if (virtiofs_iomem_after(&rn->iomem, off))
 			return -ETXTBSY;
 		break;
@@ -913,7 +984,12 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 	case FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE:
 		/* Local iomem needs scooping */
 		r = virtiofs_iomem_scoop(&rn->iomem, off, len, n);
+#if VIRTIOFS_IOMEM_PINNED
+		if (unlikely(r))
+			virtiofs_iomem_clear(&rn->iomem, off, off + len);
+#else
 		UK_ASSERT(!r);
+#endif
 		break;
 	}
 #endif /* CONFIG_LIBUKFS_VIRTIOFS_IOMEM */
@@ -929,6 +1005,10 @@ int virtiofs_falloc(struct viofs_node *n, uint32_t mode,
 		if (unlikely(r))
 			/* Fallocate did not fail => no error out, just warn */
 			uk_pr_err("Fetchattr failed: %d\n", r);
+#if VIRTIOFS_IOMEM_PINNED
+		else
+			virtiofs_iomem_clear(&rn->iomem, prevlen, n->attr.size);
+#endif
 	}
 	return 0;
 }

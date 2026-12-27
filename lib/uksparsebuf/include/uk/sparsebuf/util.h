@@ -33,6 +33,48 @@ void uk_sparsebuf_memclear(struct uk_sparsebuf_cur *cur, __sz off, __sz len)
 	}
 }
 
+/* Clear resident bytes in [start, end) without allocating or moving pages. */
+static inline
+void uk_sparsebuf_clear_resident(struct uk_sparsebuf_blk **headp,
+				 __sz start, __sz end)
+{
+	struct uk_sparsebuf_cur cur;
+
+	if (start >= end ||
+	    !uk_sparsebuf_lookup(headp, uk_sparsebuf_pgoff(start), &cur))
+		return;
+
+	for (; !uk_sparsebuf_finished(&cur); uk_sparsebuf_advance(&cur)) {
+		const struct uk_sparsebuf_slice *sl =
+			uk_sparsebuf_slice_at(&cur);
+		const __sz off = uk_sparsebuf_slice_offset(sl);
+		const __sz first = MAX(start, off);
+		const __sz last = MIN(end, off + uk_sparsebuf_slice_size(sl));
+
+		if (off >= end)
+			break;
+		if (first < last)
+			uk_sparsebuf_memclear(&cur, first, last - first);
+	}
+}
+
+static inline
+int uk_sparsebuf_has_refs_after(struct uk_sparsebuf_blk **headp, __u64 page)
+{
+	struct uk_sparsebuf_cur cur;
+
+	if (!uk_sparsebuf_lookup(headp, page, &cur))
+		return 0;
+	for (; !uk_sparsebuf_finished(&cur); uk_sparsebuf_advance(&cur)) {
+		const struct uk_sparsebuf_slice *sl =
+			uk_sparsebuf_slice_at(&cur);
+
+		if (sl->refcnt && uk_sparsebuf_slice_pgend(sl) > page)
+			return 1;
+	}
+	return 0;
+}
+
 /**
  * Scoop out all pages from `pgoff` up to, but not including, `pgend`.
  *
