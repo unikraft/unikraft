@@ -21,6 +21,10 @@ config LIBUKPAGING_DIRECTMAP
 	bool
 	default y if ARCH_ARM_64 || ARCH_X86_64
 
+config LIBUKPAGING_SHARED
+	bool
+	depends on LIBUKPLAT_NATIVE_PAGING && LIBUKPAGING_DIRECTMAP
+
 config LIBUKPAGING_5LEVEL
 	bool "Enable 5-level paging (EXPERIMENTAL)"
 	depends on ARCH_X86_64 && HAVE_5LEVEL_PT

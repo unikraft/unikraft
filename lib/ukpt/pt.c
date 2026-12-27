@@ -178,25 +178,25 @@ static int pt_pte_break(struct uk_pt *pt __maybe_unused, __vaddr_t tbl_vaddr,
 {
 	int rc;
 
-#if !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64
+#if !CONFIG_ARCH_ARM_64 || (!CONFIG_HAVE_SMP && !CONFIG_LIBUKPAGING_SHARED)
 	if (!uk_pt_isactive(pt))
 		return 0;
-#endif /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
+#endif
 
 	rc = uk_pal_pte_write(tbl_vaddr, level, idx,
 			      UK_PAL_PT_Lx_PTE_INVALID(level));
 	if (unlikely(rc))
 		return rc;
 
-#if CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
-	/* The hierarchy can be active on another CPU. TLBI is broadcast. */
+#if CONFIG_ARCH_ARM_64 && (CONFIG_HAVE_SMP || CONFIG_LIBUKPAGING_SHARED)
+	/* A CPU can use this entry through another hierarchy. */
 	if (vaddr == UK_PAL_VADDR_INV)
 		uk_pal_tlb_flush();
 	else
 		uk_pal_tlb_flush_entry(vaddr);
-#else /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
+#else
 	uk_pal_tlb_flush_entry(vaddr);
-#endif /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
+#endif
 
 	return 0;
 }

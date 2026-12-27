@@ -132,8 +132,63 @@ int uk_paging_pt_set_active(struct uk_pagetable *pt)
 	return rc;
 }
 
+#if CONFIG_LIBUKPAGING_SHARED
+static inline bool pg_shared_index(struct uk_pagetable *pt, unsigned int idx)
+{
+	return pt->shared_source && idx >= pt->shared_first &&
+	       idx - pt->shared_first < pt->shared_count;
+}
+
+struct uk_pagetable *uk_paging_pt_get_owner(struct uk_pagetable *pt,
+					    __vaddr_t vaddr)
+{
+	unsigned int idx = UK_PAL_PT_Lx_IDX(vaddr, UK_PAL_PT_LEVELS - 1);
+
+	return pg_shared_index(pt, idx) ? pt->shared_source : pt;
+}
+
+static inline bool pg_shared_range(struct uk_pagetable *pt, __vaddr_t start,
+				   __sz len)
+{
+	unsigned int first, last;
+
+	if (!pt->shared_source)
+		return false;
+	if (start == UK_PAL_VADDR_INV || len == __SZ_MAX)
+		return true;
+	first = UK_PAL_PT_Lx_IDX(start, UK_PAL_PT_LEVELS - 1);
+	last = UK_PAL_PT_Lx_IDX(start + len - 1, UK_PAL_PT_LEVELS - 1);
+	return first < pt->shared_first + pt->shared_count &&
+	       last >= pt->shared_first;
+}
+
+#if CONFIG_ARCH_X86_64 || !CONFIG_HAVE_SMP
+static inline bool pg_shared_source_active(struct uk_pagetable *source)
+{
+	struct uk_pagetable *active = uk_paging_pt_get_active();
+
+	return active && active->shared_source == source;
+}
+
+static inline void pg_flush_shared_local(struct uk_pagetable *pt,
+					 __vaddr_t vaddr, __sz len)
+{
+	if (!pg_shared_source_active(pt))
+		return;
+	if (vaddr == UK_PAL_VADDR_INV || len > UK_PAGING_PAGE_SIZE)
+		uk_pal_tlb_flush();
+	else
+		uk_pal_tlb_flush_entry(vaddr);
+}
+#endif /* CONFIG_ARCH_X86_64 || !CONFIG_HAVE_SMP */
+
+static int pg_pt_clone_range(struct uk_pagetable *pt_dst,
+			     struct uk_pagetable *pt_src, unsigned long flags,
+			     unsigned int first, unsigned int count)
+#else /* !CONFIG_LIBUKPAGING_SHARED */
 static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 		       unsigned long flags)
+#endif /* !CONFIG_LIBUKPAGING_SHARED */
 {
 	unsigned int lvl = UK_PAL_PT_LEVELS - 1;
 	__vaddr_t pt_vaddr_scache[UK_PAL_PT_LEVELS];
@@ -155,6 +210,13 @@ static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 
 	/* Use the same frame allocator for the new page table */
 	pt_dst->fa = pt_src->fa;
+#if CONFIG_LIBUKPAGING_SHARED
+	if (count) {
+		pt_dst->shared_source = pt_src;
+		pt_dst->shared_first = first;
+		pt_dst->shared_count = count;
+	}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 	pt_svaddr = uk_pt_vbase(&pt_src->pt);
 	pt_vaddr_scache[lvl] = pt_svaddr;
@@ -180,6 +242,11 @@ static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 		if (unlikely(rc))
 			goto EXIT_FREE;
 
+#if CONFIG_LIBUKPAGING_SHARED
+		if (lvl == UK_PAL_PT_LEVELS - 1 &&
+		    pg_shared_index(pt_dst, pte_idx))
+			goto copy_pte;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 		/* This is a page table. Copy it and descent. */
 		if (UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl) &&
 		    !UK_PAL_PAGE_Lx_IS(pte, lvl)) {
@@ -223,6 +290,9 @@ static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
 		}
 #endif /* CONFIG_LIBUKPAGING_STATS */
 
+#if CONFIG_LIBUKPAGING_SHARED
+copy_pte:
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 		/* Copy whatever PTE we have here */
 		rc = uk_pt_pte_write_at(&pt_dst->pt, pt_dvaddr, lvl, pte_idx,
 					UK_PAL_VADDR_INV, pte);
@@ -274,6 +344,14 @@ EXIT_FREE:
 
 	return rc;
 }
+
+#if CONFIG_LIBUKPAGING_SHARED
+static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,
+		       unsigned long flags)
+{
+	return pg_pt_clone_range(pt_dst, pt_src, flags, 0, 0);
+}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 int uk_paging_pt_init(struct uk_pagetable *pt, __paddr_t start, __sz len)
 {
@@ -386,17 +464,82 @@ int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 	UK_ASSERT(pt != pt_src);
 
 	irqf = pg_lock(pt_src);
+#if CONFIG_LIBUKPAGING_SHARED
+	if (pt_src->shared_source && !(flags & UK_PAGING_PAGE_FLAG_CLONE_NEW)) {
+		pg_unlock(pt_src, irqf);
+		return -ENOTSUP;
+	}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 	rc = pg_pt_clone(pt, pt_src, flags);
 	pg_unlock(pt_src, irqf);
 	return rc;
 }
 
+#if CONFIG_LIBUKPAGING_SHARED
+int uk_paging_pt_clone_shared(struct uk_pagetable *pt,
+			      struct uk_pagetable *source,
+			      __vaddr_t start, __sz len)
+{
+	unsigned int level = UK_PAL_PT_LEVELS - 1;
+	__sz span = UK_PAL_PAGE_Lx_SIZE(level);
+	unsigned int first, count, idx;
+	unsigned long irqf;
+	__pte_t pte;
+	int rc;
+
+	if (pt == source || !len || !UK_PAL_PAGE_Lx_ALIGNED(start, level) ||
+	    len % span || start > __VADDR_MAX - (len - 1) ||
+	    !uk_pal_vaddr_range_isvalid(start, len))
+		return -EINVAL;
+	first = UK_PAL_PT_Lx_IDX(start, level);
+	if (len / span > UK_PAL_PT_Lx_PTES(level) - first)
+		return -EINVAL;
+	count = len / span;
+
+	irqf = pg_lock(source);
+	if (source->shared_source) {
+		rc = -ENOTSUP;
+		goto unlock;
+	}
+	if (source->shared_users == ~0U) {
+		rc = -EOVERFLOW;
+		goto unlock;
+	}
+	for (idx = first; idx < first + count; idx++) {
+		rc = uk_pt_pte_read_at(&source->pt, uk_pt_vbase(&source->pt),
+				       level, idx, &pte);
+		if (unlikely(rc))
+			goto unlock;
+		if (!UK_PAL_PT_Lx_PTE_PRESENT(pte, level) ||
+		    UK_PAL_PAGE_Lx_IS(pte, level)) {
+			rc = -ENOTSUP;
+			goto unlock;
+		}
+	}
+	rc = pg_pt_clone_range(pt, source, 0, first, count);
+	if (!rc)
+		source->shared_users++;
+unlock:
+	pg_unlock(source, irqf);
+	return rc;
+}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
+
 int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 {
 	unsigned long irqf;
 	int rc;
+#if CONFIG_LIBUKPAGING_SHARED
+	struct uk_pagetable *source = NULL;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 	irqf = pg_lock(pt);
+#if CONFIG_LIBUKPAGING_SHARED
+	if (pt->shared_users) {
+		rc = -EBUSY;
+		goto out;
+	}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 	UK_ASSERT(uk_pt_vbase(&pt->pt) != UK_PAL_VADDR_INV);
 	UK_ASSERT(uk_pt_pbase(&pt->pt) != UK_PAL_PADDR_INV);
 #if CONFIG_HAVE_SMP
@@ -413,9 +556,22 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags)
 	pg_pt_free(pt, uk_pt_vbase(&pt->pt), UK_PAL_PT_LEVELS - 1, false);
 
 	uk_pt_term(&pt->pt);
+#if CONFIG_LIBUKPAGING_SHARED
+	source = pt->shared_source;
+	pt->shared_source = NULL;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 out:
 	pg_unlock(pt, irqf);
+#if CONFIG_LIBUKPAGING_SHARED
+	/* This inactive hierarchy has no deferred teardown from pt_free(). */
+	if (source) {
+		irqf = pg_lock(source);
+		UK_ASSERT(source->shared_users);
+		source->shared_users--;
+		pg_unlock(source, irqf);
+	}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 	return rc;
 }
 
@@ -426,6 +582,9 @@ int uk_paging_pt_walk(struct uk_pagetable *pt, __vaddr_t vaddr,
 	unsigned long irqf;
 	int rc;
 
+#if CONFIG_LIBUKPAGING_SHARED
+	pt = uk_paging_pt_get_owner(pt, vaddr);
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 	irqf = pg_lock(pt);
 	rc = uk_pt_walk(&pt->pt, vaddr, level, pt_vaddr, pte);
 	pg_unlock(pt, irqf);
@@ -517,6 +676,9 @@ static inline void pg_batch_record_tlb(struct uk_pagetable *pt,
 {
 	struct uk_paging_batch *batch = pt->batch;
 
+#if CONFIG_LIBUKPAGING_SHARED && CONFIG_ARCH_X86_64
+	pg_flush_shared_local(pt, start, len);
+#endif /* CONFIG_LIBUKPAGING_SHARED && CONFIG_ARCH_X86_64 */
 	if (!batch || batch->full_flush)
 		return;
 	if (start == UK_PAL_VADDR_INV || start > __VADDR_MAX - len) {
@@ -603,7 +765,12 @@ static void pg_tlb_ipi(struct uk_lcpu_regs *regs __unused, void *arg)
 	__u64 self = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
 
 	/* On x86 a root switch invalidates translations from the old root. */
+#if CONFIG_LIBUKPAGING_SHARED
+	if (uk_pal_pt_read_base() == req->batch->root ||
+	    pg_shared_source_active(req->batch->pt))
+#else /* !CONFIG_LIBUKPAGING_SHARED */
 	if (uk_pal_pt_read_base() == req->batch->root)
+#endif /* !CONFIG_LIBUKPAGING_SHARED */
 		pg_batch_flush_tlb(req->batch);
 	uk_store_n(&req->done[self], true);
 }
@@ -684,6 +851,9 @@ static inline void pg_batch_record_tlb(struct uk_pagetable *pt __unused,
 				       __vaddr_t start __unused,
 				       __sz len __unused)
 {
+#if CONFIG_LIBUKPAGING_SHARED
+	pg_flush_shared_local(pt, start, len);
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 }
 
 static inline int pg_batch_reserve_frame(struct uk_pagetable *pt __unused)
@@ -1164,6 +1334,10 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
 
 	len = pages * UK_PAL_PAGE_Lx_SIZE(level);
 
+#if CONFIG_LIBUKPAGING_SHARED
+	if (pg_shared_range(pt, vaddr, len))
+		return -EXDEV;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 #ifdef CONFIG_LIBUKPAGING_STATS
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
@@ -1259,6 +1433,16 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	skip_pt_free = (flags & UK_PAGING_PAGE_FLAG_KEEP_PTES);
 
 	do {
+#if CONFIG_LIBUKPAGING_SHARED
+		/* Only the owner tears down shared branches. */
+		if (lvl == UK_PAL_PT_LEVELS - 1 &&
+		    pg_shared_index(pt, pte_idx)) {
+			UK_ASSERT(vaddr == UK_PAL_VADDR_INV);
+			if (++pte_idx == UK_PAL_PT_Lx_PTES(lvl))
+				break;
+			continue;
+		}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 		rc = uk_pt_pte_read_at(&pt->pt, pt_vaddr, lvl, pte_idx, &pte);
 		if (unlikely(rc))
 			return rc;
@@ -1403,6 +1587,12 @@ static int pg_page_unmap(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 			if (skip_pt_free)
 				continue;
 
+#if CONFIG_LIBUKPAGING_SHARED
+			if (lvl == UK_PAL_PT_LEVELS - 1 && pt->shared_users) {
+				skip_pt_free = 1;
+				continue;
+			}
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 			/* Check if the PTEs we did not touch are all invalid.
 			 * In that case we can free the page table. We start
 			 * with the entries following the unmapped range and
@@ -1510,6 +1700,10 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
 		len = pages * UK_PAL_PAGE_Lx_SIZE(level);
 	}
 
+#if CONFIG_LIBUKPAGING_SHARED
+	if (pg_shared_range(pt, vaddr, len))
+		return -EXDEV;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 #ifdef CONFIG_LIBUKPAGING_STATS
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */
@@ -1693,6 +1887,10 @@ int uk_paging_page_set_attr(struct uk_pagetable *pt, __vaddr_t vaddr,
 		len = pages * UK_PAL_PAGE_Lx_SIZE(level);
 	}
 
+#if CONFIG_LIBUKPAGING_SHARED
+	if (pg_shared_range(pt, vaddr, len))
+		return -EXDEV;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 #ifdef CONFIG_LIBUKPAGING_STATS
 	UK_ASSERT(!(flags & UK_PAGING_PAGE_FLAG_INTERN_STATS_KEEP));
 #endif /* CONFIG_LIBUKPAGING_STATS */

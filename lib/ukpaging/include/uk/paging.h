@@ -331,6 +331,13 @@ struct uk_pagetable {
 	/* Used only while the page table lock is held. */
 	struct uk_paging_batch *batch;
 #endif /* CONFIG_HAVE_SMP */
+#if CONFIG_LIBUKPAGING_SHARED
+	/* The source and interval are immutable while the table is live. */
+	struct uk_pagetable *shared_source;
+	unsigned int shared_first;
+	unsigned int shared_count;
+	unsigned int shared_users;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 #ifdef CONFIG_LIBUKPAGING_STATS
 	unsigned long nr_lx_pages[UK_PAL_PT_LEVELS];
@@ -551,6 +558,23 @@ int uk_paging_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len);
  */
 int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 		       unsigned long flags);
+
+#if CONFIG_LIBUKPAGING_SHARED
+/**
+ * Clone a page table, sharing the existing non-leaf root entries covering
+ * [start, start+len). The interval must span whole root entries. The caller
+ * keeps the source alive until the clone is inactive and freed. Shared entries
+ * may only be changed through the owning table. Other leaves, as with a regular
+ * clone, alias the source frames.
+ */
+int uk_paging_pt_clone_shared(struct uk_pagetable *pt,
+			      struct uk_pagetable *source,
+			      __vaddr_t start, __sz len);
+
+/** Return the page table responsible for mappings at vaddr. */
+struct uk_pagetable *uk_paging_pt_get_owner(struct uk_pagetable *pt,
+					    __vaddr_t vaddr);
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 /**
  * Frees the given page table by recursively releasing the page table hierarchy

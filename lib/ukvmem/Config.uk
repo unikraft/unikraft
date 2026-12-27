@@ -90,4 +90,10 @@ config LIBUKVMEM_TEST
 	select LIBUKTEST
 	select LIBUKNOFAULT
 
+config LIBUKVMEM_THREAD_VAS_TEST
+	bool "Test shared address spaces"
+	depends on LIBUKPLAT_NATIVE_PAGING && LIBUKPAGING_DIRECTMAP
+	select LIBUKPAGING_SHARED
+	select LIBUKTEST
+
 endif
