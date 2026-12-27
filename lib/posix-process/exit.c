@@ -122,11 +122,7 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 	uk_pr_debug("pid %d: exit tid %d\n", pprocess->pid, pthread->tid);
 
 	/* May be NULL if init terminated early */
-#if CONFIG_HAVE_SMP
 	parent_pthread = pthread->vfork ? pthread->parent : NULL;
-#else
-	parent_pthread = pthread->parent;
-#endif
 
 	/* The owning scheduler may finish a requested exit in its own hook. */
 	if (pthread->exit_request)
@@ -142,8 +138,8 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 	/* Wake up parent if it was blocking on vfork */
 	if (parent_pthread &&
 	    parent_pthread->state == POSIX_THREAD_BLOCKED_VFORK) {
-		uk_thread_wake(parent_pthread->thread);
 		parent_pthread->state = POSIX_THREAD_RUNNING;
+		uk_thread_wake(parent_pthread->thread);
 	}
 
 	/* Release pthread and terminate the underlying uk_thread
