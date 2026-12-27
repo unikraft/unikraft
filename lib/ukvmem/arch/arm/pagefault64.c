@@ -36,10 +36,18 @@ static int vmem_arch_pagefault(void *data)
 	vaddr = (__vaddr_t)uk_lcpu_except_err_ctx_get_fault_addr(ctx);
 	esr = uk_lcpu_arm64_except_err_ctx_get_esr(ctx);
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (UK_ARCH_ARM64_ESR_EC_FROM(esr) ==
+	    UK_ARCH_ARM64_ESR_EL1_EC_MMU_IABRT_EL1)
+		faulttype = UK_VMA_FAULT_EXEC;
+	else if (esr & UK_ARCH_ARM64_ESR_ISS_ABRT_WnR_BIT)
+		faulttype = UK_VMA_FAULT_WRITE;
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	if (esr & UK_ARCH_ARM64_ESR_ISS_ABRT_WnR_BIT)
 		faulttype = UK_VMA_FAULT_WRITE;
 	else if (esr & UK_ARCH_ARM64_ESR_ISS_ABRT_ISV_BIT)
 		faulttype = UK_VMA_FAULT_EXEC;
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 	else
 		faulttype = UK_VMA_FAULT_READ;
 

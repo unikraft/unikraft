@@ -540,5 +540,39 @@ put:
 	uk_vas_put(src);
 }
 
+UK_TESTCASE(anon_cow, shared_first_touch_with_irqs_masked)
+{
+	struct uk_vas *kernel = uk_vas_get_kernel(), *vas;
+	__vaddr_t addr = UK_PAGING_VADDR_ANY;
+	unsigned long irqf;
+	bool written;
+	int rc;
+
+	rc = uk_vas_create_process(kernel->a, &vas);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	rc = uk_vma_map(vas, &addr, UK_PAGING_PAGE_SIZE,
+			UK_PAGING_PAGE_ATTR_PROT_RW, 0, NULL,
+			&uk_vma_shared_anon_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (!rc) {
+		cow_test_activate(vas);
+		irqf = uk_lcpu_save_irqf();
+		written = try_write_byte(addr);
+		uk_lcpu_restore_irqf(irqf);
+		UK_TEST_EXPECT(written);
+		cow_test_activate(kernel);
+	}
+	uk_vas_put(vas);
+}
+
+UK_TESTCASE(anon_cow, shared_first_touch_frame_failures)
+{
+	int rc = check_first_touch_failures(&uk_vma_shared_anon_ops);
+
+	UK_TEST_EXPECT_ZERO(rc);
+}
+
 /* The legacy VMem suite tears down the idle stacks. */
 uk_testsuite_prio(anon_cow, NULL, UK_PRIO_BEFORE(UK_PRIO_LATEST));

@@ -12,6 +12,8 @@
 #include "cow.h"
 #include <uk/isr/string.h>
 #include <uk/vmem/vma_types.h>
+
+#define VMEM_FAULT_DMA 0x40
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 #include <uk/essentials.h>
@@ -1268,7 +1270,7 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	}
 
 #if CONFIG_LIBUKVMEM_ANON_COW
-	if (ops == &uk_vma_cow_anon_ops) {
+	if (ops == &uk_vma_cow_anon_ops || ops == &uk_vma_shared_anon_ops) {
 		if (!vas->cow || (order && algn_lvl != UK_PAGING_PAGE_LEVEL))
 			return -ENOTSUP;
 		to_lvl = UK_PAGING_PAGE_LEVEL;
@@ -1424,7 +1426,8 @@ retry:
 #if CONFIG_HAVE_SMP
 			vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 #elif CONFIG_LIBUKVMEM_ANON_COW
-			if (vma->ops == &uk_vma_cow_anon_ops)
+			if (vma->ops == &uk_vma_cow_anon_ops ||
+			    vma->ops == &uk_vma_shared_anon_ops)
 				vmem_vma_unmap(vma, va, len);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 			goto unlock;
@@ -1772,7 +1775,12 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(vaddr >= ctx.vma->start && vaddr < ctx.vma->end);
 
 	/* Fail if the access is not compatible with the VMA's settings */
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (!(type & VMEM_FAULT_DMA) &&
+	    unlikely(!vmem_access_allowed(ctx.vma->attr, type)))
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	if (unlikely(!vmem_access_allowed(ctx.vma->attr, type)))
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 		return -EFAULT;
 
 	UK_ASSERT(ctx.vma->vas);
@@ -1790,8 +1798,14 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 			return rc;
 
 		if (UK_PAGING_PT_Lx_PTE_PRESENT(pte, lvl)) {
+#if CONFIG_LIBUKVMEM_ANON_COW
+			if (!(type & VMEM_FAULT_DMA) &&
+			    vmem_access_allowed(uk_pal_attr_from_pte(pte, lvl),
+						type))
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 			if (vmem_access_allowed(uk_pal_attr_from_pte(pte, lvl),
 						type))
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 				return 0;
 			ctx.type &= ~UK_VMA_FAULT_NONPRESENT;
 #if CONFIG_LIBUKVMEM_ANON_COW
@@ -1841,9 +1855,10 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	rc = uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
 				 UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
 #if CONFIG_LIBUKVMEM_ANON_COW
-	if (rc && ctx.vma->ops == &uk_vma_cow_anon_ops &&
-	    (ctx.type & UK_VMA_FAULT_NONPRESENT) &&
-	    (type & UK_VMA_FAULT_IRQS_ENABLED)) {
+	if (rc && (ctx.type & UK_VMA_FAULT_NONPRESENT) &&
+	    (type & UK_VMA_FAULT_IRQS_ENABLED) &&
+	    (ctx.vma->ops == &uk_vma_cow_anon_ops ||
+	     ctx.vma->ops == &uk_vma_shared_anon_ops)) {
 		/* Reclaim empty tables only when we can wait for shootdown. */
 		lvl = UK_PAGING_PAGE_LEVEL;
 		if (!uk_paging_pt_walk(pt, vbase, &lvl, NULL, &pte) &&
@@ -1854,6 +1869,40 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	return rc;
 }
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+int uk_vas_prepare_dma(struct uk_vas *vas, __vaddr_t addr, __sz len)
+{
+	const unsigned int type = UK_VMA_FAULT_WRITE | UK_VMA_FAULT_SOFT |
+				  UK_VMA_FAULT_IRQS_ENABLED | VMEM_FAULT_DMA;
+	struct vmem_update update;
+	struct uk_vma *vma;
+	int rc;
+
+	if (uk_lcpu_irqs_disabled())
+		return -EWOULDBLOCK;
+	if (!vas || !vas->cow || !UK_PAGING_PAGE_ALIGNED(addr) ||
+	    !UK_PAGING_PAGE_ALIGNED(len) || len > __VADDR_MAX - addr)
+		return -EINVAL;
+	rc = uk_vma_advise(vas, addr, len, UK_VMA_ADV_WILLNEED,
+			   UK_VMA_FLAG_UNINITIALIZED);
+	if (rc)
+		return rc;
+	for (; len; len -= UK_PAGING_PAGE_SIZE, addr += UK_PAGING_PAGE_SIZE) {
+		vmem_update_begin(vas, &update, false);
+		vma = vmem_vma_find(vas, addr, 0);
+		if (vma && vma->ops == &uk_vma_cow_anon_ops) {
+			rc = vmem_cow_copy_needed(vas, addr);
+			if (rc > 0)
+				rc = vmem_handle_fault(vas, addr, type, NULL);
+		}
+		vmem_update_end(vas, &update, false);
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 #if CONFIG_LIBUKVMEM_ANON_COW && CONFIG_HAVE_SMP
 static bool vmem_fault_waits_for_cow(struct uk_vas *vas, __vaddr_t addr,

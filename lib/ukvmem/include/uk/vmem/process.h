@@ -31,7 +31,7 @@ int uk_vas_create_process(struct uk_alloc *resident, struct uk_vas **out);
  *
  * The caller must complete device transfers involving private source
  * mappings and exclude new transfers until this function returns. This
- * includes buffers already prepared for transfer by address translation.
+ * includes buffers from the start of scatter/gather preparation.
  */
 int uk_vas_clone_process(struct uk_vas *src, struct uk_vas **out);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */

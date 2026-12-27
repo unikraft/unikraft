@@ -248,6 +248,17 @@ static void cow_fault_result(struct uk_vm_fault_op *op, int status,
 #endif /* !CONFIG_HAVE_SMP */
 }
 
+int vmem_cow_copy_needed(struct uk_vas *vas, __vaddr_t addr)
+{
+	struct cow_slot key = { .addr = addr };
+	struct cow_slot *slot;
+
+	slot = UK_RB_FIND(cow_slots, &vas->cow->slots, &key);
+	if (!slot)
+		return -EFAULT;
+	return uk_refcount_read(&slot->frame->refs) != 1;
+}
+
 static int cow_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 	struct uk_vas *vas = vma->vas;

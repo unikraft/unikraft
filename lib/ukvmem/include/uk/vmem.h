@@ -272,6 +272,15 @@ struct uk_vm_fault {
 #endif /* CONFIG_LIBUKPAGING */
 };
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+/**
+ * Populate a page-aligned device buffer and detach any COW-shared private
+ * page before translating its address. Call with IRQs enabled. The caller
+ * keeps the mapping live and excludes VAS cloning through DMA completion.
+ */
+int uk_vas_prepare_dma(struct uk_vas *vas, __vaddr_t addr, __sz len);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+
 /** VMA operations */
 struct uk_vma_ops {
 #if CONFIG_LIBUKVMEM_ANON_COW

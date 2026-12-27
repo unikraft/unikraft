@@ -9,6 +9,7 @@
 int vmem_cow_init(struct uk_vas *vas);
 void vmem_cow_fini(struct uk_vas *vas);
 bool vmem_cow_pending(struct uk_vas *vas);
+int vmem_cow_copy_needed(struct uk_vas *vas, __vaddr_t addr);
 void vmem_cow_set_pending(struct uk_vas *vas, bool pending);
 int vmem_cow_clone_frames(struct uk_vas *src, struct uk_vas *dst);
 
