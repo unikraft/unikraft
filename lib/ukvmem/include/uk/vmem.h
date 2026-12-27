@@ -83,6 +83,10 @@ struct uk_vas {
 
 	/** Base address where to start putting new VMAs */
 	__vaddr_t vma_base;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	__vaddr_t range_start;
+	__vaddr_t range_end;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #endif /* CONFIG_LIBUKPAGING */
 
 	/** List of VMAs, sorted by address */
@@ -498,6 +502,12 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt,
 		struct uk_alloc *a);
 
 #if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * Limit VMA placement to [start, end). The caller exclusively owns the empty,
+ * inactive VAS until configuration is complete. Existing PTEs are unchanged.
+ */
+int uk_vas_set_bounds(struct uk_vas *vas, __vaddr_t start, __vaddr_t end);
+
 /**
  * Initialize an owned VAS with one caller reference. Binding a thread to the
  * VAS holds a reference until the thread is rebound or its stack is freed.

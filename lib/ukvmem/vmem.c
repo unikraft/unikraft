@@ -267,6 +267,8 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 	vas->a = a;
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	vas->release = NULL;
+	vas->range_start = 0;
+	vas->range_end = 0;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #ifdef CONFIG_LIBUKPAGING
@@ -289,6 +291,32 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 }
 
 #if CONFIG_LIBUKVMEM_THREAD_VAS
+int uk_vas_set_bounds(struct uk_vas *vas, __vaddr_t start, __vaddr_t end)
+{
+	struct vmem_update update;
+	int rc = 0;
+
+	if (!vas || end <= start || !UK_PAGING_PAGE_ALIGNED(start) ||
+	    !UK_PAGING_PAGE_ALIGNED(end) ||
+	    !uk_paging_vaddr_range_isvalid(start, end - start))
+		return -EINVAL;
+	if (vas == uk_vas_get_active() ||
+	    (uk_vas_is_owned(vas) && uk_refcount_read(&vas->refs) != 1))
+		return -EBUSY;
+
+	vmem_update_begin(vas, &update, false);
+	if (!uk_list_empty(&vas->vma_list)) {
+		rc = -EBUSY;
+	} else {
+		vas->range_start = start;
+		vas->range_end = end;
+		if (vas->vma_base < start || vas->vma_base >= end)
+			vas->vma_base = start;
+	}
+	vmem_update_end(vas, &update, false);
+	return rc;
+}
+
 int uk_vas_init_owned(struct uk_vas *vas, struct uk_pagetable *pt,
 		      struct uk_alloc *a, void (*release)(struct uk_vas *))
 {
@@ -908,6 +936,17 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 	return 0;
 }
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+static inline bool vmem_range_allowed(struct uk_vas *vas,
+				      __vaddr_t va, __sz len)
+{
+	if (!vas->range_end)
+		return true;
+	return va >= vas->range_start && va < vas->range_end &&
+	       len <= vas->range_end - va;
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
 /* Find the address range for a new mapping without changing the VAS. Returns
  * the VMAs to replace, if any, in vma_start and vma_end.
  */
@@ -929,6 +968,9 @@ static int vmem_map_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *length,
 		 */
 		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
 					 vas->vma_base;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+		base = MAX(base, vas->range_start);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 		va = vmem_first_fit(vas, base, UK_PAGING_PAGE_Lx_SIZE(algn_lvl),
 				    len);
@@ -937,6 +979,10 @@ static int vmem_map_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *length,
 	} else {
 		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
 			return -EINVAL;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+		if (!vmem_range_allowed(vas, va, len))
+			return -ENOMEM;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 		/* The caller specified an exact address to map to. We only
 		 * allow this if the mapping does not collide with other
@@ -967,6 +1013,10 @@ static int vmem_map_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *length,
 	 */
 	if (unlikely(!uk_paging_vaddr_range_isvalid(va, len)))
 		return -ENOMEM;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (!vmem_range_allowed(vas, va, len))
+		return -ENOMEM;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	*vaddr = va;
 	*length = len;

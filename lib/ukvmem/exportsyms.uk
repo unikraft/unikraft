@@ -2,6 +2,7 @@ uk_vas_get_active
 uk_vas_get
 uk_vas_get_kernel
 uk_vas_get_owner
+uk_vas_set_bounds
 uk_vas_set_kernel
 uk_vas_set_active
 uk_vas_init
