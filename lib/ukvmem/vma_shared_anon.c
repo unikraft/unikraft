@@ -220,8 +220,20 @@ static int shared_anon_advise(struct uk_vma *vma, __vaddr_t addr, __sz len,
 	return uk_vma_op_advise(vma, addr, len, advice);
 }
 
+static void shared_anon_id(struct uk_vma *vma, __vaddr_t vaddr,
+			   struct uk_vma_shared_id *id)
+{
+	const struct shared_anon_vma *shared;
+
+	shared = __containerof(vma, struct shared_anon_vma, vma);
+	id->object = shared->backing;
+	id->offset = (__u64)shared->first * UK_PAGING_PAGE_SIZE +
+		     (vaddr - vma->start);
+}
+
 const struct uk_vma_ops uk_vma_shared_anon_ops = {
 	.clone_cow = shared_anon_clone,
+	.shared_id = shared_anon_id,
 	.new = shared_anon_new,
 	.destroy = shared_anon_destroy,
 	.fault = shared_anon_fault,

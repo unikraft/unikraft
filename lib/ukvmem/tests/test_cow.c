@@ -574,5 +574,60 @@ UK_TESTCASE(anon_cow, shared_first_touch_frame_failures)
 	UK_TEST_EXPECT_ZERO(rc);
 }
 
+UK_TESTCASE(anon_cow, shared_memory_identity)
+{
+	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
+	const __sz size = UK_PAGING_PAGE_SIZE;
+	struct uk_vas *kernel = uk_vas_get_kernel(), *src, *dst;
+	__vaddr_t shared = UK_PAGING_VADDR_ANY;
+	__vaddr_t other = UK_PAGING_VADDR_ANY;
+	__vaddr_t private = UK_PAGING_VADDR_ANY;
+	struct uk_vma_shared_id a, b;
+	int rc;
+
+	rc = uk_vas_create_process(kernel->a, &src);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	rc = uk_vma_map(src, &shared, 3 * size, rw, 0, NULL,
+			&uk_vma_shared_anon_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto put_src;
+	rc = uk_vma_map(src, &other, size, rw, 0, NULL,
+			&uk_vma_shared_anon_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto put_src;
+	rc = uk_vma_map(src, &private, size, rw, 0, NULL,
+			&uk_vma_cow_anon_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto put_src;
+	rc = uk_vas_clone_process(src, &dst);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto put_src;
+
+	UK_TEST_EXPECT(!uk_vma_shared_id(src, private, &a));
+	UK_TEST_EXPECT(!uk_vma_shared_id(kernel, shared, &a));
+	UK_TEST_EXPECT(uk_vma_shared_id(src, shared, &a));
+	UK_TEST_EXPECT(uk_vma_shared_id(src, other, &b));
+	UK_TEST_EXPECT(a.object != b.object);
+
+	/* The hole splits the mapping of the clone only. */
+	rc = uk_vma_unmap(dst, shared + size, size, 0);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT(!uk_vma_shared_id(dst, shared + size, &b));
+	UK_TEST_EXPECT(uk_vma_shared_id(src, shared + 2 * size + 4, &a));
+	UK_TEST_EXPECT(uk_vma_shared_id(dst, shared + 2 * size + 4, &b));
+	UK_TEST_EXPECT_PTR_EQ(a.object, b.object);
+	UK_TEST_EXPECT_SNUM_EQ(a.offset, 2 * size + 4);
+	UK_TEST_EXPECT_SNUM_EQ(b.offset, 2 * size + 4);
+	uk_vas_put(dst);
+put_src:
+	uk_vas_put(src);
+}
+
 /* The legacy VMem suite tears down the idle stacks. */
 uk_testsuite_prio(anon_cow, NULL, UK_PRIO_BEFORE(UK_PRIO_LATEST));

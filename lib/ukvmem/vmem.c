@@ -574,6 +574,33 @@ const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr)
 #endif /* !CONFIG_HAVE_SMP */
 }
 
+#if CONFIG_LIBUKVMEM_SHARED_ID
+bool uk_vma_shared_id(struct uk_vas *vas, __vaddr_t vaddr,
+		      struct uk_vma_shared_id *id)
+{
+	struct uk_vma *vma;
+	bool shared;
+#if CONFIG_HAVE_SMP
+	unsigned long irqf;
+#endif /* CONFIG_HAVE_SMP */
+
+	UK_ASSERT(id);
+
+#if CONFIG_HAVE_SMP
+	ukplat_spin_lock_irqsave(&vas->lock, irqf);
+#endif /* CONFIG_HAVE_SMP */
+	vma = vmem_vma_find(vas, vaddr, 0);
+	shared = vma && vma->ops->shared_id;
+	if (shared)
+		vma->ops->shared_id(vma, vaddr, id);
+#if CONFIG_HAVE_SMP
+	ukplat_spin_unlock_irqrestore(&vas->lock, irqf);
+#endif /* CONFIG_HAVE_SMP */
+	UK_ASSERT(!shared || id->object);
+	return shared;
+}
+#endif /* CONFIG_LIBUKVMEM_SHARED_ID */
+
 static int vmem_vma_find_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *len,
 			       struct uk_vma **start, struct uk_vma **end,
 			       int strict)

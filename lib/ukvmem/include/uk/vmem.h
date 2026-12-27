@@ -308,6 +308,18 @@ struct uk_vma_file_read {
 };
 #endif
 
+#if CONFIG_LIBUKVMEM_SHARED_ID
+/**
+ * Identifies a byte of shared memory independent of the address space and the
+ * address it is mapped at. Two mappings of the same byte have the same object
+ * and offset. The object is never NULL and must not be dereferenced.
+ */
+struct uk_vma_shared_id {
+	const void *object;
+	__u64 offset;
+};
+#endif /* CONFIG_LIBUKVMEM_SHARED_ID */
+
 struct uk_vma_ops {
 #if CONFIG_LIBUKVMEM_ANON_COW
 	/**
@@ -442,6 +454,15 @@ struct uk_vma_ops {
 	/* Eagerly prepared pages use the address space's COW ownership. */
 	bool cow_pages;
 #endif
+#if CONFIG_LIBUKVMEM_SHARED_ID
+	/**
+	 * Identify the shared memory behind an address in the VMA. This runs
+	 * under the VAS lock on SMP and must not fault or block. No callback
+	 * means that the memory of this mapping is private.
+	 */
+	void (*shared_id)(struct uk_vma *vma, __vaddr_t vaddr,
+			  struct uk_vma_shared_id *id);
+#endif /* CONFIG_LIBUKVMEM_SHARED_ID */
 
 	/**
 	 * Unmaps a range of the VMA. It is the handler's responsibily to
@@ -652,6 +673,31 @@ void uk_vas_destroy(struct uk_vas *vas);
  *   Performing any operations on the virtual address space may free the VMA.
  */
 const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
+
+#if CONFIG_LIBUKVMEM_SHARED_ID
+/**
+ * Identifies the shared memory at an address, for example to find threads
+ * that wait for the same word in another address space or at another address.
+ * The memory does not have to be present and is not accessed.
+ *
+ * No reference is taken. The identity is valid as long as the caller keeps
+ * the mapping. It may be reused for other memory afterwards.
+ *
+ * @param vas
+ *   The virtual address space to operate on
+ * @param vaddr
+ *   The virtual address to look up
+ * @param[out] id
+ *   The identity of the byte at the address. Only set if the function
+ *   returns true.
+ *
+ * @return
+ *   True if the address belongs to a shared mapping, false if it is private
+ *   or not mapped
+ */
+bool uk_vma_shared_id(struct uk_vas *vas, __vaddr_t vaddr,
+		      struct uk_vma_shared_id *id);
+#endif /* CONFIG_LIBUKVMEM_SHARED_ID */
 
 /**
  * Returns the first VMA in the VAS sorted by ascending virtual address or
