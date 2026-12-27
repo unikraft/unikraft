@@ -44,6 +44,10 @@
 
 #include <uk/sched.h>
 #include <uk/wait.h>
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/crash.h>
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #if CONFIG_LIBUKSCHED_STATS
 #include <string.h>
@@ -121,11 +125,23 @@ static inline
 void uk_sched_thread_switch(struct uk_thread *next)
 {
 	struct uk_thread *prev;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas = next->vas ? next->vas : uk_vas_get_kernel();
+	bool switch_vas = vas && vas != uk_vas_get_active();
+	unsigned long irqf = 0;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	prev = uk_pcpuvar_current_get(__uk_sched_thread_current);
 
 	UK_ASSERT(prev);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (switch_vas) {
+		irqf = uk_lcpu_save_irqf();
+		if (unlikely(uk_vas_set_active(vas)))
+			UK_CRASH("Cannot switch thread address space\n");
+	}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	uk_pcpuvar_current_set(__uk_sched_thread_current, next);
 
 	prev->tlsp = uk_lcpu_tlsp_get();
@@ -138,6 +154,10 @@ void uk_sched_thread_switch(struct uk_thread *next)
 
 	uk_lcpu_set_auxsp(next->auxsp);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (switch_vas)
+		uk_lcpu_restore_irqf(irqf);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	/**
 	 * NOTE: There is also prev->ectx/next->ectx! Since we only have
 	 * cooperative scheduling at the moment, saving/restoring ECTX

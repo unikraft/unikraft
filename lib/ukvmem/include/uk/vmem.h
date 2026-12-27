@@ -448,6 +448,20 @@ struct uk_vma_ops {
  */
 struct uk_vas *uk_vas_get_active(void);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/** Bounds of the root entry shared by all thread address spaces. */
+#define UK_VAS_KERNEL_END UK_PAL_PAGE_Lx_SIZE(UK_PAL_PT_LEVELS - 1)
+
+/** Publish the boot VAS after validating the resident exception state. */
+int uk_vas_set_kernel(struct uk_vas *vas);
+
+/** Return the boot VAS, which remains live throughout scheduler operation. */
+struct uk_vas *uk_vas_get_kernel(void);
+
+/** Return the VAS that owns the mapping at vaddr. */
+struct uk_vas *uk_vas_get_owner(struct uk_vas *vas, __vaddr_t vaddr);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
 /**
  * Switches the currently active virtual address space.
  *

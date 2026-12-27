@@ -45,6 +45,9 @@ extern "C" {
 
 struct uk_sched;
 struct uk_thread;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+struct uk_vas;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
@@ -64,6 +67,9 @@ struct uk_thread {
 	uint32_t flags;
 	__snsec wakeup_time;
 	struct uk_sched *sched;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	struct uk_waitq_ticket wait_ticket;
 
 	struct {
@@ -670,6 +676,13 @@ struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
 				       uk_thread_dtor_t dtor);
 
 void uk_thread_release(struct uk_thread *t);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * Bind a current or unpublished thread to a VAS. NULL selects the kernel VAS.
+ * The caller keeps a borrowed VAS live until the thread leaves it.
+ */
+int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 void uk_thread_block_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);

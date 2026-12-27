@@ -45,6 +45,10 @@
 #include <uk/arch/tls.h>
 #include <uk/plat/memory.h>
 #include "thread_state.h"
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/arch.h>
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #if CONFIG_LIBUKSCHED_TCB_INIT && !CONFIG_UKARCH_TLS_HAVE_TCB
 #error CONFIG_LIBUKSCHED_TCB_INIT requires that a TLS contains reserved space for a TCB
@@ -1004,6 +1008,41 @@ struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
 err_out:
 	return NULL;
 }
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas)
+{
+	struct uk_vas *kernel = uk_vas_get_kernel();
+	struct uk_vas *target = vas ? vas : kernel;
+	bool current;
+	__uptr sp;
+	int rc;
+
+	UK_ASSERT(t);
+	if (uk_thread_is_exited(t))
+		return -ESRCH;
+	if (!kernel)
+		return -EINVAL;
+	current = t == uk_thread_current();
+	if (t->sched && !current)
+		return -EBUSY;
+	if (target != kernel) {
+		sp = current ? uk_arch_read_sp() : t->ctx.sp;
+		if (uk_vas_get_owner(target, 0) != kernel || !sp ||
+		    sp >= UK_VAS_KERNEL_END || t->auxsp >= UK_VAS_KERNEL_END ||
+		    t->uktlsp >= UK_VAS_KERNEL_END ||
+		    (__uptr)t > UK_VAS_KERNEL_END - sizeof(*t))
+			return -EINVAL;
+	}
+	if (current && target != uk_vas_get_active()) {
+		rc = uk_vas_set_active(target);
+		if (rc)
+			return rc;
+	}
+	t->vas = vas;
+	return 0;
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 void uk_thread_release(struct uk_thread *t)
 {

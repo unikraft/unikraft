@@ -25,6 +25,11 @@
 #include <uk/pcpuvar.h>
 #include <uk/plat/spinlock.h>
 #endif /* CONFIG_HAVE_SMP */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
+#include <uk/plat/config.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #if CONFIG_HAVE_SMP
 static __uk_pcpuvar struct uk_vas *vmem_active_vas;
@@ -140,6 +145,68 @@ struct uk_vas *uk_vas_get_active(void)
 #endif /* !CONFIG_HAVE_SMP */
 }
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+static struct uk_vas *vmem_kernel_vas;
+
+static int vmem_check_kernel_range(struct uk_pagetable *pt,
+				   __vaddr_t start, __vaddr_t end)
+{
+	unsigned int level;
+	__vaddr_t addr;
+	__pte_t pte;
+	int rc;
+
+	if (end <= start || end > UK_VAS_KERNEL_END)
+		return -EINVAL;
+	for (addr = UK_PAGING_PAGE_ALIGN_DOWN(start); addr < end;
+	     addr += UK_PAGING_PAGE_SIZE) {
+		level = UK_PAL_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(pt, addr, &level, NULL, &pte);
+		if (unlikely(rc))
+			return rc;
+		if (!UK_PAL_PT_Lx_PTE_PRESENT(pte, level))
+			return -EFAULT;
+	}
+	return 0;
+}
+
+struct uk_vas *uk_vas_get_kernel(void)
+{
+	return __atomic_load_n(&vmem_kernel_vas, __ATOMIC_ACQUIRE);
+}
+
+int uk_vas_set_kernel(struct uk_vas *vas)
+{
+	const __vaddr_t stacks = uk_pal_except_get_except_stack_base();
+	const __sz stack_size = 3UL * CPU_EXCEPT_STACK_SIZE *
+				CONFIG_UKPLAT_CPU_MAXCOUNT;
+	int rc;
+
+	/* Exception entry cannot demand-page its own stack or CPU state. */
+	if (!vas || uk_vas_get_kernel())
+		return -EINVAL;
+	rc = vmem_check_kernel_range(vas->pt, stacks, stacks + stack_size);
+	if (rc)
+		return rc;
+	rc = vmem_check_kernel_range(vas->pt, (__vaddr_t)_uk_pcpuvar_base,
+				     (__vaddr_t)_uk_pcpuvar_end);
+	if (rc)
+		return rc;
+	__atomic_store_n(&vmem_kernel_vas, vas, __ATOMIC_RELEASE);
+	return 0;
+}
+
+struct uk_vas *uk_vas_get_owner(struct uk_vas *vas, __vaddr_t vaddr)
+{
+	struct uk_vas *kernel = uk_vas_get_kernel();
+
+	if (vas && kernel &&
+	    uk_paging_pt_get_owner(vas->pt, vaddr) == kernel->pt)
+		return kernel;
+	return vas;
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
 #if CONFIG_HAVE_SMP
 unsigned long uk_vas_paging_savef(struct uk_vas *vas)
 {
@@ -174,9 +241,9 @@ static inline void vmem_set_active(struct uk_vas *vas)
 
 int uk_vas_set_active(struct uk_vas *vas)
 {
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS
 	unsigned long irqf = uk_lcpu_save_irqf();
-#endif /* CONFIG_HAVE_SMP */
+#endif
 	int rc = 0;
 
 #ifdef CONFIG_LIBUKPAGING
@@ -184,9 +251,9 @@ int uk_vas_set_active(struct uk_vas *vas)
 #endif /* CONFIG_LIBUKPAGING */
 	if (!rc)
 		vmem_set_active(vas);
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS
 	uk_lcpu_restore_irqf(irqf);
-#endif /* CONFIG_HAVE_SMP */
+#endif
 	return rc;
 }
 
@@ -1559,6 +1626,12 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 
 	if (unlikely(!uk_vas_paging_enabled(vas)))
 		return -EFAULT;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	/* A nofault probe disables paging on the active VAS, not the owner. */
+	vas = uk_vas_get_owner(vas, vaddr);
+	if (unlikely(!uk_vas_paging_enabled(vas)))
+		return -EFAULT;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	vmem_update_begin(vas, &update, true);
 	rc = vmem_handle_fault(vas, vaddr, type, regs);
 	vmem_update_end(vas, &update, fault_irqs);

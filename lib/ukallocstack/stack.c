@@ -32,7 +32,9 @@ static struct uk_allocstack *to_allocstack(struct uk_alloc *a)
 	return __containerof(a, struct uk_allocstack, a);
 }
 
-#if CONFIG_HAVE_SMP && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#define STACK_PREFAULT_ALL (CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS)
+
+#if STACK_PREFAULT_ALL && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
 static int stack_map(struct uk_allocstack *sa, __vaddr_t *vaddr, __sz size)
 {
 	/* A scheduler can switch to this stack with local IRQs masked. */
@@ -40,7 +42,7 @@ static int stack_map(struct uk_allocstack *sa, __vaddr_t *vaddr, __sz size)
 				UK_VMA_MAP_UNINITIALIZED | UK_VMA_MAP_POPULATE,
 				NULL, 0);
 }
-#elif CONFIG_HAVE_SMP && CONFIG_LIBUKVMEM
+#elif STACK_PREFAULT_ALL && CONFIG_LIBUKVMEM
 static int stack_prefault(struct uk_allocstack *sa, __vaddr_t vaddr, __sz size)
 {
 	__vaddr_t start = UK_PAGING_PAGE_ALIGN_DOWN(vaddr);
@@ -49,7 +51,7 @@ static int stack_prefault(struct uk_allocstack *sa, __vaddr_t vaddr, __sz size)
 	return uk_vma_advise(sa->vas, start, len, UK_VMA_ADV_WILLNEED,
 			     UK_VMA_FLAG_UNINITIALIZED);
 }
-#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
+#endif /* STACK_PREFAULT_ALL && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
 
 static void *stack_malloc(struct uk_alloc *a, __sz size)
 {
@@ -69,16 +71,16 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
 	alloc_size = UK_PAGING_PAGE_ALIGN_UP(size);
 	vaddr = UK_PAGING_VADDR_ANY;
-#if CONFIG_HAVE_SMP
+#if STACK_PREFAULT_ALL
 	rc = stack_map(sa, &vaddr, alloc_size);
-#else /* !CONFIG_HAVE_SMP */
+#else /* !STACK_PREFAULT_ALL */
 	rc = uk_vma_map_stack(sa->vas,
 			      &vaddr,
 			      alloc_size,
 			      UK_VMA_MAP_UNINITIALIZED,
 			      NULL,
 			      sa->premapped_len);
-#endif /* !CONFIG_HAVE_SMP */
+#endif /* !STACK_PREFAULT_ALL */
 	if (unlikely(rc)) {
 		uk_pr_err("Failed to create stack VMA of size 0x%lx\n",
 			  alloc_size);
@@ -95,9 +97,9 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 	}
 
 #if CONFIG_LIBUKVMEM
-#if CONFIG_HAVE_SMP
+#if STACK_PREFAULT_ALL
 	rc = stack_prefault(sa, vaddr, alloc_size);
-#else /* !CONFIG_HAVE_SMP */
+#else /* !STACK_PREFAULT_ALL */
 	premapped_len = sa->premapped_len > alloc_size ? alloc_size :
 						       sa->premapped_len;
 	sp = ukarch_gen_sp(vaddr, alloc_size);
@@ -108,11 +110,11 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 			   premapped_len,
 			   UK_VMA_ADV_WILLNEED,
 			   UK_VMA_FLAG_UNINITIALIZED);
-#endif /* !CONFIG_HAVE_SMP */
+#endif /* !STACK_PREFAULT_ALL */
 	if (unlikely(rc)) {
-#if CONFIG_HAVE_SMP
+#if STACK_PREFAULT_ALL
 		uk_free(sa->parent_a, (void *)vaddr);
-#endif /* CONFIG_HAVE_SMP */
+#endif /* STACK_PREFAULT_ALL */
 		uk_pr_err("Could not pre-map stack initial size\n");
 		return NULL;
 	}
@@ -208,16 +210,16 @@ static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
 	alloc_size = UK_PAGING_PAGE_ALIGN_UP(size);
 	vaddr = UK_PAGING_VADDR_ANY;
-#if CONFIG_HAVE_SMP
+#if STACK_PREFAULT_ALL
 	rc = stack_map(sa, &vaddr, alloc_size);
-#else /* !CONFIG_HAVE_SMP */
+#else /* !STACK_PREFAULT_ALL */
 	rc = uk_vma_map_stack(sa->vas,
 			      &vaddr,
 			      alloc_size,
 			      UK_VMA_MAP_UNINITIALIZED,
 			      NULL,
 			      sa->premapped_len);
-#endif /* !CONFIG_HAVE_SMP */
+#endif /* !STACK_PREFAULT_ALL */
 	if (unlikely(rc)) {
 		uk_pr_err("Failed to create stack VMA of size 0x%lx\n",
 			  alloc_size);
@@ -232,9 +234,9 @@ static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)
 		return NULL;
 	}
 #if CONFIG_LIBUKVMEM
-#if CONFIG_HAVE_SMP
+#if STACK_PREFAULT_ALL
 	rc = stack_prefault(sa, vaddr, alloc_size);
-#else /* !CONFIG_HAVE_SMP */
+#else /* !STACK_PREFAULT_ALL */
 	premapped_len = sa->premapped_len > alloc_size ? alloc_size :
 						       sa->premapped_len;
 	sp = ukarch_gen_sp(vaddr, alloc_size);
@@ -245,11 +247,11 @@ static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)
 			   premapped_len,
 			   UK_VMA_ADV_WILLNEED,
 			   UK_VMA_FLAG_UNINITIALIZED);
-#endif /* !CONFIG_HAVE_SMP */
+#endif /* !STACK_PREFAULT_ALL */
 	if (unlikely(rc)) {
-#if CONFIG_HAVE_SMP
+#if STACK_PREFAULT_ALL
 		uk_free(sa->parent_a, (void *)vaddr);
-#endif /* CONFIG_HAVE_SMP */
+#endif /* STACK_PREFAULT_ALL */
 		uk_pr_err("Could not pre-map stack initial size\n");
 		return NULL;
 	}
