@@ -8,6 +8,7 @@
 #include <errno.h>
 
 #include <uk/config.h>
+#include <uk/essentials.h>
 #include <uk/assert.h>
 #include <uk/falloc.h>
 #include <uk/vmem/vma_ops.h>
@@ -20,6 +21,9 @@
 #include <vfscore/vnode.h>
 #include <vfscore/uio.h>
 #include <uk/isr/string.h>
+
+/* Size of the buffer used to read the contents of existing pages again */
+#define VMA_FILE_RELOAD_LEN	(16 * UK_PAGING_PAGE_SIZE)
 
 struct uk_vma_file {
 	struct uk_vma base;
@@ -238,6 +242,65 @@ static int vma_op_file_set_attr(struct uk_vma *vma, unsigned long attr)
 	return uk_vma_op_set_attr(vma, attr);
 }
 
+static int vma_op_file_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
+			      unsigned long advice)
+{
+	struct vfscore_file * const f = ((struct uk_vma_file *)vma)->f;
+	struct uk_vas * const vas = vma->vas;
+	const __sz blen = MIN(len, (__sz)VMA_FILE_RELOAD_LEN);
+	const struct uk_vma *cur;
+	__sz bytes, n;
+	__off off;
+	char *buf;
+	int rc = 0;
+
+	/* WILLNEED takes precedence over DONTNEED */
+	if ((advice & UK_VMA_ADV_WILLNEED) || !(advice & UK_VMA_ADV_DONTNEED))
+		return uk_vma_op_advise(vma, vaddr, len, advice);
+
+	/* The next access must see the contents of the file. We cannot leave
+	 * this to the page fault handler (see vma_op_file_new()). Read the
+	 * contents here and keep the pages mapped.
+	 */
+	buf = uk_malloc(vas->a, blen);
+	if (unlikely(!buf))
+		return -ENOMEM;
+
+	/* The mapping may disappear while we are reading */
+	fhold(f);
+
+	off = (vaddr - vma->start) + ((struct uk_vma_file *)vma)->offset;
+	for (; len; len -= n) {
+		n = MIN(len, blen);
+		rc = vma_file_read(f, (__vaddr_t)buf, n, off, &bytes);
+		if (unlikely(rc))
+			break;
+		UK_ASSERT(bytes <= n);
+		memset_isr(buf + bytes, 0, n - bytes);
+
+		cur = uk_vma_find(vas, vaddr);
+		if (unlikely(cur != vma || cur->ops != &uk_vma_file_ops ||
+			     n > cur->end - vaddr ||
+			     ((const struct uk_vma_file *)cur)->f != f ||
+			     ((const struct uk_vma_file *)cur)->offset +
+			     (__off)(vaddr - cur->start) != off)) {
+			rc = -ENOMEM;
+			break;
+		}
+
+		rc = uk_vma_write_pages(vma, vaddr, buf, n);
+		if (unlikely(rc))
+			break;
+
+		vaddr += n;
+		off += n;
+	}
+
+	fdrop(f);
+	uk_free(vas->a, buf);
+	return rc;
+}
+
 /* We only support private mappings. Changes are not carried through to the
  * underlying file. So we can just use the default unmap handler that unmaps
  * the memory and forgets about it. Private file mappings can also change their
@@ -257,5 +320,5 @@ const struct uk_vma_ops uk_vma_file_ops = {
 	.split		= vma_op_file_split,
 	.merge		= vma_op_file_merge,
 	.set_attr	= vma_op_file_set_attr,
-	.advise		= uk_vma_op_advise,	/* default */
+	.advise		= vma_op_file_advise,
 };
