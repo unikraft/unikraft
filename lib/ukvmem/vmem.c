@@ -18,6 +18,7 @@
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/config.h>
+#include <uk/isr/string.h>
 
 /*
  * Pointer to currently active virtual address space.
@@ -918,6 +919,46 @@ int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 	}
 
 	/* Add further advices here */
+
+	return 0;
+}
+
+int uk_vma_write_pages(struct uk_vma *vma, __vaddr_t vaddr, const void *buf,
+		       __sz len)
+{
+	struct uk_pagetable * const pt = vma->vas->pt;
+	const char *src = buf;
+	unsigned int level;
+	__vaddr_t kaddr;
+	__paddr_t paddr;
+	__pte_t pte;
+	int rc;
+
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(vaddr));
+	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
+	UK_ASSERT(vaddr >= vma->start && vaddr <= vma->end);
+	UK_ASSERT(len <= vma->end - vaddr);
+
+	for (; len; len -= UK_PAGING_PAGE_SIZE) {
+		level = UK_PAGING_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(pt, vaddr, &level, __NULL, &pte);
+		if (unlikely(rc))
+			return rc;
+		if (unlikely(!UK_PAGING_PT_Lx_PTE_PRESENT(pte, level)))
+			return -EFAULT;
+
+		paddr = UK_PAGING_PT_Lx_PTE_PADDR(pte, level) +
+			(vaddr - UK_PAGING_PAGE_Lx_ALIGN_DOWN(vaddr, level));
+		kaddr = uk_paging_page_kmap(pt, paddr, 1, 0);
+		if (unlikely(kaddr == UK_PAGING_VADDR_INV))
+			return -ENOMEM;
+
+		memcpy_isr((void *)kaddr, src, UK_PAGING_PAGE_SIZE);
+		uk_paging_page_kunmap(pt, kaddr, 1, 0);
+
+		vaddr += UK_PAGING_PAGE_SIZE;
+		src += UK_PAGING_PAGE_SIZE;
+	}
 
 	return 0;
 }
