@@ -1,5 +1,6 @@
 uk_vas_get_active
 uk_vas_create_process
+uk_vas_clone_process
 uk_vas_get
 uk_vas_get_kernel
 uk_vas_get_owner

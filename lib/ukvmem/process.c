@@ -180,3 +180,25 @@ free_object:
 	uk_free(resident, process);
 	return rc;
 }
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+int uk_vas_clone_process(struct uk_vas *src, struct uk_vas **out)
+{
+	struct uk_vas *dst;
+	int rc;
+
+	if (!out)
+		return -EINVAL;
+	*out = NULL;
+	if (!src || src->release != process_vas_release)
+		return -EINVAL;
+	rc = uk_vas_create_process(src->a, &dst);
+	if (rc)
+		return rc;
+	rc = vmem_cow_clone(src, dst);
+	if (rc)
+		return rc;
+	*out = dst;
+	return 0;
+}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */

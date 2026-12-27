@@ -10,6 +10,7 @@
 #include "vmem.h"
 #if CONFIG_LIBUKVMEM_ANON_COW
 #include "cow.h"
+#include <uk/isr/string.h>
 #include <uk/vmem/vma_types.h>
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
@@ -415,6 +416,59 @@ static void vmem_vma_unlink_and_free(struct uk_vma *vma)
 	uk_list_del(&vma->vma_list);
 	vmem_vma_retire(vma);
 }
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+int vmem_cow_clone(struct uk_vas *src, struct uk_vas *dst)
+{
+	struct vmem_update update;
+	struct uk_vma *vma, *copy;
+	int rc;
+
+	vmem_update_begin(src, &update, false);
+	vmem_cow_set_pending(src, true);
+	/* The destination is private to the cloner. Only src needs locking. */
+	if (src->range_start < dst->range_start ||
+	    src->range_end > dst->range_end) {
+		rc = -ENOTSUP;
+		goto finish;
+	}
+	dst->range_start = src->range_start;
+	dst->range_end = src->range_end;
+	dst->vma_base = src->vma_base;
+	uk_list_for_each_entry(vma, &src->vma_list, vma_list) {
+		if (!vma->ops->clone_cow ||
+		    vma->page_lvl > UK_PAGING_PAGE_LEVEL ||
+		    vma->start < dst->range_start ||
+		    vma->end > dst->range_end) {
+			rc = -ENOTSUP;
+			goto finish;
+		}
+	}
+	uk_list_for_each_entry(vma, &src->vma_list, vma_list) {
+		copy = NULL;
+		rc = vma->ops->clone_cow(vma, dst, &copy);
+		if (rc)
+			goto finish;
+		if (!copy) {
+			copy = uk_malloc(dst->a, sizeof(*copy));
+			if (!copy) {
+				rc = -ENOMEM;
+				goto finish;
+			}
+		}
+		memcpy_isr(copy, vma, sizeof(*copy));
+		copy->vas = dst;
+		uk_list_add_tail(&copy->vma_list, &dst->vma_list);
+	}
+	rc = vmem_cow_clone_frames(src, dst);
+finish:
+	vmem_update_end(src, &update, false);
+	if (rc)
+		uk_vas_put(dst);
+	vmem_cow_set_pending(src, false);
+	return rc;
+}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 static struct uk_vma *vmem_vma_find(struct uk_vas *vas, __vaddr_t vaddr,
 				    __sz len)

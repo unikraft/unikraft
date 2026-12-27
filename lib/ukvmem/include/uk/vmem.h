@@ -274,6 +274,16 @@ struct uk_vm_fault {
 
 /** VMA operations */
 struct uk_vma_ops {
+#if CONFIG_LIBUKVMEM_ANON_COW
+	/**
+	 * Prepare backend metadata for a VMA in an unpublished clone. This
+	 * runs under the source VAS lock on SMP. Leave *out NULL to use the
+	 * default base VMA allocation. The caller copies the base fields.
+	 * No callback means this mapping cannot be cloned.
+	 */
+	int (*clone_cow)(struct uk_vma *vma, struct uk_vas *dst,
+			 struct uk_vma **out);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	/**
 	 * Returns the base virtual address from which to begin the search for
 	 * a large enough hole to allocate.

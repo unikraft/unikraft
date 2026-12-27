@@ -40,10 +40,10 @@ struct cow_slot {
 	struct uk_vas *vas;
 	struct cow_frame *frame;
 	struct uk_vm_fault_op operation;
+	unsigned long attr;
 #if CONFIG_HAVE_SMP
 	struct uk_paging_deferred_call retire;
 	struct cow_slot *replaced;
-	unsigned long attr;
 #endif /* CONFIG_HAVE_SMP */
 };
 
@@ -133,6 +133,14 @@ bool vmem_cow_pending(struct uk_vas *vas __maybe_unused)
 #endif /* !CONFIG_HAVE_SMP */
 }
 
+void vmem_cow_set_pending(struct uk_vas *vas __maybe_unused,
+			  bool pending __maybe_unused)
+{
+#if CONFIG_HAVE_SMP
+	__atomic_store_n(&vas->cow->pending, pending, __ATOMIC_RELEASE);
+#endif /* CONFIG_HAVE_SMP */
+}
+
 static void cow_frame_put(struct cow_frame *frame)
 {
 	struct cow_pool *pool = frame->pool;
@@ -209,7 +217,7 @@ static void cow_finish_copy(void *arg)
 	uk_paging_batch_finish(&batch);
 	if (unlikely(rc))
 		UK_CRASH("Cannot enable writes to COW frame: %d\n", rc);
-	__atomic_store_n(&vas->cow->pending, false, __ATOMIC_RELEASE);
+	vmem_cow_set_pending(vas, false);
 }
 #endif /* CONFIG_HAVE_SMP */
 
@@ -233,7 +241,7 @@ static void cow_fault_result(struct uk_vm_fault_op *op, int status,
 #if CONFIG_HAVE_SMP
 	UK_ASSERT(batch);
 	slot->replaced = old;
-	__atomic_store_n(&cow->pending, true, __ATOMIC_RELEASE);
+	vmem_cow_set_pending(slot->vas, true);
 	uk_paging_batch_defer(batch, &slot->retire, cow_finish_copy, slot);
 #else /* !CONFIG_HAVE_SMP */
 	cow_slot_free(old);
@@ -352,9 +360,81 @@ static int cow_anon_advise(struct uk_vma *vma, __vaddr_t addr, __sz len,
 	return uk_vma_op_advise(vma, addr, len, advice);
 }
 
+static int cow_anon_clone(struct uk_vma *vma __unused,
+			  struct uk_vas *dst __unused, struct uk_vma **out)
+{
+	*out = NULL;
+	return 0;
+}
+
 const struct uk_vma_ops uk_vma_cow_anon_ops = {
+	.clone_cow = cow_anon_clone,
 	.fault = cow_anon_fault,
 	.unmap = cow_anon_unmap,
 	.set_attr = cow_anon_set_attr,
 	.advise = cow_anon_advise,
 };
+
+int vmem_cow_clone_frames(struct uk_vas *src, struct uk_vas *dst)
+{
+	struct cow_slots *src_slots = &src->cow->slots;
+	struct cow_slots *dst_slots = &dst->cow->slots;
+	struct cow_slot *slot, *copy, *failed;
+	unsigned int level;
+	unsigned long ro;
+	__pte_t pte;
+	int rc;
+
+	/* Fully prepare the unpublished clone before touching source PTEs. */
+	UK_RB_FOREACH(slot, cow_slots, src_slots) {
+		level = UK_PAGING_PAGE_LEVEL;
+		rc = uk_paging_pt_walk(src->pt, slot->addr, &level, NULL, &pte);
+		if (rc)
+			return rc;
+		if (level != UK_PAGING_PAGE_LEVEL ||
+		    !UK_PAL_PT_Lx_PTE_PRESENT(pte, level) ||
+		    UK_PAL_PT_Lx_PTE_PADDR(pte, level) != slot->frame->paddr)
+			return -EFAULT;
+
+		copy = uk_malloc(dst->cow->pool->objects, sizeof(*copy));
+		if (!copy)
+			return -ENOMEM;
+		memset_isr(copy, 0, sizeof(*copy));
+		copy->addr = slot->addr;
+		copy->vas = dst;
+		copy->frame = slot->frame;
+		copy->attr = uk_pal_attr_from_pte(pte, level);
+		uk_refcount_acquire(&copy->frame->refs);
+		UK_RB_INSERT(cow_slots, dst_slots, copy);
+		ro = copy->attr & ~UK_PAGING_PAGE_ATTR_PROT_WRITE;
+		rc = uk_paging_page_map(dst->pt, copy->addr, copy->frame->paddr,
+					1, ro, COW_PAGE_FLAGS);
+		if (rc)
+			return rc;
+	}
+
+	UK_RB_FOREACH(copy, cow_slots, dst_slots) {
+		if (!(copy->attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+			continue;
+		ro = copy->attr & ~UK_PAGING_PAGE_ATTR_PROT_WRITE;
+		rc = uk_paging_page_set_attr(src->pt, copy->addr, 1, ro,
+					     COW_PAGE_FLAGS);
+		if (rc)
+			goto restore_source;
+	}
+	return 0;
+
+restore_source:
+	failed = copy;
+	UK_RB_FOREACH(copy, cow_slots, dst_slots) {
+		if (copy == failed)
+			break;
+		if (!(copy->attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+			continue;
+		if (uk_paging_page_set_attr(src->pt, copy->addr, 1, copy->attr,
+					    COW_PAGE_FLAGS))
+			UK_CRASH("Cannot roll back COW protection at %#lx\n",
+				 copy->addr);
+	}
+	return rc;
+}
