@@ -17,6 +17,7 @@ config LIBUKVMEM_THREAD_VAS
 	bool "Select the address space on thread switches"
 	depends on HAVE_SCHED && LIBUKPLAT_NATIVE_PAGING
 	depends on LIBUKPLAT_NATIVE_EXCEPT && LIBUKPAGING_DIRECTMAP
+	depends on LIBUKBOOT_INITALLOC
 	select LIBUKPAGING_SHARED
 
 config LIBUKVMEM_DEMAND_PAGE_IN_SIZE

@@ -46,9 +46,10 @@
 #include <uk/paging.h>
 #ifdef CONFIG_LIBUKVMEM
 #include <uk/vmem.h>
-#if CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP
+#if (CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS) && \
+	CONFIG_LIBUKPAGING_DIRECTMAP
 #include <uk/alloc_impl.h>
-#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP */
+#endif
 #endif /* CONFIG_LIBUKVMEM */
 #endif /* CONFIG_LIBUKPAGING */
 /* FIXME: allocators are hard-coded for now */
@@ -145,7 +146,8 @@ struct uk_semaphore main_sema;
 
 #if defined(CONFIG_LIBUKBOOT_HEAP_BASE) && defined(CONFIG_LIBUKVMEM)
 static struct uk_vas kernel_vas;
-#if CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP
+#if (CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS) && \
+	CONFIG_LIBUKPAGING_DIRECTMAP
 static struct uk_falloc *kernel_vas_frames;
 
 /*
@@ -177,7 +179,7 @@ static struct uk_alloc kernel_vas_alloc = {
 	.palloc = kernel_vas_palloc,
 	.pfree = kernel_vas_pfree,
 };
-#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP */
+#endif
 #endif /* CONFIG_LIBUKBOOT_HEAP_BASE && CONFIG_LIBUKVMEM */
 
 #if CONFIG_LIBUKBOOT_AP_SCHED
@@ -343,6 +345,10 @@ static struct uk_alloc *heap_init()
 #ifdef CONFIG_LIBUKVMEM
 #define HEAP_INITIAL_PAGES	16
 #define HEAP_INITIAL_LEN	(HEAP_INITIAL_PAGES << UK_PAGING_PAGE_SHIFT)
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (heap_base > UK_VAS_KERNEL_END - HEAP_INITIAL_LEN)
+		UK_CRASH("The kernel heap crosses the shared VAS boundary\n");
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	/* In addition to paging, we have virtual address space management. We
 	 * will thus also represent the heap as a dedicated VMA to enable
 	 * on-demand paging for the heap. However, we have a chicken-egg
@@ -365,15 +371,21 @@ static struct uk_alloc *heap_init()
 	if (unlikely(!a))
 		return NULL;
 
-#if CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP
+#if (CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS) && \
+	CONFIG_LIBUKPAGING_DIRECTMAP
 	kernel_vas_frames = pt->fa;
 	rc = uk_vas_init(&kernel_vas, pt, &kernel_vas_alloc);
-#else /* !CONFIG_HAVE_SMP || !CONFIG_LIBUKPAGING_DIRECTMAP */
+#else
 	rc = uk_vas_init(&kernel_vas, pt, a);
-#endif /* !CONFIG_HAVE_SMP || !CONFIG_LIBUKPAGING_DIRECTMAP */
+#endif
 	if (unlikely(rc))
 		return NULL;
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	rc = uk_vas_set_bounds(&kernel_vas, 0, UK_VAS_KERNEL_END);
+	if (unlikely(rc))
+		return NULL;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	rc = uk_vas_set_active(&kernel_vas);
 	if (unlikely(rc))
 		return NULL;
