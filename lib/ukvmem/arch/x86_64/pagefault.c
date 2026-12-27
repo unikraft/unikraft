@@ -53,9 +53,10 @@ static int vmem_arch_pagefault(void *data)
 		faulttype |= UK_VMA_FAULT_MISCONFIG;
 #endif /* CONFIG_HAVE_SMP */
 
-#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_EXCEPT
+#if CONFIG_LIBUKPLAT_NATIVE_EXCEPT && \
+	(CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW)
 	fault_irqs = uk_lcpu_regs_get(regs, RFLAGS) & UK_ARCH_X86_64_RFLAGS_IF;
-#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_EXCEPT */
+#endif
 	rc = vmem_pagefault(vaddr, faulttype, regs, fault_irqs);
 	if (rc < 0) {
 		vas = uk_vas_get_active();

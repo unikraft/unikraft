@@ -55,6 +55,9 @@ extern "C" {
 #endif
 
 struct uk_pagetable;
+#if CONFIG_LIBUKVMEM_ANON_COW
+struct vmem_cow;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 struct uk_vma;
 struct uk_vma_ops;
@@ -66,12 +69,19 @@ struct vmem_update;
  *
  * On SMP every function that maps, unmaps, or changes a VMA or destroys the
  * VAS may wait until the other CPUs have invalidated their TLBs. Call these
- * functions with IRQs enabled and without a lock held. Page faults on missing
- * mappings do not wait and may happen in any context.
+ * functions with IRQs enabled and without a lock held. Faults on absent pages
+ * can proceed with IRQs masked, including during COW TLB completion. A COW
+ * write fault that must change a present mapping or wait for its replacement
+ * returns -EWOULDBLOCK if the interrupted context had IRQs masked. Kernel
+ * code with IRQs masked must run on a stack outside private COW mappings,
+ * including when it changes the active VAS directly.
  */
 struct uk_vas {
 	/** Allocator to use for VMAs */
 	struct uk_alloc *a;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	struct vmem_cow *cow;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	__atomic refs;
 	void (*release)(struct uk_vas *vas);
@@ -238,6 +248,9 @@ struct uk_vm_fault {
 #define UK_VMA_FAULT_MISCONFIG		0x08 /* Misconfiguration in PT */
 
 #define UK_VMA_FAULT_SOFT		0x10 /* Software-generated fault */
+#if CONFIG_LIBUKVMEM_ANON_COW
+#define UK_VMA_FAULT_IRQS_ENABLED	0x20 /* In the interrupted context */
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	const unsigned int type;
 
 	/**

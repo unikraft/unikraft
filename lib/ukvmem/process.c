@@ -7,6 +7,10 @@
 #include <uk/plat/memory.h>
 #include <uk/vmem/process.h>
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+#include "cow.h"
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+
 struct process_vas {
 	struct uk_vas vas;
 	struct uk_pagetable pt;
@@ -31,6 +35,9 @@ static void process_vas_release(struct uk_vas *vas)
 
 	process = __containerof(vas, struct process_vas, vas);
 	uk_vas_destroy(vas);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	vmem_cow_fini(vas);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	process_vas_free_pt(process);
 	uk_free(resident, process);
 }
@@ -157,6 +164,13 @@ int uk_vas_create_process(struct uk_alloc *resident, struct uk_vas **out)
 		uk_vas_put(&process->vas);
 		return rc;
 	}
+#if CONFIG_LIBUKVMEM_ANON_COW
+	rc = vmem_cow_init(&process->vas);
+	if (rc) {
+		uk_vas_put(&process->vas);
+		return rc;
+	}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	*out = &process->vas;
 	return 0;
 

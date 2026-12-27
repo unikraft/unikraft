@@ -21,6 +21,8 @@ static int vmem_arch_pagefault(void *data)
 		"read", "write", "exec"
 	};
 	struct uk_lcpu_except_err_ctx *ctx;
+	struct uk_lcpu_regs *regs;
+	bool fault_irqs = false;
 	unsigned int faulttype;
 	unsigned long dfsc;
 	struct uk_vas *vas;
@@ -45,12 +47,20 @@ static int vmem_arch_pagefault(void *data)
 	if (dfsc >= UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_TRANS_L0 &&
 	    dfsc <= UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_TRANS_L3)
 		faulttype |= UK_VMA_FAULT_NONPRESENT;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	else if (dfsc < UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_PERM_L0 ||
+		 dfsc > UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_PERM_L3)
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	else
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 		faulttype |= UK_VMA_FAULT_MISCONFIG;
 
-	rc = vmem_pagefault(vaddr, faulttype,
-			    (struct uk_lcpu_regs *)
-			    uk_lcpu_except_err_ctx_get_regs(ctx), false);
+	regs = (struct uk_lcpu_regs *)uk_lcpu_except_err_ctx_get_regs(ctx);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	fault_irqs = !(uk_lcpu_regs_get(regs, SPSR_EL1) &
+		       UK_ARCH_ARM64_SPSR_EL1_I);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	rc = vmem_pagefault(vaddr, faulttype, regs, fault_irqs);
 	if (rc < 0) {
 		vas = uk_vas_get_active();
 		if (unlikely(uk_vas_paging_enabled(vas)))

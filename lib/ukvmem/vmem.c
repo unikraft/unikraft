@@ -8,6 +8,10 @@
 #include <errno.h>
 
 #include "vmem.h"
+#if CONFIG_LIBUKVMEM_ANON_COW
+#include "cow.h"
+#include <uk/vmem/vma_types.h>
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 #include <uk/essentials.h>
 #include <uk/arch/limits.h>
@@ -48,7 +52,9 @@ struct vmem_update {
 	unsigned long irqf;
 	struct uk_paging_batch batch;
 	struct uk_list_head retired;
-#endif /* CONFIG_HAVE_SMP */
+#elif CONFIG_LIBUKVMEM_ANON_COW
+	unsigned long irqf;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 };
 
 #if CONFIG_HAVE_SMP
@@ -74,9 +80,9 @@ static inline void vmem_fault_restore_irqs(bool enabled)
  * invalidation, so a new change waits for that. The other CPUs may be waiting
  * for this one to confirm, which it cannot do with IRQs disabled.
  *
- * Page faults never wait. They only add missing translations, which does not
- * touch what is still reserved. A fault may be taken with IRQs disabled or
- * with a lock held that the other CPUs need before they can confirm.
+ * Faults on absent pages only add translations and may proceed with IRQs
+ * masked, even during TLB completion. COW write faults on present pages
+ * wait outside the VAS lock while IRQs are enabled.
  */
 static void vmem_update_begin(struct uk_vas *vas __maybe_unused,
 			      struct vmem_update *update __maybe_unused,
@@ -85,7 +91,11 @@ static void vmem_update_begin(struct uk_vas *vas __maybe_unused,
 #if CONFIG_HAVE_SMP
 	for (;;) {
 		ukplat_spin_lock_irqsave(&vas->lock, update->irqf);
+#if CONFIG_LIBUKVMEM_ANON_COW
+		if (fault || (!vas->completing && !vmem_cow_pending(vas)))
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 		if (fault || !vas->completing)
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 			break;
 		ukplat_spin_unlock_irqrestore(&vas->lock, update->irqf);
 		UK_ASSERT(!uk_lcpu_irqs_disabled());
@@ -96,7 +106,10 @@ static void vmem_update_begin(struct uk_vas *vas __maybe_unused,
 	UK_INIT_LIST_HEAD(&update->retired);
 	vas->update = update;
 	uk_paging_batch_begin(&update->batch, vas->pt);
-#endif /* CONFIG_HAVE_SMP */
+#elif CONFIG_LIBUKVMEM_ANON_COW
+	if (vas->cow)
+		update->irqf = uk_lcpu_save_irqf();
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 }
 
 static void vmem_update_end(struct uk_vas *vas __maybe_unused,
@@ -133,7 +146,10 @@ static void vmem_update_end(struct uk_vas *vas __maybe_unused,
 		uk_list_del(&vma->vma_list);
 		vmem_vma_destroy(vma);
 	}
-#endif /* CONFIG_HAVE_SMP */
+#elif CONFIG_LIBUKVMEM_ANON_COW
+	if (vas->cow)
+		uk_lcpu_restore_irqf(update->irqf);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 }
 
 struct uk_vas *uk_vas_get_active(void)
@@ -279,6 +295,9 @@ int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
 #endif /* CONFIG_LIBUKPAGING */
 
 	vas->flags = 0;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	vas->cow = __NULL;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 #if CONFIG_HAVE_SMP
 	ukarch_spin_init(&vas->lock);
 	vas->update = __NULL;
@@ -1194,6 +1213,13 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 		algn_lvl = UK_PAGING_PAGE_LEVEL;
 	}
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (ops == &uk_vma_cow_anon_ops) {
+		if (!vas->cow || (order && algn_lvl != UK_PAGING_PAGE_LEVEL))
+			return -ENOTSUP;
+		to_lvl = UK_PAGING_PAGE_LEVEL;
+	}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(len, algn_lvl)))
 		return -EINVAL;
 
@@ -1343,7 +1369,10 @@ retry:
 			 */
 #if CONFIG_HAVE_SMP
 			vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
-#endif /* CONFIG_HAVE_SMP */
+#elif CONFIG_LIBUKVMEM_ANON_COW
+			if (vma->ops == &uk_vma_cow_anon_ops)
+				vmem_vma_unmap(vma, va, len);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 			goto unlock;
 		}
 	}
@@ -1674,9 +1703,9 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	__vaddr_t vbase;
 	unsigned int lvl = UK_PAGING_PAGE_LEVEL;
 	unsigned long flags;
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW
 	__pte_t pte;
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW */
 	int rc;
 
 	/* If the page fault was caused by an access to a region not covered by
@@ -1696,7 +1725,7 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(ctx.vma->vas->pt);
 	pt = ctx.vma->vas->pt;
 
-#if CONFIG_HAVE_SMP
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW
 	/* Another CPU may have resolved the fault in the meantime or have
 	 * changed a translation that this CPU still has in its TLB. There is
 	 * nothing to do if the current translation permits the access.
@@ -1711,10 +1740,14 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 						type))
 				return 0;
 			ctx.type &= ~UK_VMA_FAULT_NONPRESENT;
+#if CONFIG_LIBUKVMEM_ANON_COW
+		} else if (vas->cow) {
+			ctx.type |= UK_VMA_FAULT_NONPRESENT;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 		}
 		lvl = UK_PAGING_PAGE_LEVEL;
 	}
-#endif /* CONFIG_HAVE_SMP */
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW */
 
 	/* Fail early if the VMA does not have a fault handler */
 	if (unlikely(!ctx.vma->ops->fault))
@@ -1751,9 +1784,39 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	UK_ASSERT(vbase + UK_PAGING_PAGE_Lx_SIZE(lvl) >= ctx.vma->start &&
 		  vbase + UK_PAGING_PAGE_Lx_SIZE(lvl) <= ctx.vma->end);
 
-	return uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
-				UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
+	rc = uk_paging_page_mapx(pt, vbase, 0, 1, ctx.vma->attr,
+				 UK_PAGING_PAGE_FLAG_SIZE(lvl) | flags, &mapx);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (rc && ctx.vma->ops == &uk_vma_cow_anon_ops &&
+	    (ctx.type & UK_VMA_FAULT_NONPRESENT) &&
+	    (type & UK_VMA_FAULT_IRQS_ENABLED)) {
+		/* Reclaim empty tables only when we can wait for shootdown. */
+		lvl = UK_PAGING_PAGE_LEVEL;
+		if (!uk_paging_pt_walk(pt, vbase, &lvl, NULL, &pte) &&
+		    !UK_PAL_PT_Lx_PTE_PRESENT(pte, lvl))
+			uk_paging_page_unmap(pt, vbase, 1,
+					     UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+	}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	return rc;
 }
+
+#if CONFIG_LIBUKVMEM_ANON_COW && CONFIG_HAVE_SMP
+static bool vmem_fault_waits_for_cow(struct uk_vas *vas, __vaddr_t addr,
+				     unsigned int type)
+{
+	unsigned int level = UK_PAGING_PAGE_LEVEL;
+	__pte_t pte;
+
+	if (!vmem_cow_pending(vas) || type & UK_VMA_FAULT_MISCONFIG ||
+	    (type & UK_VMA_FAULT_ACCESSTYPE) != UK_VMA_FAULT_WRITE)
+		return false;
+	if (uk_paging_pt_walk(vas->pt, addr, &level, NULL, &pte))
+		return false;
+	/* A writable PTE can still have an older cached translation. */
+	return UK_PAL_PT_Lx_PTE_PRESENT(pte, level);
+}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW && CONFIG_HAVE_SMP */
 
 int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 		   struct uk_lcpu_regs *regs, bool fault_irqs)
@@ -1770,7 +1833,23 @@ int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
 	if (unlikely(!uk_vas_paging_enabled(vas)))
 		return -EFAULT;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (fault_irqs)
+		type |= UK_VMA_FAULT_IRQS_ENABLED;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	vmem_update_begin(vas, &update, true);
+#if CONFIG_LIBUKVMEM_ANON_COW && CONFIG_HAVE_SMP
+	while (vmem_fault_waits_for_cow(vas, vaddr, type)) {
+		vmem_update_end(vas, &update, false);
+		if (!fault_irqs)
+			return -EWOULDBLOCK;
+		vmem_fault_enable_irqs(true);
+		while (vmem_cow_pending(vas))
+			uk_arch_spinwait();
+		vmem_fault_restore_irqs(true);
+		vmem_update_begin(vas, &update, true);
+	}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW && CONFIG_HAVE_SMP */
 	rc = vmem_handle_fault(vas, vaddr, type, regs);
 	vmem_update_end(vas, &update, fault_irqs);
 	return rc;

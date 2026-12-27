@@ -1056,6 +1056,9 @@ static int pg_page_mapx(struct uk_pagetable *pt, __vaddr_t pt_vaddr,
 	__pte_t pte, orig_pte;
 	__sz page_size;
 	unsigned int pte_idx;
+#if CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_ARCH_ARM_64
+	bool broke;
+#endif /* CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_ARCH_ARM_64 */
 	int rc, alloc_pmem;
 
 	UK_ASSERT(len > 0);
@@ -1259,8 +1262,16 @@ TOO_BIG:
 
 		UK_ASSERT(UK_PAL_PAGE_Lx_ALIGNED(UK_PAL_PT_Lx_PTE_PADDR(pte, lvl), lvl));
 
-#if CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
+#if CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_ARCH_ARM_64
+		broke = false;
+#endif /* CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_ARCH_ARM_64 */
+#if CONFIG_ARCH_ARM_64 && (CONFIG_HAVE_SMP || CONFIG_LIBUKPAGING_MAPX_RESULT)
+#if CONFIG_HAVE_SMP
 		if (UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl)) {
+#else /* !CONFIG_HAVE_SMP */
+		if (mapx && mapx->result && uk_pt_isactive(&pt->pt) &&
+		    UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl)) {
+#endif /* !CONFIG_HAVE_SMP */
 			/* The old mapping may be cached on another CPU. */
 			rc = uk_pal_pte_write(pt_vaddr, lvl, pte_idx,
 					      UK_PAL_PT_Lx_PTE_INVALID(lvl));
@@ -1270,15 +1281,17 @@ TOO_BIG:
 				return rc;
 			}
 			uk_pal_tlb_flush_entry(vaddr);
+#if CONFIG_LIBUKPAGING_MAPX_RESULT
+			broke = true;
+#endif /* CONFIG_LIBUKPAGING_MAPX_RESULT */
 		}
-#endif /* CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64 */
+#endif /* CONFIG_ARCH_ARM_64 */
 		rc = uk_pt_pte_write_at(&pt->pt, pt_vaddr, lvl, pte_idx,
 					UK_PAL_VADDR_INV, pte);
 		if (unlikely(rc)) {
-#if CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
+#if CONFIG_LIBUKPAGING_MAPX_RESULT && CONFIG_ARCH_ARM_64
 			/* The break may already have cleared the old PTE. */
-			if (mapx && mapx->result &&
-			    UK_PAL_PT_Lx_PTE_PRESENT(orig_pte, lvl) &&
+			if (broke && mapx && mapx->result &&
 			    uk_pal_pte_write(pt_vaddr, lvl, pte_idx, orig_pte))
 				UK_CRASH("Cannot restore PTE at %#lx\n", vaddr);
 #endif

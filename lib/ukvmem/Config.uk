@@ -107,6 +107,7 @@ config LIBUKVMEM_TEST
 config LIBUKVMEM_ANON_COW_TEST
 	bool "Test copy-on-write anonymous memory"
 	depends on LIBUKVMEM_ANON_COW
+	select LIBUKNOFAULT
 	select LIBUKTEST
 	default n
 
