@@ -26,6 +26,19 @@
 #include <uk/arch/limits.h> /* for __PAGE_SIZE */
 #include <uk/plat/common/common.lds.h>
 
+/*
+ * Keep TLS sections inside the data segment instead of emitting
+ * separate tls and tls_load program headers. When .tdata is empty,
+ * the linker otherwise emits an empty PT_LOAD segment at the same
+ * physical address as the data segment, which GNU GRUB 2.12 rejects
+ * with "error: overlap detected.". The kernel reads the TLS template
+ * via _tls_start and _etdata symbols rather than PT_TLS.
+ */
+#undef UK_SEGMENT_TLS
+#define UK_SEGMENT_TLS
+#undef UK_SEGMENT_TLS_LOAD
+#define UK_SEGMENT_TLS_LOAD :data
+
 #define BASE_ADDR 0x100000
 
 PHDRS
@@ -37,8 +50,6 @@ PHDRS
 	text PT_LOAD FLAGS(PHDRS_PF_RX);
 	rodata PT_LOAD FLAGS(PHDRS_PF_R);
 	data PT_LOAD;
-	tls PT_TLS;
-	tls_load PT_LOAD;
 	stack PT_GNU_STACK FLAGS(PHDRS_PF_RW);
 }
 
