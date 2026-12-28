@@ -268,6 +268,18 @@ static inline void pprocess_signal_sigaction_release(struct uk_sigaction *sa)
 /* Clears the fields of an instance of struct uk_sigaction */
 void pprocess_signal_sigaction_clear(struct kern_sigaction *ks);
 
+/* Read the disposition of a signal and, if act is set, replace it */
+void pprocess_signal_action_set(struct posix_process *proc, int signum,
+				const struct kern_sigaction *act,
+				struct kern_sigaction *oldact);
+
+/* Read the disposition of a signal that is about to be delivered. With
+ * SA_RESETHAND, the default is restored at once, so that the handler can
+ * install another one.
+ */
+void pprocess_signal_action_take(struct posix_process *proc, int signum,
+				 struct kern_sigaction *act);
+
 /* Clear pending signal(s) from process. If the signum corresponds to
  * an std-signal, it clears that an signal from pending. Otherwise,
  * if signum corresponding an rt-signal it clears all instances from

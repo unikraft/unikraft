@@ -27,6 +27,8 @@ int uk_posix_clone_sighand(void *arg)
 	struct posix_process *cp; /* child process */
 	struct posix_thread *pt; /* parent thread */
 	struct posix_thread *ct; /* child thread */
+	struct uk_sigaction *old;
+	unsigned long flags;
 	pid_t ppid; /* parent pid */
 	pid_t cpid; /* child pid */
 	int signum;
@@ -99,17 +101,22 @@ int uk_posix_clone_sighand(void *arg)
 	} else if (cl_args->flags & CLONE_SIGHAND) {
 		uk_pr_debug("CLONE_SIGHAND: pid %d gets a reference of the parent's handlers\n",
 			    cpid);
+		old = cp->signal->sigaction;
+		flags = pprocess_lock_acquire();
 		pprocess_signal_sigaction_acquire(pp->signal->sigaction);
-		pprocess_signal_sigaction_release(cp->signal->sigaction);
 		cp->signal->sigaction = pp->signal->sigaction;
+		pprocess_lock_release(flags);
+		pprocess_signal_sigaction_release(old);
 	/* Default: Iherit a copy of the parent's signal dispositions. */
 	} else {
 		uk_pr_debug("pid %d gets a copy of the parent's handlers\n",
 			    cpid);
 
 		/* The table of the child keeps its allocator and references */
+		flags = pprocess_lock_acquire();
 		memcpy(cp->signal->sigaction->ks, pp->signal->sigaction->ks,
 		       sizeof(cp->signal->sigaction->ks));
+		pprocess_lock_release(flags);
 	}
 
 	if (pp) {

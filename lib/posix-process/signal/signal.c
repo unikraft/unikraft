@@ -108,28 +108,77 @@ struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread)
 	return NULL;
 }
 
-void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
+static void signal_clear_pending_locked(struct posix_process *proc, int signum,
+					struct uk_list_head *unlinked)
 {
 	struct posix_thread *thread, *threadn;
+	struct uk_signal *sig;
+
+	while ((sig = signal_dequeue_locked(proc, NULL, signum)))
+		uk_list_add_tail(&sig->list_head, unlinked);
+
+	uk_pprocess_foreach_pthread(proc, thread, threadn) {
+		while ((sig = signal_dequeue_locked(proc, thread, signum)))
+			uk_list_add_tail(&sig->list_head, unlinked);
+	}
+}
+
+static void signal_free_list(struct uk_list_head *unlinked)
+{
 	struct uk_signal *sig, *next;
+
+	uk_list_for_each_entry_safe(sig, next, unlinked, list_head) {
+		uk_list_del(&sig->list_head);
+		uk_signal_free(sig);
+	}
+}
+
+void pprocess_signal_clear_pending(struct posix_process *proc, int signum)
+{
 	unsigned long flags;
 
 	UK_LIST_HEAD(unlinked);
 
 	flags = pprocess_lock_acquire();
-	while ((sig = signal_dequeue_locked(proc, NULL, signum)))
-		uk_list_add_tail(&sig->list_head, &unlinked);
+	signal_clear_pending_locked(proc, signum, &unlinked);
+	pprocess_lock_release(flags);
+	signal_free_list(&unlinked);
+}
 
-	uk_pprocess_foreach_pthread(proc, thread, threadn) {
-		while ((sig = signal_dequeue_locked(proc, thread, signum)))
-			uk_list_add_tail(&sig->list_head, &unlinked);
+void pprocess_signal_action_set(struct posix_process *proc, int signum,
+				const struct kern_sigaction *act,
+				struct kern_sigaction *oldact)
+{
+	struct kern_sigaction *ks;
+	unsigned long flags;
+
+	UK_LIST_HEAD(unlinked);
+
+	flags = pprocess_lock_acquire();
+	ks = KERN_SIGACTION(proc, signum);
+	*oldact = *ks;
+	if (act) {
+		*ks = *act;
+		/* An ignored signal does not stay pending */
+		if (IS_IGNORED(proc, signum))
+			signal_clear_pending_locked(proc, signum, &unlinked);
 	}
 	pprocess_lock_release(flags);
+	signal_free_list(&unlinked);
+}
 
-	uk_list_for_each_entry_safe(sig, next, &unlinked, list_head) {
-		uk_list_del(&sig->list_head);
-		uk_signal_free(sig);
-	}
+void pprocess_signal_action_take(struct posix_process *proc, int signum,
+				 struct kern_sigaction *act)
+{
+	struct kern_sigaction *ks;
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	ks = KERN_SIGACTION(proc, signum);
+	*act = *ks;
+	if (ks->ks_handler != SIG_IGN && (ks->ks_flags & SA_RESETHAND))
+		pprocess_signal_sigaction_clear(ks);
+	pprocess_lock_release(flags);
 }
 
 void pprocess_signal_sigaction_clear(struct kern_sigaction *ks)

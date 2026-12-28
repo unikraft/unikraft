@@ -56,7 +56,7 @@ static void uk_sigact_term(int __unused sig)
 
 static void uk_sigact_ign(int __unused sig)
 {
-	UK_BUG(); /* We should never reach this point */
+	/* The signal had a handler when the delivery started */
 }
 
 static void uk_sigact_core(int __unused sig)
@@ -169,6 +169,7 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 		       struct ukarch_execenv *execenv)
 {
 	struct posix_process *pproc;
+	struct kern_sigaction ks;
 	uk_sigset_t saved_mask;
 	int signum;
 
@@ -180,8 +181,13 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 	signum = sig->siginfo.si_signo;
 
+	/* Another thread can change the disposition at any time */
+	pprocess_signal_action_take(pproc, signum, &ks);
+	if (ks.ks_handler == SIG_IGN)
+		return;
+
 	/* Execute the default action if a signal handler is not defined */
-	if (KERN_SIGACTION(pproc, signum)->ks_handler == SIG_DFL) {
+	if (ks.ks_handler == SIG_DFL) {
 		/* Standard signals: Invoke signal-specific default action */
 		if (signum < SIGRTMIN) {
 			if (UK_BIT(signum) & SIGACT_CORE_MASK)
@@ -205,22 +211,17 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 	/* Save original mask and apply mask from sigaction */
 	saved_mask = pthread->signal->mask;
-	uk_sigorset(&pthread->signal->mask,
-		    &KERN_SIGACTION(pproc, signum)->ks_mask);
+	uk_sigorset(&pthread->signal->mask, &ks.ks_mask);
 
 	/* Also add this signal to masked signals */
-	if (!(KERN_SIGACTION(pproc, signum)->ks_flags & SA_NODEFER))
+	if (!(ks.ks_flags & SA_NODEFER))
 		SET_MASKED(pthread, signum);
 
 	/* Execute handler */
-	handle_self(sig, KERN_SIGACTION(pproc, signum), execenv);
+	handle_self(sig, &ks, execenv);
 
 	/* Restore original mask */
 	pthread->signal->mask = saved_mask;
-
-	/* If SA_RESETHAND flag is set, restore the default handler */
-	if (KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESETHAND)
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
 }
 
 /* Deliver unmasked signals pending for this process. */
