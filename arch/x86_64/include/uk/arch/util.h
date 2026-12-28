@@ -122,7 +122,7 @@ static inline void uk_arch_x86_64_halt(void)
 }
 
 /**
- * Full memory barrier
+ * Full mandatory memory barrier
  */
 static inline void uk_arch_x86_64_mb(void)
 {
@@ -135,7 +135,7 @@ static inline void uk_arch_x86_64_mb(void)
 }
 
 /**
- * Read memory barrier
+ * Read mandatory memory barrier
  */
 static inline void uk_arch_x86_64_rmb(void)
 {
@@ -148,12 +148,51 @@ static inline void uk_arch_x86_64_rmb(void)
 }
 
 /**
- * Write memory barrier
+ * Write mandatory memory barrier
  */
 static inline void uk_arch_x86_64_wmb(void)
 {
 	asm volatile (
 		"sfence"
+		:
+		:
+		: "memory"
+	);
+}
+
+/**
+ * Full memory barrier
+ */
+static inline void uk_arch_x86_64_smp_mb(void)
+{
+	asm volatile (
+		"lock addl $0, -4(%%rsp)"
+		:
+		:
+		: "memory"
+	);
+}
+
+/**
+ * Read memory barrier
+ */
+static inline void uk_arch_x86_64_smp_rmb(void)
+{
+	asm volatile (
+		""
+		:
+		:
+		: "memory"
+	);
+}
+
+/**
+ * Write memory barrier
+ */
+static inline void uk_arch_x86_64_smp_wmb(void)
+{
+	asm volatile (
+		""
 		:
 		:
 		: "memory"

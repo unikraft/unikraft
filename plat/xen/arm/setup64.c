@@ -244,7 +244,7 @@ int uk_intctlr_plat_probe(void *arg)
 	gic->rdist_mem_addr = vaddr + (gic->rdist_mem_addr - start);
 #endif
 	/* Setting memory barrier to get access to mapped pages */
-	uk_arch_wmb();
+	uk_arch_io_wmb();
 	return 0;
 }
 

@@ -42,6 +42,7 @@
 #include <common/events.h>
 #include <uk/plat/xen/except.h>
 #include <uk/assert.h>
+#include <uk/arch.h>
 #include <uk/arch/util.h>
 
 /************************************************************************
@@ -63,12 +64,6 @@ static struct timespec shadow_ts;
 static uint32_t shadow_ts_version;
 
 static struct shadow_time_info shadow;
-
-
-/* TODO move this where it belongs: */
-#ifndef rmb
-#define rmb()  __asm__ __volatile__("lock; addl $0,0(%%esp)" : : : "memory")
-#endif
 
 #define HANDLE_USEC_OVERFLOW(_tv)			\
 	do {						\
@@ -131,12 +126,12 @@ static void get_time_values_from_xen(void)
 
 	do {
 		shadow.version = src->version;
-		rmb();
+		uk_arch_smp_rmb();
 		shadow.tsc_timestamp     = src->tsc_timestamp;
 		shadow.system_timestamp  = src->system_time;
 		shadow.tsc_to_nsec_mul   = src->tsc_to_system_mul;
 		shadow.tsc_shift         = src->tsc_shift;
-		rmb();
+		uk_arch_smp_rmb();
 	} while ((src->version & 1) | (shadow.version ^ src->version));
 
 	shadow.tsc_to_usec_mul = shadow.tsc_to_nsec_mul / 1000;
@@ -156,11 +151,11 @@ __nsec ukplat_monotonic_clock(void)
 
 	do {
 		local_time_version = shadow.version;
-		rmb();
+		uk_arch_smp_rmb();
 		time = shadow.system_timestamp + get_nsec_offset();
 		if (!time_values_up_to_date())
 			get_time_values_from_xen();
-		rmb();
+		uk_arch_smp_rmb();
 	} while (local_time_version != shadow.version);
 
 	return time;
@@ -172,10 +167,10 @@ static void update_wallclock(void)
 
 	do {
 		shadow_ts_version = s->wc_version;
-		rmb();
+		uk_arch_smp_rmb();
 		shadow_ts.tv_sec  = s->wc_sec;
 		shadow_ts.tv_nsec = s->wc_nsec;
-		rmb();
+		uk_arch_smp_rmb();
 	} while ((s->wc_version & 1) | (shadow_ts_version ^ s->wc_version));
 }
 

@@ -21,19 +21,34 @@ extern "C" {
 #if !__ASSEMBLY__
 
 /**
- * Read/Write memory barrier
+ * Mandatory Read/Write memory barrier
  */
-static inline void uk_arch_mb(void);
+static inline void uk_arch_io_mb(void);
 
 /**
- * Read memory barrier
+ * Mandatory Read memory barrier
  */
-static inline void uk_arch_rmb(void);
+static inline void uk_arch_io_rmb(void);
 
 /**
- * Write memory barrier
+ * Mandatory Write memory barrier
  */
-static inline void uk_arch_wmb(void);
+static inline void uk_arch_io_wmb(void);
+
+/**
+ * SMP Read/Write memory barrier
+ */
+static inline void uk_arch_smp_mb(void);
+
+/**
+ * SMP Read memory barrier
+ */
+static inline void uk_arch_smp_rmb(void);
+
+/**
+ * SMP Write memory barrier
+ */
+static inline void uk_arch_smp_wmb(void);
 
 /**
  * Read stack pointer

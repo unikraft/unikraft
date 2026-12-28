@@ -168,6 +168,24 @@ void uk_arch_arm64_wmb(void)
 }
 
 static inline
+void uk_arch_arm64_smp_mb(void)
+{
+	uk_arch_arm64_dmb(ish);
+}
+
+static inline
+void uk_arch_arm64_smp_rmb(void)
+{
+	uk_arch_arm64_dmb(ishld);
+}
+
+static inline
+void uk_arch_arm64_smp_wmb(void)
+{
+	uk_arch_arm64_dmb(ishst);
+}
+
+static inline
 __u64 uk_arch_arm64_read_sp(void)
 {
 	__u64 sp;

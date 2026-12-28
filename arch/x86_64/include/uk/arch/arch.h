@@ -18,19 +18,34 @@ extern "C" {
 
 #if !__ASSEMBLY__
 
-static inline void uk_arch_mb(void)
+static inline void uk_arch_io_mb(void)
 {
 	uk_arch_x86_64_mb();
 }
 
-static inline void uk_arch_rmb(void)
+static inline void uk_arch_io_rmb(void)
 {
 	uk_arch_x86_64_rmb();
 }
 
-static inline void uk_arch_wmb(void)
+static inline void uk_arch_io_wmb(void)
 {
 	uk_arch_x86_64_wmb();
+}
+
+static inline void uk_arch_smp_mb(void)
+{
+	uk_arch_x86_64_smp_mb();
+}
+
+static inline void uk_arch_smp_rmb(void)
+{
+	uk_arch_x86_64_smp_rmb();
+}
+
+static inline void uk_arch_smp_wmb(void)
+{
+	uk_arch_x86_64_smp_wmb();
 }
 
 static inline unsigned long uk_arch_read_sp(void)

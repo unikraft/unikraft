@@ -149,7 +149,7 @@ int virtqueue_intr_enable(struct virtqueue *vq)
 		 * interrupt. This is inline with the requirement from
 		 * virtio specification section 3.2.2
 		 */
-		uk_arch_mb();
+		uk_arch_io_mb();
 		/* Check if there are further descriptors */
 		if (virtqueue_hasdata(vq)) {
 			virtqueue_intr_disable(vq);
@@ -177,7 +177,7 @@ static inline void virtqueue_ring_update_avail(struct virtqueue_vring *vrq,
 	 * Write barrier to make sure we push the descriptor on the available
 	 * descriptor and then increment available index.
 	 */
-	uk_arch_wmb();
+	uk_arch_smp_wmb();
 	vrq->vring.avail->idx++;
 }
 
@@ -236,7 +236,7 @@ void virtqueue_host_notify(struct virtqueue *vq)
 	 * that the virtqueue index update operation happened. Note that this
 	 * function is declared as inline.
 	 */
-	uk_arch_mb();
+	uk_arch_io_mb();
 
 	if (vq->vq_notify_host && virtqueue_notify_enabled(vq)) {
 		uk_pr_debug_isr("notify queue %d\n", vq->queue_id);
@@ -372,7 +372,7 @@ int virtqueue_buffer_dequeue(struct virtqueue *vq, void **cookie, __u32 *len)
 	 * We are reading from the used descriptor information updated by the
 	 * host.
 	 */
-	uk_arch_rmb();
+	uk_arch_smp_rmb();
 	head_idx = elem->id;
 	if (len)
 		*len = elem->len;

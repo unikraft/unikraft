@@ -63,7 +63,7 @@ void do_hypervisor_callback(struct uk_lcpu_regs *regs)
 /* NB x86. No need for a barrier here -- XCHG is a barrier on x86. */
 #if !(defined __X86_32__ || defined __X86_64__)
 	/* Clear master flag /before/ clearing selector flag. */
-	uk_arch_wmb();
+	uk_arch_smp_wmb();
 #endif
 	l1 = uk_exchange_n(&vcpu_info->evtchn_pending_sel, 0);
 	while (l1 != 0) {
