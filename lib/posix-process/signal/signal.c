@@ -169,9 +169,9 @@ static struct uk_signal *signal_prepare(struct uk_alloc *a, int signum,
 	return sig;
 }
 
-static int signal_send_locked(struct posix_process *proc,
-			      struct posix_thread *thread,
-			      struct uk_signal *sig)
+int pprocess_signal_send_locked(struct posix_process *proc,
+				struct posix_thread *thread,
+				struct uk_signal *sig)
 {
 	int rc;
 
@@ -186,9 +186,9 @@ static int signal_send_locked(struct posix_process *proc,
 	return rc;
 }
 
-static int signal_send_finish(struct posix_process *proc __maybe_unused,
-			      struct uk_signal *sig, int signum __maybe_unused,
-			      int rc)
+int pprocess_signal_send_finish(struct posix_process *proc __maybe_unused,
+				struct uk_signal *sig,
+				int signum __maybe_unused, int rc)
 {
 	if (rc <= 0) {
 		uk_signal_free(sig);
@@ -210,9 +210,9 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	int rc;
 
 	flags = pprocess_lock_acquire();
-	rc = signal_send_locked(proc, NULL, sig);
+	rc = pprocess_signal_send_locked(proc, NULL, sig);
 	pprocess_lock_release(flags);
-	return signal_send_finish(proc, sig, signum, rc);
+	return pprocess_signal_send_finish(proc, sig, signum, rc);
 }
 
 static void signal_wake_waiters_locked(struct posix_process *proc)
@@ -254,12 +254,12 @@ static int signal_process_target(pid_t pid, int signum, siginfo_t *siginfo,
 	if (pid2pprocess(pid) != proc) {
 		rc = single ? -ESRCH : 0;
 	} else if (!pprocess_signal_should_drop(proc, signum)) {
-		rc = signal_send_locked(proc, NULL, sig);
+		rc = pprocess_signal_send_locked(proc, NULL, sig);
 		if (rc >= 0 && single)
 			signal_wake_waiters_locked(proc);
 	}
 	pprocess_lock_release(flags);
-	rc = signal_send_finish(proc, sig, signum, rc);
+	rc = pprocess_signal_send_finish(proc, sig, signum, rc);
 	pprocess_put(proc);
 	return rc;
 }
@@ -318,12 +318,12 @@ int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
 		rc = -EPERM;
 	} else if (signum) {
 		proc = thread->process;
-		rc = signal_send_locked(proc, thread, sig);
+		rc = pprocess_signal_send_locked(proc, thread, sig);
 		if (rc >= 0 && thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
 			uk_semaphore_up(&thread->signal->deliver_semaphore);
 	}
 	pprocess_lock_release(flags);
-	return signal_send_finish(proc, sig, signum, rc);
+	return pprocess_signal_send_finish(proc, sig, signum, rc);
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE
@@ -366,6 +366,8 @@ static int pprocess_signal_execve(void *data)
 				KERN_SIGACTION(pproc, signum));
 	}
 	pproc->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+	/* The new program does not know what clone() was called with */
+	pproc->exit_signal = SIGCHLD;
 	pprocess_lock_release(flags);
 
 	if (own)

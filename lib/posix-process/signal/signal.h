@@ -289,6 +289,17 @@ int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
 int pprocess_signal_send(struct posix_process *proc, int signum,
 			 siginfo_t *siginfo);
 
+/* Queue a prepared signal at a process or, if set, at one of its threads.
+ * The caller holds pprocess_lock and passes the result, once the lock is
+ * released, to pprocess_signal_send_finish(). Together both calls consume
+ * the signal.
+ */
+int pprocess_signal_send_locked(struct posix_process *proc,
+				struct posix_thread *thread,
+				struct uk_signal *sig);
+int pprocess_signal_send_finish(struct posix_process *proc,
+				struct uk_signal *sig, int signum, int rc);
+
 /* Jump to signal handler
  *
  * Trampoline to jump from unikraft to userspace context.
