@@ -325,7 +325,8 @@ static bool exec_vas_put(struct uk_vas *vas)
 /* Run the function in a new process and return its exit status. Fail if an
  * address space is still in use after that.
  */
-static int exec_process_run(void (*fn)(void), void (*program_fn)(void))
+static int exec_process_run_with_ref(void (*fn)(void), void (*program_fn)(void),
+				     bool keep_caller_vas)
 {
 	bool unused = true;
 	int status = 0;
@@ -338,10 +339,13 @@ static int exec_process_run(void (*fn)(void), void (*program_fn)(void))
 	if (rc)
 		return rc;
 	pid = vas_process_start(exec_test.caller_vas, exec_caller);
+	if (!keep_caller_vas)
+		uk_vas_put(exec_test.caller_vas);
 	rc = pid;
 	if (pid > 0)
 		rc = uk_syscall_r_wait4(pid, (long)&status, 0, 0);
-	unused &= exec_vas_put(exec_test.caller_vas);
+	if (keep_caller_vas)
+		unused &= exec_vas_put(exec_test.caller_vas);
 	for (unsigned int i = 0; i < exec_test.loads; i++)
 		unused &= exec_vas_put(exec_test.load_vas[i]);
 	if (pid < 0)
@@ -352,6 +356,55 @@ static int exec_process_run(void (*fn)(void), void (*program_fn)(void))
 		return -EBUSY;
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -EINTR;
 }
+
+static int exec_process_run(void (*fn)(void), void (*program_fn)(void))
+{
+	return exec_process_run_with_ref(fn, program_fn, true);
+}
+
+#if CONFIG_LIBPOSIX_MMAP_SYSV_SHM
+#define EXEC_IPC_RMID		0
+#define EXEC_IPC_STAT		2
+#define EXEC_SHM_NORESERVE	010000
+
+static int exec_shm_id;
+static long exec_shm_status;
+
+static void exec_shm_caller(void)
+{
+	long first, second, ret;
+
+	exec_shm_id = uk_syscall_r_shmget(0, UK_PAGING_PAGE_SIZE,
+					  EXEC_SHM_NORESERVE | 0600);
+	if (exec_shm_id < 0)
+		exec_exit(1);
+	first = uk_syscall_r_shmat(exec_shm_id, 0, 0);
+	second = uk_syscall_r_shmat(exec_shm_id, 0, 0);
+	ret = uk_syscall_r_shmctl(exec_shm_id, EXEC_IPC_RMID, 0);
+	if (first <= 0 || second <= 0 || first == second || ret)
+		exec_exit(2);
+	if (uk_syscall_r_shmctl(exec_shm_id, EXEC_IPC_STAT, 0) != -EFAULT)
+		exec_exit(3);
+	if (exec_call_program() < 0)
+		exec_exit(4);
+}
+
+static void exec_shm_check(void)
+{
+	exec_shm_status = uk_syscall_r_shmctl(exec_shm_id, EXEC_IPC_STAT, 0);
+}
+
+UK_TESTCASE(posix_execve, system_v_shared_memory_detached)
+{
+	int ret;
+
+	exec_shm_status = 0;
+	ret = exec_process_run_with_ref(exec_shm_caller, exec_shm_check, false);
+	UK_TEST_EXPECT_SNUM_EQ(ret, EXEC_EXIT_STATUS);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.programs, 1);
+	UK_TEST_EXPECT_SNUM_EQ(exec_shm_status, -EINVAL);
+}
+#endif /* CONFIG_LIBPOSIX_MMAP_SYSV_SHM */
 
 static void exec_program_start(void)
 {

@@ -6,12 +6,15 @@
 #include <sched.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 
 #include <uk/arch/ctx.h>
+#include <uk/arch/time.h>
 #include <uk/atomic.h>
 #include <uk/essentials.h>
 #include <uk/lcpu.h>
+#include <uk/plat/time.h>
 #include <uk/process.h>
 #include <uk/sched.h>
 #include <uk/syscall.h>
@@ -28,6 +31,16 @@
 /* Not every configuration can copy the state of the file systems */
 #define FORK_FLAGS		(CLONE_FS | CLONE_FILES)
 
+#if CONFIG_LIBPOSIX_MMAP_SYSV_SHM
+/* The layout of struct shmid_ds, which is only read in part */
+struct fork_shm_status {
+	__u8 prefix[84];
+	__s32 lpid;
+	__u64 nattch;
+	__u8 reserved[16];
+};
+#endif
+
 /* The private memory of the test process */
 struct fork_mem {
 	__u8 stack[2][FORK_STACK_SIZE];
@@ -35,6 +48,9 @@ struct fork_mem {
 	__u32 word;
 	pid_t parent_tid;
 	pid_t child_tid;
+#if CONFIG_LIBPOSIX_MMAP_SYSV_SHM
+	struct fork_shm_status shm_status;
+#endif
 };
 
 #define FORK_MEM_LEN	ALIGN_UP(sizeof(struct fork_mem), UK_PAGING_PAGE_SIZE)
@@ -303,6 +319,131 @@ static int fork_try(__u64 flags, struct ukarch_execenv *env)
 
 	return uk_clone(&args, sizeof(args), env);
 }
+
+#if CONFIG_LIBPOSIX_MMAP_SYSV_SHM
+#define FORK_SHM_KEY		57
+#define FORK_IPC_CREAT		01000
+#define FORK_IPC_EXCL		02000
+#define FORK_IPC_RMID		0
+#define FORK_IPC_STAT		2
+#define FORK_SHM_RDONLY		010000
+
+static struct {
+	int id;
+	__u32 *writer;
+	__u32 *reader;
+	bool created;
+	bool attached;
+	bool whole;
+	bool rollback;
+	bool inherited;
+	bool child_released;
+	bool marked;
+	bool retired;
+} fork_shm;
+
+static long fork_shm_read_status(void)
+{
+	return uk_syscall_r_shmctl(fork_shm.id, FORK_IPC_STAT,
+				  (long)&fork_mem->shm_status);
+}
+
+static bool fork_shm_count(__u64 count)
+{
+	return !fork_shm_read_status() && fork_mem->shm_status.nattch == count;
+}
+
+/* The attachments of a child are released shortly after waitpid() */
+static bool fork_shm_wait_for_release(void)
+{
+	const __nsec end = ukplat_monotonic_clock() +
+			   ukarch_time_sec_to_nsec(1);
+
+	while (!fork_shm_count(2)) {
+		if (ukplat_monotonic_clock() >= end)
+			return false;
+		uk_sched_thread_sleep(ukarch_time_msec_to_nsec(1));
+	}
+	return fork_mem->shm_status.lpid > 0;
+}
+
+static void fork_shm_child(void)
+{
+	fork_shm.inherited = fork_shm_count(4) &&
+			     uk_load_n(fork_shm.reader) == 1;
+	uk_store_n(fork_shm.writer, 2);
+}
+
+static void __noreturn fork_shm_parent(void)
+{
+	const size_t size = UK_PAGING_PAGE_SIZE + 15;
+	const int flags = FORK_IPC_CREAT | FORK_IPC_EXCL | 0600;
+	long writer, reader, rem, det, status, prot;
+
+	fork_shm.id = uk_syscall_r_shmget(FORK_SHM_KEY, size, flags);
+	if (fork_shm.id < 0)
+		fork_process_exit();
+
+	fork_shm.created = fork_shm_count(0) &&
+		uk_syscall_r_shmget(FORK_SHM_KEY, 0, 0) == fork_shm.id &&
+		uk_syscall_r_shmctl(fork_shm.id, FORK_IPC_STAT, 1) == -EFAULT;
+	writer = uk_syscall_r_shmat(fork_shm.id, 0, 0);
+	reader = uk_syscall_r_shmat(fork_shm.id, 0, FORK_SHM_RDONLY);
+	if (writer > 0 && reader > 0 && writer != reader) {
+		fork_shm.writer = (__u32 *)writer;
+		fork_shm.reader = (__u32 *)reader;
+		prot = uk_syscall_r_mprotect(reader, 2 * UK_PAGING_PAGE_SIZE,
+					     PROT_READ | PROT_WRITE);
+		fork_shm.attached = fork_shm_count(2) &&
+			!uk_load_n(fork_shm.writer) && prot == -EACCES;
+		fork_shm.whole =
+			uk_syscall_r_munmap(reader, UK_PAGING_PAGE_SIZE) ==
+			-EPERM &&
+			uk_syscall_r_mprotect(writer, UK_PAGING_PAGE_SIZE,
+					      PROT_READ) == -EPERM &&
+			fork_shm_count(2);
+		uk_store_n(fork_shm.writer, 1);
+		fork_shm.rollback = fork_try(CLONE_NEWNS, fork_private_env()) ==
+				    -ENOTSUP && fork_shm_count(2);
+		fork_test.pid = fork_try(0, fork_private_env());
+		fork_process_wait();
+		fork_shm.child_released = fork_test.pid > 0 &&
+			fork_test.waited == fork_test.pid &&
+			WIFEXITED(fork_test.status) &&
+			WEXITSTATUS(fork_test.status) == FORK_EXIT_STATUS &&
+			fork_shm_wait_for_release() &&
+			uk_load_n(fork_shm.reader) == 2;
+	}
+
+	rem = uk_syscall_r_shmctl(fork_shm.id, FORK_IPC_RMID, 0);
+	fork_shm.marked = !rem && fork_shm_count(2) &&
+		uk_syscall_r_shmget(FORK_SHM_KEY, 0, 0) == -ENOENT;
+	if (reader > 0)
+		uk_syscall_r_shmdt(reader);
+	det = writer > 0 ? uk_syscall_r_shmdt(writer) : -EINVAL;
+	status = uk_syscall_r_shmctl(fork_shm.id, FORK_IPC_STAT,
+				     (long)&fork_mem->shm_status);
+	fork_shm.retired = !det && status == -EINVAL;
+	fork_process_exit();
+}
+
+UK_TESTCASE(posix_fork, system_v_shared_memory)
+{
+	int ret;
+
+	memset(&fork_shm, 0, sizeof(fork_shm));
+	ret = fork_process_run(fork_shm_parent, fork_shm_child);
+	UK_TEST_EXPECT_ZERO(ret);
+	UK_TEST_EXPECT(fork_shm.created);
+	UK_TEST_EXPECT(fork_shm.attached);
+	UK_TEST_EXPECT(fork_shm.whole);
+	UK_TEST_EXPECT(fork_shm.rollback);
+	UK_TEST_EXPECT(fork_shm.inherited);
+	UK_TEST_EXPECT(fork_shm.child_released);
+	UK_TEST_EXPECT(fork_shm.marked);
+	UK_TEST_EXPECT(fork_shm.retired);
+}
+#endif /* CONFIG_LIBPOSIX_MMAP_SYSV_SHM */
 
 static int fork_rejected[6];
 
