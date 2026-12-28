@@ -20,4 +20,11 @@ config LIBUKFILE_FINALIZERS
 config LIBUKFILE_POLLED
 	bool
 
+config LIBUKFILE_POLLED_NOTIFY_TEST
+	bool "Test level and edge notifications on polled queues"
+	select LIBUKFILE_CHAINUPDATE
+	select LIBUKFILE_POLLED
+	select LIBUKLOCK_SEMAPHORE
+	select LIBUKTEST
+
 endif

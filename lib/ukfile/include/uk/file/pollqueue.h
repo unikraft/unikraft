@@ -482,6 +482,20 @@ out:
  */
 uk_pollevent uk_pollq_set_n(struct uk_pollq *q, uk_pollevent set, int one);
 
+#if CONFIG_LIBUKFILE_POLLED
+/**
+ * Notify waiters of an externally polled queue.
+ *
+ * Direct waiters recheck readiness when their mask matches a sampled level
+ * or a rising edge. Chained observers receive only the supplied rising edges,
+ * so a level-only wake does not create an EPOLLET event. The driver owns the
+ * current levels and notifies when they may become ready, including when its
+ * callback stream supplies no new edge. May block.
+ */
+void uk_pollq_notify_polled(struct uk_pollq *q, uk_pollevent levels,
+			    uk_pollevent edges);
+#endif /* CONFIG_LIBUKFILE_POLLED */
+
 /**
  * Update events, clearing those in `clr`.
  *
