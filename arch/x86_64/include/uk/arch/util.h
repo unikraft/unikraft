@@ -282,6 +282,11 @@ static inline void uk_arch_x86_64_wrmsrl(unsigned int msr, __u64 val)
 /**
  * Read timestamp counter
  *
+ * RDTSC is not ordered with the surrounding instructions. The LFENCE ensures
+ * that all prior loads have completed before the counter is sampled, so that
+ * the value cannot be older than e.g. a timestamp read from shared memory
+ * beforehand. Later instructions may still execute before the counter is read.
+ *
  * @return 64-bit TSC value
  */
 static inline __u64 uk_arch_x86_64_rdtsc(void)
@@ -289,8 +294,11 @@ static inline __u64 uk_arch_x86_64_rdtsc(void)
 	__u64 l, h;
 
 	asm volatile (
+		"lfence\n\t"
 		"rdtsc"
 		: "=a" (l), "=d" (h)
+		:
+		: "memory"
 	);
 	return (h << 32) | l;
 }
