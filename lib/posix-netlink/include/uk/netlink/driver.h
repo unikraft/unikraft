@@ -22,6 +22,7 @@ extern "C" {
 struct nl_ctx {
 	const struct posix_netlink_protocol *drv;
 	struct uk_mbox *nl_recvqueue;
+	struct uk_streambuf *nl_peekbuf;
 	struct uk_alloc *allocator;
 
 	__u32 flags; /* Internal use flags */
