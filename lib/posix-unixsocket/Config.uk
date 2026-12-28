@@ -11,4 +11,11 @@ if LIBPOSIX_UNIXSOCKET
 	int "Maximum length of bound unix socket pathnames"
 	default 128
 
+	config LIBPOSIX_UNIXSOCKET_MESSAGE_TEST
+	bool "Test local socket messages"
+	depends on LIBPOSIX_PIPE_PACKET
+	select LIBPOSIX_FDTAB
+	select LIBSYSCALL_SHIM
+	select LIBUKTEST
+
 endif
