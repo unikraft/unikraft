@@ -225,20 +225,31 @@ static void signal_wake_waiters_locked(struct posix_process *proc)
 	}
 }
 
-static int signal_process_target(pid_t pid, int signum, siginfo_t *siginfo,
-				 bool single)
+static bool signal_is_unsupported(int signum)
+{
+	if (likely(signum != SIGSTOP && signum != SIGCONT))
+		return false;
+	uk_pr_warn("Process stop / resume not supported. Ignoring\n");
+	return true;
+}
+
+int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 {
 	struct posix_process *proc;
 	struct uk_signal *sig;
 	unsigned long flags;
 	int rc = 0;
 
+	if (unlikely(signum != 0 && !IS_VALID(signum)))
+		return -EINVAL;
+
+	if (unlikely(signal_is_unsupported(signum)))
+		return 0;
+
 	flags = pprocess_lock_acquire();
 	proc = pid2pprocess(pid);
 	if (!proc || !signal_check_perm(proc)) {
 		pprocess_lock_release(flags);
-		if (!single)
-			return 0;
 		return proc ? -EPERM : -ESRCH;
 	}
 	if (!signum || pprocess_signal_should_drop(proc, signum)) {
@@ -252,10 +263,10 @@ static int signal_process_target(pid_t pid, int signum, siginfo_t *siginfo,
 	sig = signal_prepare(proc->_a, signum, siginfo);
 	flags = pprocess_lock_acquire();
 	if (pid2pprocess(pid) != proc) {
-		rc = single ? -ESRCH : 0;
+		rc = -ESRCH;
 	} else if (!pprocess_signal_should_drop(proc, signum)) {
 		rc = pprocess_signal_send_locked(proc, NULL, sig);
-		if (rc >= 0 && single)
+		if (rc >= 0)
 			signal_wake_waiters_locked(proc);
 	}
 	pprocess_lock_release(flags);
@@ -264,34 +275,135 @@ static int signal_process_target(pid_t pid, int signum, siginfo_t *siginfo,
 	return rc;
 }
 
-int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
-{
-	pid_t target;
+/* One recipient of a signal that is sent to several processes */
+struct signal_recipient {
+	struct posix_process *proc;
+	struct uk_signal *sig;
 	int rc;
+};
+
+static void signal_recipients_free(struct signal_recipient *recipients,
+				   unsigned int count)
+{
+	if (!recipients)
+		return;
+	for (unsigned int i = 0; i < count; i++)
+		uk_signal_free(recipients[i].sig);
+	uk_free(uk_alloc_get_default(), recipients);
+}
+
+static struct signal_recipient *signal_recipients_alloc(unsigned int count,
+							int signum)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct signal_recipient *recipients;
+
+	recipients = uk_calloc(a, count, sizeof(*recipients));
+	if (unlikely(!recipients))
+		return NULL;
+
+	for (unsigned int i = 0; i < count; i++) {
+		recipients[i].sig = signal_prepare(a, signum, NULL);
+		if (unlikely(!recipients[i].sig)) {
+			signal_recipients_free(recipients, i);
+			return NULL;
+		}
+	}
+	return recipients;
+}
+
+/* The members of a group or, for -1, all processes but init and the caller */
+static bool signal_selects(struct posix_process *proc, pid_t pgid,
+			   struct posix_process *caller)
+{
+	if (pgid != -1)
+		return proc->pgid == pgid;
+	return proc->pid != UK_PID_INIT && proc != caller;
+}
+
+/* Nothing is queued for a zombie, or if the signal would be ignored */
+static bool signal_is_queued_for(struct posix_process *proc, int signum)
+{
+	return signum && proc->state == POSIX_PROCESS_RUNNING &&
+	       signal_check_perm(proc) &&
+	       !pprocess_signal_should_drop(proc, signum);
+}
+
+int pprocess_signal_group_do(pid_t pgid, int signum)
+{
+	struct posix_process *caller = pthread_self ? pthread_self->process
+						    : NULL;
+	struct signal_recipient *recipients = NULL, *recipient;
+	unsigned int count, max = 0, i;
+	struct posix_process *proc;
+	unsigned long flags;
+	int rc = -ESRCH;
+
+	UK_ASSERT(pgid >= -1);
 
 	if (unlikely(signum != 0 && !IS_VALID(signum)))
 		return -EINVAL;
 
-	if (unlikely(signum == SIGSTOP || signum == SIGCONT)) {
-		uk_pr_warn("Process stop / resume not supported. Ignoring\n");
+	if (unlikely(signal_is_unsupported(signum)))
 		return 0;
+
+	if (unlikely(!pgid && !caller))
+		return -ESRCH;
+
+	for (;;) {
+		flags = pprocess_lock_acquire();
+		if (!pgid)
+			pgid = caller->pgid;
+		count = 0;
+		uk_pprocess_foreach(proc)
+			if (signal_selects(proc, pgid, caller) &&
+			    signal_is_queued_for(proc, signum))
+				count++;
+		if (count <= max)
+			break;
+		pprocess_lock_release(flags);
+
+		/* Allocate outside the lock, then count again */
+		signal_recipients_free(recipients, max);
+		max = count;
+		recipients = signal_recipients_alloc(max, signum);
+		if (unlikely(!recipients))
+			return -EAGAIN;
 	}
 
-	if (!pid || pid < -1) {
-		uk_pr_warn("pgroups not supported, delivering to every process\n");
-		pid = -1;
-	}
+	/* No process can join or leave the group in the middle of this. It is
+	 * enough if one of the members can be signaled.
+	 */
+	recipient = recipients;
+	uk_pprocess_foreach(proc) {
+		int err = 0;
 
-	if (pid != -1)
-		return signal_process_target(pid, signum, siginfo, true);
-
-	for (target = UK_PID_INIT; target <= CONFIG_LIBPOSIX_PROCESS_MAX_PID;
-	     target++) {
-		rc = signal_process_target(target, signum, siginfo, false);
+		if (!signal_selects(proc, pgid, caller))
+			continue;
+		if (unlikely(!signal_check_perm(proc))) {
+			err = -EPERM;
+		} else if (signal_is_queued_for(proc, signum)) {
+			err = pprocess_signal_send_locked(proc, NULL,
+							  recipient->sig);
+			if (err >= 0)
+				signal_wake_waiters_locked(proc);
+			recipient->proc = proc;
+			recipient->rc = err;
+			recipient++;
+		}
 		if (rc)
-			return rc;
+			rc = MIN(err, 0);
 	}
-	return 0;
+	pprocess_lock_release(flags);
+
+	for (i = 0; i < count; i++) {
+		pprocess_signal_send_finish(recipients[i].proc,
+					    recipients[i].sig, signum,
+					    recipients[i].rc);
+		recipients[i].sig = NULL;
+	}
+	signal_recipients_free(recipients, max);
+	return rc;
 }
 
 int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,

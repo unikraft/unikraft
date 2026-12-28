@@ -430,9 +430,9 @@ UK_TESTCASE(posix_process, signal_zero_preserves_queue)
 	rc = uk_syscall_do_tkill(thread->tid, SIGRTMAX + 1);
 	UK_TEST_EXPECT_SNUM_EQ(rc, -EINVAL);
 	rc = uk_syscall_do_kill(0, 0);
-	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ(rc, pthread_self ? 0 : -ESRCH);
 	rc = uk_syscall_do_kill(-1, 0);
-	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ(rc, -ESRCH); /* only init is running */
 	UK_TEST_EXPECT_SNUM_EQ(state->queued_count, queued);
 }
 
@@ -447,8 +447,8 @@ UK_TESTCASE(posix_process, ignored_signal_broadcast_allocations)
 	all = uk_syscall_do_kill(-1, SIGWINCH);
 	group = uk_syscall_do_kill(0, SIGWINCH);
 	uk_alloc_stats_get(a, &after);
-	UK_TEST_EXPECT_SNUM_EQ(all, 0);
-	UK_TEST_EXPECT_SNUM_EQ(group, 0);
+	UK_TEST_EXPECT_SNUM_EQ(all, -ESRCH); /* only init is running */
+	UK_TEST_EXPECT_SNUM_EQ(group, pthread_self ? 0 : -ESRCH);
 	UK_TEST_EXPECT_SNUM_EQ(after.tot_nb_allocs - before.tot_nb_allocs, 0);
 }
 #endif /* CONFIG_LIBUKALLOC_IFSTATS && !CONFIG_HAVE_SMP */
