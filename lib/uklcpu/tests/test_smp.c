@@ -43,6 +43,15 @@ static __u64 read_idt_base(void)
 	return idtr.base;
 }
 
+/* Reads the ID from the APIC itself, not from the CPU variables */
+static int check_cpu_id(void)
+{
+	if (uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_APIC_MSR_ID) !=
+	    uk_pcpuvar_current_get(uk_pcpuvar_cpu_id))
+		return -EIO;
+	return 0;
+}
+
 static __noinline int check_context(const struct startup_probe *probe)
 {
 	struct ukarch_auxspcb *cb = ukarch_auxsp_get_cb(probe->auxsp);
@@ -51,6 +60,8 @@ static __noinline int check_context(const struct startup_probe *probe)
 	if (uk_lcpu_tlsp_get() != probe->tlsp ||
 	    tls_marker != probe->idx ||
 	    ukarch_auxspcb_get_uktlsp(cb) != probe->tlsp)
+		return -EIO;
+	if (check_cpu_id())
 		return -EIO;
 	if (!(uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_EFER) &
 	      UK_ARCH_X86_64_EFER_SCE) ||
@@ -127,6 +138,7 @@ UK_TESTCASE(uklcpu_startup, queued_run_before_idle)
 	    ukarch_tls_area_size() > AP_TLS_SIZE)
 		return;
 
+	UK_TEST_EXPECT_ZERO(check_cpu_id());
 	probes[0].idt_base = read_idt_base();
 	syscall_star = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_STAR);
 	syscall_lstar = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_MSR_LSTAR);
