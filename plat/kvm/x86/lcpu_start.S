@@ -371,6 +371,10 @@ no_pku:
 no_avx512:
 #endif /* !__AVX512F__ */
 
+	/* The boot page tables map supervisor pages on every CPU. */
+	LCPU_ENABLE_SMEP no_smep
+no_smep:
+
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SARG_SYM), %rdi
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SENTRY_SYM), %rax
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp

@@ -30,3 +30,6 @@ $(eval $(call addlib_s,libukboot_main,$(CONFIG_LIBUKBOOT)))
 ifneq ($(CONFIG_LIBUKBOOT_DISABLE_WEAK_MAIN),y)
 LIBUKBOOT_MAIN_SRCS-y += $(LIBUKBOOT_BASE)/weak_main.c
 endif
+
+LIBUKBOOT_SRCS-$(CONFIG_LIBUKBOOT_X86_SMEP_TEST) += \
+	$(LIBUKBOOT_BASE)/tests/test_x86_smep.c

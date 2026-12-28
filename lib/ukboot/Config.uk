@@ -256,4 +256,10 @@ config LIBUKBOOT_ALLOCSTACK_PREMAP_ORDER
 	  (or last page from top to bottom) will be the guard page.
 	  Only change this if you know what you're doing.
 endif  # LIBUKBOOT_ALLOCSTACK
+
+config LIBUKBOOT_X86_SMEP_TEST
+	bool "Test SMEP on the boot CPU"
+	depends on PLAT_KVM && ARCH_X86_64
+	select LIBUKTEST
+
 endif  # LIBUKBOOT
