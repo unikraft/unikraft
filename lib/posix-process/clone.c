@@ -220,6 +220,10 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	if (unlikely(flags & CLONE_PARENT_SETTID && !cl_args->parent_tid))
 		return -EINVAL;
 
+	/* 0 selects the default signal */
+	if (unlikely(cl_args->exit_signal >= _NSIG))
+		return -EINVAL;
+
 	if (unlikely(flags & CLONE_DETACHED))
 		uk_pr_warn("Ignoring historical CLONE_DETACHED\n");
 
