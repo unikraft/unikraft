@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <uk/alloc.h>
+#include <uk/atomic.h>
 #include <uk/lcpu.h>
 #include <uk/arch/time.h>
 #include <uk/arch/ctx.h>
@@ -82,6 +83,8 @@ struct uk_thread {
 	bool vas_releasing;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	struct uk_waitq_ticket wait_ticket;
+	bool interruptible;		/**< uk_thread_interrupt() ends block */
+	bool interrupted;		/**< Interruption is pending */
 
 	struct {
 		struct uk_alloc *t_a;
@@ -232,7 +235,10 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
 #define uk_thread_set_runnable(t) \
 	do { (t)->flags |= UK_THREADF_RUNNABLE; } while (0)
 #define uk_thread_set_blocked(t) \
-	do { (t)->flags &= ~UK_THREADF_RUNNABLE; } while (0)
+	do {								\
+		(t)->interruptible = false;				\
+		(t)->flags &= ~UK_THREADF_RUNNABLE;			\
+	} while (0)
 #define uk_thread_set_queueable(t) \
 	do { (t)->flags |= UK_THREADF_QUEUEABLE; } while (0)
 #define uk_thread_clear_queueable(t) \
@@ -727,6 +733,58 @@ void uk_thread_block_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);
 void uk_thread_wake(struct uk_thread *thread);
+
+/**
+ * Block `thread` until `until`, a wakeup or an interruption.
+ *
+ * Returns without blocking if an interruption is pending.
+ *
+ * @param thread The thread to block
+ * @param until Time at which the thread wakes up, or 0 for no timeout
+ */
+void uk_thread_block_interruptible_until(struct uk_thread *thread,
+					 __snsec until);
+
+/**
+ * Interrupt `thread`.
+ *
+ * Marks an interruption as pending and wakes up the thread if it is blocked by
+ * uk_thread_block_interruptible_until(). Other blocked threads stay blocked.
+ * The mark stays set until uk_thread_clear_interrupted() is called.
+ */
+void uk_thread_interrupt(struct uk_thread *thread);
+
+/**
+ * True if an interruption of `thread` is pending.
+ */
+static inline
+bool uk_thread_is_interrupted(const struct uk_thread *thread)
+{
+	return uk_load_n(&thread->interrupted);
+}
+
+/**
+ * True if `thread` is blocked and uk_thread_interrupt() would wake it up.
+ *
+ * This is a hint: the thread can block or wake up at any time.
+ */
+static inline
+bool uk_thread_is_interruptible(const struct uk_thread *thread)
+{
+	return !(uk_load_n(&thread->flags) &
+		 (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) &&
+	       uk_load_n(&thread->interruptible);
+}
+
+/**
+ * Clear a pending interruption of `thread`, for example when the thread
+ * reports it to its caller.
+ */
+static inline
+void uk_thread_clear_interrupted(struct uk_thread *thread)
+{
+	uk_store_n(&thread->interrupted, false);
+}
 
 /**
  * Set the wakeup timer state for thread `t`.

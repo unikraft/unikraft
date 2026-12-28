@@ -30,7 +30,7 @@ static inline struct uk_sched *_uk_thread_lock_sched(struct uk_thread *t)
 
 /* The caller holds its local IRQ guard and supplies its notification path. */
 static inline void
-_uk_thread_wake_transition(struct uk_thread *thread,
+_uk_thread_wake_transition(struct uk_thread *thread, bool interrupt,
 			   void (*notify)(struct uk_thread *))
 {
 #if CONFIG_HAVE_SMP
@@ -40,6 +40,11 @@ _uk_thread_wake_transition(struct uk_thread *thread,
 	if (thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING))
 		goto out;
 #endif
+	if (interrupt) {
+		uk_store_n(&thread->interrupted, true);
+		if (!uk_thread_is_blocked(thread) || !thread->interruptible)
+			goto out;
+	}
 	if (!uk_thread_is_runnable(thread)) {
 		uk_thread_set_runnable(thread);
 #if CONFIG_HAVE_SMP
@@ -53,13 +58,15 @@ _uk_thread_wake_transition(struct uk_thread *thread,
 #endif
 	}
 	thread->wakeup_time = 0LL;
-#if CONFIG_HAVE_SMP
 out:
+#if CONFIG_HAVE_SMP
 	if (s)
 		ukarch_spin_unlock(&s->lock);
 	if (woken)
 		uk_sched_kick_cpu(s);
-#endif
+#else /* !CONFIG_HAVE_SMP */
+	return;
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 #endif /* __UKSCHED_THREAD_STATE_H__ */

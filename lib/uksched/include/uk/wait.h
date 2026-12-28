@@ -165,10 +165,13 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
  * after wakeup compare `deadline` with the value supplied by `clock_expr` to
  * determine whether a timeout has occurred.
  *
+ * Block the current thread with `block_fn`.
+ *
  * If `lock` evaluates true, release it before sleeping with `unlock_fn`.
  * After wakeup, detach the ticket before re-acquiring it with `lock_fn`.
  */
-#define _uk_waitq_wait(wq, deadline, clock_expr, lock_fn, unlock_fn, lock)\
+#define _uk_waitq_wait(wq, deadline, clock_expr, block_fn,		\
+		       lock_fn, unlock_fn, lock)			\
 ({									\
 	struct uk_thread *_uk_waitq_current = uk_thread_current();	\
 	int _uk_waitq_timedout = 0;					\
@@ -176,7 +179,7 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 									\
 	_uk_waitq_lock((wq), _uk_waitq_flags);				\
 	_uk_waitq_add((wq), _uk_waitq_current);				\
-	_uk_waitq_block_until(_uk_waitq_current, (deadline));		\
+	block_fn(_uk_waitq_current, (deadline));			\
 	_uk_waitq_unlock((wq), _uk_waitq_flags);			\
 	if ((lock))							\
 		unlock_fn((lock));					\
@@ -193,10 +196,21 @@ void _uk_waitq_block_until(struct uk_thread *thread, __snsec deadline)
 })
 
 #define uk_waitq_wait_locked(wq, lock_fn, unlock_fn, lock) \
-	_uk_waitq_wait((wq), 0, 0, lock_fn, unlock_fn, (lock))
+	_uk_waitq_wait((wq), 0, 0, _uk_waitq_block_until,		\
+		       lock_fn, unlock_fn, (lock))
 
 #define uk_waitq_wait_deadline_locked(wq, deadline, lock_fn, unlock_fn, lock) \
 	_uk_waitq_wait((wq), deadline, ukplat_monotonic_clock(),	\
+		       _uk_waitq_block_until, lock_fn, unlock_fn, (lock))
+
+/**
+ * Like uk_waitq_wait_deadline_locked(), but uk_thread_interrupt() ends the
+ * wait as well. Check uk_thread_is_interrupted() to recognize it.
+ */
+#define uk_waitq_wait_deadline_interruptible_locked(wq, deadline, lock_fn, \
+						    unlock_fn, lock)	\
+	_uk_waitq_wait((wq), deadline, ukplat_monotonic_clock(),	\
+		       uk_thread_block_interruptible_until,		\
 		       lock_fn, unlock_fn, (lock))
 
 static inline void _uk_waitq_noplock(int lock __unused) {}

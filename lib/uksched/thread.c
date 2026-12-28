@@ -1162,7 +1162,8 @@ void uk_thread_release(struct uk_thread *t)
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 }
 
-void uk_thread_block_until(struct uk_thread *thread, __snsec until)
+static void thread_block_until(struct uk_thread *thread, __snsec until,
+			       bool interruptible)
 {
 	unsigned long flags;
 #if CONFIG_HAVE_SMP
@@ -1174,23 +1175,39 @@ void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 	flags = uk_lcpu_save_irqf();
 #if CONFIG_HAVE_SMP
 	s = _uk_thread_lock_sched(thread);
-	if (!(thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING))) {
+	if (!(thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING)) &&
+	    !(interruptible && thread->interrupted)) {
 		thread->wakeup_time = until;
 		uk_thread_set_blocked(thread);
+		thread->interruptible = interruptible;
 		if (s)
 			uk_sched_thread_blocked(thread);
 	}
 	if (s)
 		ukarch_spin_unlock(&s->lock);
 #else /* !CONFIG_HAVE_SMP */
-	thread->wakeup_time = until;
-	if (uk_thread_is_runnable(thread)) {
-		uk_thread_set_blocked(thread);
-		if (thread->sched)
-			uk_sched_thread_blocked(thread);
+	if (!(interruptible && thread->interrupted)) {
+		thread->wakeup_time = until;
+		if (uk_thread_is_runnable(thread)) {
+			uk_thread_set_blocked(thread);
+			thread->interruptible = interruptible;
+			if (thread->sched)
+				uk_sched_thread_blocked(thread);
+		}
 	}
 #endif /* !CONFIG_HAVE_SMP */
 	uk_lcpu_restore_irqf(flags);
+}
+
+void uk_thread_block_until(struct uk_thread *thread, __snsec until)
+{
+	thread_block_until(thread, until, false);
+}
+
+void uk_thread_block_interruptible_until(struct uk_thread *thread,
+					 __snsec until)
+{
+	thread_block_until(thread, until, true);
 }
 
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec)
@@ -1214,6 +1231,17 @@ void uk_thread_wake(struct uk_thread *thread)
 	unsigned long flags;
 
 	flags = uk_lcpu_save_irqf();
-	_uk_thread_wake_transition(thread, uk_sched_thread_woken);
+	_uk_thread_wake_transition(thread, false, uk_sched_thread_woken);
+	uk_lcpu_restore_irqf(flags);
+}
+
+void uk_thread_interrupt(struct uk_thread *thread)
+{
+	unsigned long flags;
+
+	UK_ASSERT(thread);
+
+	flags = uk_lcpu_save_irqf();
+	_uk_thread_wake_transition(thread, true, uk_sched_thread_woken);
 	uk_lcpu_restore_irqf(flags);
 }
