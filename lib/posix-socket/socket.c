@@ -371,10 +371,12 @@ const struct uk_file *uk_socket_accept(const struct uk_file *sock, int blocking,
 				       struct sockaddr *addr,
 				       socklen_t *addr_len, int flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	void *new_data;
 	struct socket_alloc *al;
 	struct socket_alloc *al_listener __maybe_unused;
 	struct posix_socket_node *n = (struct posix_socket_node *)sock->node;
+	int ret;
 
 	al = uk_malloc(n->driver->allocator, sizeof(*al));
 	if (unlikely(!al))
@@ -387,7 +389,11 @@ const struct uk_file *uk_socket_accept(const struct uk_file *sock, int blocking,
 		if (!blocking ||
 		    !PTRISERR(new_data) || !_ERR_BLOCK(PTR2ERR(new_data)))
 			break;
-		(void)uk_file_poll(sock, UKFD_POLLIN);
+		ret = uk_sys_wait_io_retry(sock, UKFD_POLLIN, &wait);
+		if (ret) {
+			new_data = ERR2PTR(ret);
+			break;
+		}
 	}
 	if (unlikely(PTRISERR(new_data))) {
 		uk_free(n->driver->allocator, al);

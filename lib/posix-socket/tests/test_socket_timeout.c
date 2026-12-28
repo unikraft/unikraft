@@ -130,8 +130,17 @@ static ssize_t probe_write(posix_sock *sock, const struct iovec *iov,
 	return probe_sendto(sock, iov->iov_base, iov->iov_len, 0, NULL, 0);
 }
 
+static void *probe_accept(posix_sock *sock, struct sockaddr *addr __unused,
+			  socklen_t *addrlen __unused, int flags __unused)
+{
+	struct io_probe *probe = posix_sock_get_data(sock);
+
+	return can_transfer(probe) ? probe : ERR2PTR(-EAGAIN);
+}
+
 static const struct posix_socket_ops timeout_ops = {
 	.create = probe_create,
+	.accept4 = probe_accept,
 	.close = probe_close,
 	.getsockopt = probe_getsockopt,
 	.poll_setup = probe_poll_setup,
@@ -281,6 +290,43 @@ UK_TESTCASE(socket_timeout, zero_timeout_waits_and_nonblocking_bypasses)
 	UK_TEST_EXPECT_SNUM_EQ(uk_sys_write(of, &value, sizeof(value)), 1);
 	UK_TEST_EXPECT_SNUM_EQ(io_probe.options, 1);
 	finish_release(&wait);
+	uk_ofile_release(of);
+	UK_TEST_EXPECT_ZERO(uk_sys_close(fd));
+}
+
+UK_TESTCASE(socket_timeout, accept_uses_the_listener_receive_timeout)
+{
+	struct release_wait wait;
+	int fd = new_socket();
+	struct uk_ofile *of = uk_fdtab_get(fd);
+	__nsec start;
+	int accepted;
+
+	if (!of)
+		UK_CRASH("Cannot get test listener\n");
+
+	accepted = uk_sys_accept(of->file, 0, NULL, NULL, 0);
+	UK_TEST_EXPECT_SNUM_EQ(accepted, -EAGAIN);
+	if (accepted >= 0)
+		uk_sys_close(accepted);
+	UK_TEST_EXPECT_ZERO(io_probe.options);
+
+	start_release(&wait, of);
+	start = ukplat_monotonic_clock();
+	accepted = uk_sys_accept(of->file, 1, NULL, NULL, SOCK_NONBLOCK);
+	UK_TEST_EXPECT_SNUM_EQ(accepted, -EAGAIN);
+	UK_TEST_EXPECT_SNUM_GE(ukplat_monotonic_clock() - start,
+			       RECV_TIMEOUT_US * 1000ULL);
+	if (accepted >= 0)
+		uk_sys_close(accepted);
+	UK_TEST_EXPECT_SNUM_EQ(io_probe.options, 1);
+
+	finish_release(&wait);
+	accepted = uk_sys_accept(of->file, 1, NULL, NULL, 0);
+	UK_TEST_EXPECT_SNUM_GE(accepted, 0);
+	if (accepted >= 0)
+		UK_TEST_EXPECT_ZERO(uk_sys_close(accepted));
+	UK_TEST_EXPECT_SNUM_EQ(io_probe.options, 1);
 	uk_ofile_release(of);
 	UK_TEST_EXPECT_ZERO(uk_sys_close(fd));
 }
