@@ -206,7 +206,7 @@ static int hv_console_input(char *str, unsigned int maxlen)
 		maxlen--;
 	}
 
-	uk_arch_wmb(); /* ensure finished operation before updating in_cons */
+	uk_arch_mb(); /* ensure finished reads before updating in_cons */
 	console_ring->in_cons = cons;
 
 	return read;
