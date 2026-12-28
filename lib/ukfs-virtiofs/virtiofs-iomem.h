@@ -65,7 +65,7 @@ ssize_t virtiofs_pod_pgin(void *addr, size_t npages, __paddr_t pa __unused,
 		const size_t rem = npages * UK_PAGING_PAGE_SIZE - r;
 		void *const base = (char *)addr + end;
 
-		if (end != n->attr.size) {
+		if (end != virtiofs_attr_size(n)) {
 			/* Size may be out of date; do another read */
 			ssize_t err;
 
