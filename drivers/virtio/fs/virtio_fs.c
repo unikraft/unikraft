@@ -7,10 +7,14 @@
 #include <string.h>
 #include <errno.h>
 
+#include <uk/isr/thread.h>
+#include <uk/isr/wait.h>
 #include <uk/paging.h>
+#include <uk/plat/spinlock.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <uk/virtio_fs.h>
+#include <uk/wait.h>
 
 #include <virtio/virtio_bus.h>
 #include <virtio/virtio_fs.h>
@@ -32,6 +36,10 @@ struct uk_virtiofs_dev {
 	__u16 vq_len[2];
 	struct virtqueue *vq_prio;
 	struct virtqueue *vq_req;
+	/* Protects both queues and the cookies of pending requests */
+	__spinlock lock;
+	/* Threads that wait for free descriptors */
+	struct uk_waitq desc_waitq;
 };
 
 static struct uk_virtiofs_dev *devlist;
@@ -86,6 +94,8 @@ static int virtio_fs_add_dev(struct virtio_dev *dev)
 		return -ENOMEM;
 
 	vfsdev->vdev = dev;
+	ukarch_spin_init(&vfsdev->lock);
+	uk_waitq_init(&vfsdev->desc_waitq);
 	/* Read in filesystem tag from device config space */
 	r = virtio_config_get(dev, __offsetof(struct virtio_fs_config, tag),
 			      vfsdev->tag, sizeof(vfsdev->tag), 1);
@@ -126,26 +136,33 @@ struct uk_virtiofs_dev *uk_virtiofs_dev_lookup(const char *tag)
 	return p;
 }
 
-/* TODO: replace with a waitq-based approach */
+/* Lives on the stack of the thread that waits for the reply */
 struct virtiofs_thread_cookie {
 	struct uk_thread *thread;
 	__u32 rlen;
+	bool done;
 };
 
-/* Called when a reply is received; dequeue and wake the target thread */
+/* Called when replies are received; dequeue all and wake the target threads */
 static
-int virtiofs_recv(struct virtqueue *vq, void *priv __unused)
+int virtiofs_recv(struct virtqueue *vq, void *priv)
 {
+	struct uk_virtiofs_dev *dev = priv;
 	struct virtiofs_thread_cookie *cookie;
+	unsigned long flags;
 	__u32 len;
-	int r;
 
-	r = virtqueue_buffer_dequeue(vq, (void **)&cookie, &len);
-	if (unlikely(r < 0))
-		return r;
-	cookie->rlen = len;
-	uk_thread_wake(cookie->thread);
-	return 0;
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	/* The device may send one interrupt for several replies */
+	while (virtqueue_buffer_dequeue(vq, (void **)&cookie, &len) >= 0) {
+		cookie->rlen = len;
+		cookie->done = true;
+		uk_thread_wake_isr(cookie->thread);
+	}
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	/* Every reply returns descriptors to its queue */
+	uk_waitq_wake_up_isr(&dev->desc_waitq);
+	return 1;
 }
 
 static
@@ -171,6 +188,7 @@ int virtiofs_dev_vqalloc(struct uk_virtiofs_dev *dev, unsigned int num_req)
 					  virtiofs_recv, virtiofs_alloc);
 	if (unlikely(PTRISERR(dev->vq_req)))
 		return PTR2ERR(dev->vq_req);
+	dev->vq_req->priv = dev;
 
 	/* Set up priority request queue (index 0) */
 	dev->vq_prio = virtio_vqueue_setup(dev->vdev, 0, dev->vq_len[0],
@@ -179,6 +197,7 @@ int virtiofs_dev_vqalloc(struct uk_virtiofs_dev *dev, unsigned int num_req)
 		virtio_vqueue_release(dev->vdev, dev->vq_req, virtiofs_alloc);
 		return PTR2ERR(dev->vq_prio);
 	}
+	dev->vq_prio->priv = dev;
 
 	return 0;
 }
@@ -259,16 +278,67 @@ int virtiofs_prep_sglist(struct uk_sglist *sg,
 	return 0;
 }
 
+/* Enqueue a request; returns -ENOSPC if the queue has too few descriptors */
+static
+int virtiofs_enqueue(struct uk_virtiofs_dev *dev, struct virtqueue *vq,
+		     struct virtiofs_thread_cookie *cookie,
+		     struct uk_sglist *sg, __u16 in_segs, __u16 out_segs)
+{
+	unsigned long flags;
+	int r;
+
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	r = virtqueue_buffer_enqueue(vq, cookie, sg, in_segs, out_segs);
+	if (likely(r >= 0))
+		virtqueue_host_notify(vq);
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	return r;
+}
+
+/**
+ * Send the request in `sg` on `vq` and wait for the reply.
+ *
+ * @return Length of the reply, or a negative error code
+ */
+static
+__ssz virtiofs_submit(struct uk_virtiofs_dev *dev, struct virtqueue *vq,
+		      struct uk_sglist *sg, __u16 in_segs, __u16 out_segs)
+{
+	struct virtiofs_thread_cookie cookie = {
+		.thread = uk_thread_current()
+	};
+	unsigned long flags;
+	int r;
+
+	/* A request never needs more descriptors than the queue has in total */
+	uk_waitq_wait_event(&dev->desc_waitq,
+			    (r = virtiofs_enqueue(dev, vq, &cookie, sg, in_segs,
+						  out_segs)) != -ENOSPC);
+	if (unlikely(r < 0))
+		return r;
+
+	/* The cookie is in use until the reply has arrived */
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	while (!cookie.done) {
+		uk_thread_block(cookie.thread);
+		ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+		uk_sched_yield();
+		ukplat_spin_lock_irqsave(&dev->lock, flags);
+	}
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+
+	return cookie.rlen;
+}
+
 /**
  * Perform a synchronous request on `vq`, as described by iovecs[num_iovec].
  */
 static
-__ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
+__ssz virtiofs_do_request_vec(struct uk_virtiofs_dev *dev,
+			      struct virtqueue *vq, __u16 vqlen,
 			      const struct uk_virtiofs_iovecs *iovecs,
 			      __sz num_iovec, __sz in_iovcnt, __sz out_iovcnt)
 {
-	struct uk_thread *const current = uk_thread_current();
-	struct virtiofs_thread_cookie cookie = { .thread = current };
 	struct uk_sglist sg;
 	struct uk_sglist sg_out;
 	__u16 nseg;
@@ -337,29 +407,18 @@ __ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
 
 	sg.sg_nseg += out_segs;
 
-	/* Enqueue request */
-	r = virtqueue_buffer_enqueue(vq, &cookie, &sg, in_segs, out_segs);
-	if (unlikely(r < 0))
-		return r;
-	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
-	virtqueue_host_notify(vq);
-	uk_sched_yield();
-
-	/* Awoken, request complete; cookie has length of reply from device */
-	return cookie.rlen;
+	return virtiofs_submit(dev, vq, &sg, in_segs, out_segs);
 }
 
 /**
  * Perform a synchronous request on `vq`, as described by iov[].
  */
 static
-__ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
+__ssz virtiofs_do_request(struct uk_virtiofs_dev *dev,
+			  struct virtqueue *vq, __u16 vqlen,
 			  const struct uk_virtiofs_iovec *iov,
 			  __u16 in_iovlen, __u16 out_iovlen)
 {
-	struct uk_thread *const current = uk_thread_current();
-	struct virtiofs_thread_cookie cookie = { .thread = current };
 	const __u16 iovlen = in_iovlen + out_iovlen;
 	const __u16 nseg = virtiofs_maxsegs(iov, iovlen, vqlen);
 	struct uk_sglist sg;
@@ -385,17 +444,7 @@ __ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
 
 	sg.sg_nseg += out_segs;
 
-	/* Enqueue request */
-	r = virtqueue_buffer_enqueue(vq, &cookie, &sg, in_segs, out_segs);
-	if (unlikely(r < 0))
-		return r;
-	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
-	virtqueue_host_notify(vq);
-	uk_sched_yield();
-
-	/* Awoken, request complete; cookie has length of reply from device */
-	return cookie.rlen;
+	return virtiofs_submit(dev, vq, &sg, in_segs, out_segs);
 }
 
 /* Minimal stub for a fuse header, enough to check length & opcode */
@@ -453,7 +502,7 @@ __ssz uk_virtiofs_request_vec(struct uk_virtiofs_dev *dev,
 		return -EINVAL;
 
 	vq = virtiofs_getvq(dev, iovecs[0].iov[0].iov_base);
-	return virtiofs_do_request_vec(vq.vq, vq.vqlen, iovecs,
+	return virtiofs_do_request_vec(dev, vq.vq, vq.vqlen, iovecs,
 				       num_iovec, in_iovcnt, out_iovcnt);
 }
 
@@ -467,5 +516,6 @@ __ssz uk_virtiofs_request(struct uk_virtiofs_dev *dev,
 		return -EINVAL;
 
 	vq = virtiofs_getvq(dev, iov[0].iov_base);
-	return virtiofs_do_request(vq.vq, vq.vqlen, iov, in_iovcnt, out_iovcnt);
+	return virtiofs_do_request(dev, vq.vq, vq.vqlen, iov, in_iovcnt,
+				   out_iovcnt);
 }
