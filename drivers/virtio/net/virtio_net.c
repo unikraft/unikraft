@@ -128,6 +128,10 @@ struct uk_netdev_rx_queue {
 	__u16 max_nb_desc;
 	/* The nr. of descriptor user configured */
 	__u16 nb_desc;
+	/* The nr. of descriptors in use: posted buffers and those not yet
+	 * dequeued
+	 */
+	__u16 nb_inuse;
 	/* The flag to interrupt on the transmit queue */
 	__u8 intr_enabled;
 	/* User-provided receive buffer allocation function */
@@ -331,7 +335,8 @@ static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 	UK_ASSERT(POWER_OF_2(vndev->buf_descr_count));
 	nb_desc = ALIGN_DOWN(nb_desc, vndev->buf_descr_count);
 	while (filled < nb_desc) {
-		req = MIN(nb_desc / vndev->buf_descr_count, RX_FILLUP_BATCHLEN);
+		req = MIN((nb_desc - filled) / vndev->buf_descr_count,
+			  RX_FILLUP_BATCHLEN);
 		cnt = rxq->alloc_rxpkts(rxq->alloc_rxpkts_argp, netbuf, req);
 		for (i = 0; i < cnt; i++) {
 			uk_pr_debug("Enqueue netbuf %"PRIu16"/%"PRIu16" (%p) to virtqueue %p...\n",
@@ -574,6 +579,8 @@ static int virtio_netdev_rxq_enqueue(struct virtio_net_device *vndev,
 
 	rc = virtqueue_buffer_enqueue(rxq->vq, netbuf, sg, 0,
 				      sg->sg_nseg);
+	if (likely(rc >= 0))
+		rxq->nb_inuse = rxq->nb_desc - rc;
 	return rc;
 }
 
@@ -594,8 +601,12 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 	if (ret < 0) {
 		uk_pr_debug("No data available in the queue\n");
 		*netbuf = NULL;
-		return rxq->nb_desc;
+		/* The ring is not necessarily full: an earlier fill-up may
+		 * have run out of memory. The caller has to try it again
+		 */
+		return rxq->nb_inuse;
 	}
+	rxq->nb_inuse = ret;
 	if (unlikely((len < (__u32)virtio_net_hdr_size(vndev) +
 			    UK_ETH_HDR_UNTAGGED_LEN) ||
 		     (!(vndev->vdev->features &
@@ -653,8 +664,9 @@ static int virtio_netdev_rxq_dequeue(struct virtio_net_device *vndev,
 		if (unlikely(ret < 0)) {
 			uk_pr_err("mergeable buffer indicated more buffers\n");
 			*netbuf = NULL;
-			return rxq->nb_desc;
+			return rxq->nb_inuse;
 		}
+		rxq->nb_inuse = ret;
 		UK_ASSERT(len <= chain->buflen);
 		chain->len = len;
 		uk_netbuf_append(buf, chain);
