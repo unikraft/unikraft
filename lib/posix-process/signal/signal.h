@@ -209,7 +209,6 @@ struct uk_signal_tdesc {
 	uk_sigset_t sigwait_set;
 	struct uk_signal_queue sigqueue;
 	struct uk_semaphore deliver_semaphore;
-	struct uk_semaphore pending_semaphore;
 };
 
 /* System error descriptor passed to handler */
@@ -291,6 +290,16 @@ void pprocess_signal_action_take(struct posix_process *proc, int signum,
  */
 void pprocess_signal_wait(struct posix_thread *thread);
 
+/* Wait for a signal of the set until the monotonic clock has reached the
+ * deadline, or without a limit with __NSEC_MAX. Returns zero and the signal,
+ * which the caller frees, -EAGAIN at the deadline, or -EINTR if a signal
+ * outside of the set is delivered to the thread, the current one, when it
+ * returns from its system call.
+ */
+int pprocess_signal_wait_set(struct posix_thread *thread,
+			     const uk_sigset_t *set, __nsec deadline,
+			     struct uk_signal **sig);
+
 /* Restore the mask that rt_sigsuspend() has replaced */
 void pprocess_signal_restore_mask(struct posix_thread *thread);
 
@@ -300,9 +309,6 @@ void pprocess_signal_restore_mask(struct posix_thread *thread);
  * the queue.
  */
 void pprocess_signal_clear_pending(struct posix_process *proc, int signum);
-
-/* Get next pending signal of a given thread */
-struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread);
 
 /* Signal a process (abstraction for kill / sigqueueinfo) */
 int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo);

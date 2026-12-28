@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <uk/alloc.h>
+#include <uk/plat/time.h>
 #include <uk/process.h>
 #include <uk/refcount.h>
 #include <uk/semaphore.h>
@@ -69,7 +70,8 @@ static struct uk_signal *signal_dequeue_locked(struct posix_process *proc,
 static bool signal_waits_for(struct posix_thread *thread, int signum)
 {
 	return thread->state == POSIX_THREAD_BLOCKED_SIGNAL &&
-	       pprocess_signal_is_deliverable(thread, signum);
+	       (uk_sigismember(&thread->signal->sigwait_set, signum) ||
+		pprocess_signal_is_deliverable(thread, signum));
 }
 
 /* The thread that waits for a signal sent to the process or to a thread */
@@ -157,6 +159,63 @@ void pprocess_signal_wait(struct posix_thread *thread)
 	pprocess_lock_release(flags);
 }
 
+/* Take the pending signal of a set with the lowest number */
+static struct uk_signal *signal_take_locked(struct posix_thread *thread,
+					    const uk_sigset_t *set)
+{
+	struct uk_signal *sig;
+	int signum;
+
+	pprocess_signal_foreach(signum) {
+		if (!uk_sigismember(set, signum))
+			continue;
+		sig = signal_dequeue_locked(thread->process, thread, signum);
+		if (!sig)
+			sig = signal_dequeue_locked(thread->process, NULL,
+						    signum);
+		if (sig)
+			return sig;
+	}
+	return NULL;
+}
+
+int pprocess_signal_wait_set(struct posix_thread *thread,
+			     const uk_sigset_t *set, __nsec deadline,
+			     struct uk_signal **sig)
+{
+	struct uk_semaphore *sem = &thread->signal->deliver_semaphore;
+	unsigned long flags;
+	__nsec now;
+	int rc = 0;
+
+	flags = pprocess_lock_acquire();
+	uk_sigcopyset(&thread->signal->sigwait_set, set);
+	while (!(*sig = signal_take_locked(thread, set))) {
+		now = ukplat_monotonic_clock();
+		if (now >= deadline) {
+			rc = -EAGAIN;
+			break;
+		}
+		/* Other signals end the wait unless they are masked */
+		if (signal_claim_locked(thread)) {
+			rc = -EINTR;
+			break;
+		}
+
+		thread->state = POSIX_THREAD_BLOCKED_SIGNAL;
+		pprocess_lock_release(flags);
+		if (deadline == __NSEC_MAX)
+			uk_semaphore_down(sem);
+		else
+			uk_semaphore_down_to(sem, deadline - now);
+		flags = pprocess_lock_acquire();
+		thread->state = POSIX_THREAD_RUNNING;
+	}
+	uk_sigemptyset(&thread->signal->sigwait_set);
+	pprocess_lock_release(flags);
+	return rc;
+}
+
 struct uk_signal *pprocess_signal_dequeue(struct posix_process *proc,
 					  struct posix_thread *thread,
 					  int signum)
@@ -168,27 +227,6 @@ struct uk_signal *pprocess_signal_dequeue(struct posix_process *proc,
 	sig = signal_dequeue_locked(proc, thread, signum);
 	pprocess_lock_release(flags);
 	return sig;
-}
-
-struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread)
-{
-	struct posix_process *pproc;
-	struct uk_signal *sig;
-	int signum;
-
-	pproc = pthread->process;
-	UK_ASSERT(pproc);
-
-	pprocess_signal_foreach(signum) {
-		if (!pprocess_signal_is_deliverable(pthread, signum))
-			continue;
-
-		sig = pprocess_signal_dequeue(pproc, pthread, signum);
-		if (sig)
-			return sig;
-	}
-
-	return NULL;
 }
 
 static void signal_clear_pending_locked(struct posix_process *proc, int signum,
@@ -690,12 +728,12 @@ int pprocess_signal_tdesc_init(struct posix_thread *thread)
 	uk_sigemptyset(&td->mask);
 	uk_sigemptyset(&td->saved_mask);
 	td->restore_mask = false;
+	uk_sigemptyset(&td->sigwait_set);
 	uk_sigemptyset(&td->sigqueue.pending);
 
 	pprocess_signal_foreach(signum)
 		UK_INIT_LIST_HEAD(&td->sigqueue.list_head[signum]);
 
-	uk_semaphore_init(&thread->signal->pending_semaphore, 0);
 	uk_semaphore_init(&thread->signal->deliver_semaphore, 0);
 
 	return 0;
