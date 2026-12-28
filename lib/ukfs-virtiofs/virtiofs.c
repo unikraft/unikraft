@@ -279,7 +279,7 @@ void virtiofs_node_forget(struct viofs_node *n)
 {
 	int r;
 
-	r = virtiofs_fuse_forget(&n->dev->fdev, n->inode, 1);
+	r = virtiofs_fuse_forget(&n->dev->fdev, n->inode, n->nlookup);
 	UK_ASSERT(r <= 0);
 	if (unlikely(r))
 		/* We cannot fail; log error */
@@ -1046,6 +1046,9 @@ struct viofs_node *virtiofs_newnode(struct fuse_entry_out *out,
 	return newnode;
 }
 
+/* Return the node for a FUSE entry reply. The lookup reference that the device
+ * has added with the reply goes to the node, or is given back on error.
+ */
 static
 struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 				    struct viofs_node *parent)
@@ -1068,6 +1071,7 @@ struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 			}
 			/* Existing node; update attr after unlock */
 			update_attr = true;
+			newnode->nlookup++;
 		} else {
 			newnode = virtiofs_newnode(out, parent);
 			if (!PTRISERR(newnode)) {
@@ -1085,6 +1089,8 @@ struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 	}
 	if (update_attr)
 		newnode->attr = out->attr;
+	if (unlikely(PTRISERR(newnode)))
+		virtiofs_fuse_forget(&dev->fdev, out->nodeid, 1);
 	return newnode;
 }
 
@@ -1127,10 +1133,8 @@ int virtiofs_live_fs_lookup(struct viofs_node *n,
 		return r;
 
 	newnode = virtiofs_getnode(&out, n);
-	if (unlikely(PTRISERR(newnode))) {
-		r = PTR2ERR(newnode);
-		goto out_noderr;
-	}
+	if (unlikely(PTRISERR(newnode)))
+		return PTR2ERR(newnode);
 
 	switch (virtiofs_node_fmode(newnode)) {
 	case S_IFLNK:
@@ -1145,16 +1149,11 @@ int virtiofs_live_fs_lookup(struct viofs_node *n,
 		*nout = cur;
 		return UKFS_STOP_NOD;
 	default:
-		/* Unknown file type; forget & report not found */
+		/* Unknown file type; release & report not found */
 		/* TODO: handle special files */
 		virtiofs_live_release(newnode);
-		r = -ENOENT;
-		break;
+		return -ENOENT;
 	}
-
-out_noderr:
-	virtiofs_fuse_forget(&n->dev->fdev, out.nodeid, 1);
-	return r;
 }
 
 /* A dirent64 with its terminating NUL must not be larger than the FUSE dirent

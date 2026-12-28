@@ -26,6 +26,7 @@ struct viofs_dev;
 
 struct viofs_node {
 	uint64_t inode;
+	uint64_t nlookup; /* Lookup references on the device; see dev->maplk */
 	uint64_t fh;
 	UK_RB_ENTRY(viofs_node) rb_entry; /* Link in inode mapping */
 	struct viofs_dev *dev;
@@ -44,6 +45,7 @@ void virtiofs_init_node(struct viofs_node *n, struct viofs_dev *dev,
 			uint64_t inode, struct viofs_node *parent)
 {
 	n->inode = inode;
+	n->nlookup = 1;
 	n->dev = dev;
 	n->parent = parent;
 	n->flags = 0;
