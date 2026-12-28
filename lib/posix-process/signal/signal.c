@@ -25,21 +25,14 @@
  */
 #define signal_check_perm(_target_process) true
 
-/* Caller holds pprocess_lock. A standard signal may already be queued. */
-static int signal_enqueue_locked(struct posix_process *proc,
-				 struct posix_thread *thread,
-				 struct uk_signal *sig)
+static void signal_queue_locked(struct posix_process *proc,
+				struct posix_thread *thread,
+				struct uk_signal *sig)
 {
 	struct uk_signal_queue *queue;
 	int signum = sig->siginfo.si_signo;
 
-	if (unlikely(proc->signal->queued_count >= proc->signal->queued_max))
-		return -EAGAIN;
-
 	queue = thread ? &thread->signal->sigqueue : &proc->signal->sigqueue;
-	if (signum < SIGRTMIN && IS_PENDING(*queue, signum))
-		return 0;
-
 	uk_list_add_tail(&sig->list_head, &queue->list_head[signum]);
 	__atomic_fetch_or(&queue->pending, 1UL << (signum - 1),
 			  __ATOMIC_RELEASE);
@@ -50,7 +43,6 @@ static int signal_enqueue_locked(struct posix_process *proc,
 				  1UL << (SIGKILL - 1), __ATOMIC_RELEASE);
 
 	proc->signal->queued_count++;
-	return 1;
 }
 
 static struct uk_signal *signal_dequeue_locked(struct posix_process *proc,
@@ -72,6 +64,97 @@ static struct uk_signal *signal_dequeue_locked(struct posix_process *proc,
 				   __ATOMIC_RELEASE);
 	proc->signal->queued_count--;
 	return sig;
+}
+
+static bool signal_waits_for(struct posix_thread *thread, int signum)
+{
+	return thread->state == POSIX_THREAD_BLOCKED_SIGNAL &&
+	       pprocess_signal_is_deliverable(thread, signum);
+}
+
+/* The thread that waits for a signal sent to the process or to a thread */
+static struct posix_thread *signal_find_waiter(struct posix_process *proc,
+					       struct posix_thread *thread,
+					       int signum)
+{
+	struct posix_thread *next;
+
+	if (thread)
+		return signal_waits_for(thread, signum) ? thread : NULL;
+
+	uk_pprocess_foreach_pthread(proc, thread, next)
+		if (signal_waits_for(thread, signum))
+			return thread;
+	return NULL;
+}
+
+/* Caller holds pprocess_lock. A standard signal may already be queued. */
+static int signal_enqueue_locked(struct posix_process *proc,
+				 struct posix_thread *thread,
+				 struct uk_signal *sig)
+{
+	struct uk_signal_queue *queue;
+	struct posix_thread *waiter;
+	int signum = sig->siginfo.si_signo;
+
+	if (unlikely(proc->signal->queued_count >= proc->signal->queued_max))
+		return -EAGAIN;
+
+	/* The signal goes to the thread that waits for it. No other thread
+	 * can take it until that thread runs.
+	 */
+	waiter = signal_find_waiter(proc, thread, signum);
+	if (waiter)
+		thread = waiter;
+
+	queue = thread ? &thread->signal->sigqueue : &proc->signal->sigqueue;
+	if (signum < SIGRTMIN && IS_PENDING(*queue, signum))
+		return 0;
+
+	signal_queue_locked(proc, thread, sig);
+	if (waiter) {
+		waiter->state = POSIX_THREAD_RUNNING;
+		uk_semaphore_up(&waiter->signal->deliver_semaphore);
+	}
+	return 1;
+}
+
+/* Check for a signal that ends the wait of a thread. A signal that is
+ * pending for the process moves to the thread, see signal_enqueue_locked().
+ */
+static bool signal_claim_locked(struct posix_thread *thread)
+{
+	struct posix_process *proc = thread->process;
+	struct uk_signal *sig;
+	int signum;
+
+	pprocess_signal_foreach(signum) {
+		if (!pprocess_signal_is_deliverable(thread, signum))
+			continue;
+		if (IS_PENDING(thread->signal->sigqueue, signum))
+			return true;
+		if (!IS_PENDING(proc->signal->sigqueue, signum))
+			continue;
+		sig = signal_dequeue_locked(proc, NULL, signum);
+		if (sig)
+			signal_queue_locked(proc, thread, sig);
+		return true;
+	}
+	return false;
+}
+
+void pprocess_signal_wait(struct posix_thread *thread)
+{
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	while (!signal_claim_locked(thread)) {
+		thread->state = POSIX_THREAD_BLOCKED_SIGNAL;
+		pprocess_lock_release(flags);
+		uk_semaphore_down(&thread->signal->deliver_semaphore);
+		flags = pprocess_lock_acquire();
+	}
+	pprocess_lock_release(flags);
 }
 
 struct uk_signal *pprocess_signal_dequeue(struct posix_process *proc,
@@ -264,16 +347,6 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	return pprocess_signal_send_finish(proc, sig, signum, rc);
 }
 
-static void signal_wake_waiters_locked(struct posix_process *proc)
-{
-	struct posix_thread *thread, *threadn;
-
-	uk_pprocess_foreach_pthread(proc, thread, threadn) {
-		if (thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-			uk_semaphore_up(&thread->signal->deliver_semaphore);
-	}
-}
-
 static bool signal_is_unsupported(int signum)
 {
 	if (likely(signum != SIGSTOP && signum != SIGCONT))
@@ -315,8 +388,6 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo)
 		rc = -ESRCH;
 	} else if (!pprocess_signal_should_drop(proc, signum)) {
 		rc = pprocess_signal_send_locked(proc, NULL, sig);
-		if (rc >= 0)
-			signal_wake_waiters_locked(proc);
 	}
 	pprocess_lock_release(flags);
 	rc = pprocess_signal_send_finish(proc, sig, signum, rc);
@@ -434,8 +505,6 @@ int pprocess_signal_group_do(pid_t pgid, int signum)
 		} else if (signal_is_queued_for(proc, signum)) {
 			err = pprocess_signal_send_locked(proc, NULL,
 							  recipient->sig);
-			if (err >= 0)
-				signal_wake_waiters_locked(proc);
 			recipient->proc = proc;
 			recipient->rc = err;
 			recipient++;
@@ -480,8 +549,6 @@ int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
 	} else if (signum) {
 		proc = thread->process;
 		rc = pprocess_signal_send_locked(proc, thread, sig);
-		if (rc >= 0 && thread->state == POSIX_THREAD_BLOCKED_SIGNAL)
-			uk_semaphore_up(&thread->signal->deliver_semaphore);
 	}
 	pprocess_lock_release(flags);
 	return pprocess_signal_send_finish(proc, sig, signum, rc);

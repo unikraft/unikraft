@@ -378,11 +378,13 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGSTOP));
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGCONT));
 
-	/* Deliver all pending signals of this process & thread */
-	deliver_pending_proc(pproc, execenv);
-	if (pthread->state == POSIX_THREAD_RUNNING ||
-	    pthread->state == POSIX_THREAD_BLOCKED_SIGNAL)
+	/* Deliver all pending signals of this process & thread. The thread
+	 * goes first: a signal it has waited for is older than the ones that
+	 * were sent to the process since then.
+	 */
+	if (pthread->state == POSIX_THREAD_RUNNING)
 		deliver_pending_thread(pthread, execenv);
+	deliver_pending_proc(pproc, execenv);
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));

@@ -280,6 +280,11 @@ void pprocess_signal_action_set(struct posix_process *proc, int signum,
 void pprocess_signal_action_take(struct posix_process *proc, int signum,
 				 struct kern_sigaction *act);
 
+/* Wait for a signal that is delivered to the thread, the current one, when it
+ * returns from its system call.
+ */
+void pprocess_signal_wait(struct posix_thread *thread);
+
 /* Clear pending signal(s) from process. If the signum corresponds to
  * an std-signal, it clears that an signal from pending. Otherwise,
  * if signum corresponding an rt-signal it clears all instances from

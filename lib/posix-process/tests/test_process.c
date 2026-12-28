@@ -352,6 +352,7 @@ UK_TESTCASE(posix_process, coalesce_standard_signal)
 	struct posix_process process = { ._a = &probe.allocator };
 	int rc;
 
+	UK_INIT_LIST_HEAD(&process.threads);
 	uk_refcount_init(&process.refs, 1);
 	rc = pprocess_signal_pdesc_alloc(&process);
 	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
