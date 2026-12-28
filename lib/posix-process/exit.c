@@ -5,6 +5,7 @@
  */
 
 #include <errno.h>
+#include <signal.h> /* SIGCHLD */
 #include <sys/types.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -34,34 +35,6 @@ int pprocess_exit_status = PPROCESS_EXIT_STATUS_UNSET;
 #define PP2PT_EXIT_STATE(_pp_state)					\
 	((_pp_state) == POSIX_PROCESS_EXITED ? POSIX_THREAD_EXITED :	\
 					      POSIX_THREAD_KILLED)
-
-static void pprocess_reparent_children(struct posix_process *pprocess)
-{
-	struct posix_process *pchild, *pchildn;
-	struct posix_process *pprocess_init;
-	unsigned long pflags;
-
-	pprocess_init = pid2pprocess(UK_PID_INIT);
-
-	pflags = pprocess_lock_acquire();
-	uk_list_for_each_entry_safe(pchild, pchildn, &pprocess->children,
-				    child_list_entry) {
-		uk_list_del_init(&pchild->child_list_entry);
-		if (pprocess_init && pprocess != pprocess_init) {
-			pchild->parent = pprocess_init;
-			uk_list_add(&pchild->child_list_entry,
-				    &pprocess_init->children);
-			uk_pr_debug("Process PID %d re-assigned to PID %d\n",
-				    pchild->pid, pchild->parent->pid);
-		} else {
-			/* There is no parent, disconnect */
-			pchild->parent = NULL;
-			uk_pr_debug("Process PID %d loses its parent\n",
-				    pchild->pid);
-		}
-	}
-	pprocess_lock_release(pflags);
-}
 
 /* Notification of a parent about the exit of one of its children */
 struct pprocess_exit_notice {
@@ -153,6 +126,61 @@ static void pprocess_notify_parent_finish(struct pprocess_exit_notice *notice
 		uk_pr_err("pid %d: Could not signal parent (%d)\n",
 			  notice->pid, rc);
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+}
+
+/* Hand the children over to init. Children that have already exited are now
+ * collected there, so init has to learn about them.
+ */
+static void pprocess_reparent_children(struct posix_process *pprocess)
+{
+	struct posix_process *pchild, *pchildn;
+	struct posix_process *pprocess_init;
+	struct posix_process *exited;
+	struct pprocess_exit_notice notice;
+	unsigned long pflags;
+	bool autoreap;
+
+	do {
+		exited = NULL;
+		autoreap = false;
+		pprocess_notify_parent_prepare(&notice);
+
+		pflags = pprocess_lock_acquire();
+		pprocess_init = pid2pprocess(UK_PID_INIT);
+		uk_list_for_each_entry_safe(pchild, pchildn,
+					    &pprocess->children,
+					    child_list_entry) {
+			uk_list_del_init(&pchild->child_list_entry);
+			if (!pprocess_init || pprocess == pprocess_init) {
+				/* There is no parent, disconnect */
+				pchild->parent = NULL;
+				uk_pr_debug("Process PID %d loses its parent\n",
+					    pchild->pid);
+				continue;
+			}
+
+			pchild->parent = pprocess_init;
+			pchild->exit_signal = SIGCHLD;
+			uk_list_add(&pchild->child_list_entry,
+				    &pprocess_init->children);
+			uk_pr_debug("Process PID %d re-assigned to PID %d\n",
+				    pchild->pid, pchild->parent->pid);
+
+			if (pchild->state == POSIX_PROCESS_EXITED ||
+			    pchild->state == POSIX_PROCESS_KILLED) {
+				exited = pchild;
+				break;
+			}
+		}
+		if (exited)
+			autoreap = pprocess_notify_parent_locked(exited,
+								 &notice);
+		pprocess_lock_release(pflags);
+
+		pprocess_notify_parent_finish(&notice);
+		if (autoreap)
+			pprocess_release(exited);
+	} while (exited);
 }
 
 /* Make the exit status visible to the parent. This is the last step of an
