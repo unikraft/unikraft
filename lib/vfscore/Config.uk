@@ -805,4 +805,8 @@ config LIBVFSCORE_AUTOUNMOUNT
 	bool "Unmount volumes during shutdown"
 	help
 		Automatically unmounts volumes during shutdown.
+
+config LIBVFSCORE_TEST
+	bool "Enable unit tests"
+	select LIBUKTEST
 endif

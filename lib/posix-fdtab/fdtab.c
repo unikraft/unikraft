@@ -138,14 +138,17 @@ static inline void file_acq(void *p, int flags __maybe_unused)
 		uk_ofile_acquire((struct uk_ofile *)p);
 }
 
-static inline void file_rel(void *p, int flags __maybe_unused)
+static inline int file_rel(void *p, int flags __maybe_unused)
 {
 #if CONFIG_LIBVFSCORE
-	if (flags & UK_FDTAB_VFSCORE)
-		fdrop((struct vfscore_file *)p);
-	else
+	if (flags & UK_FDTAB_VFSCORE) {
+		int rc = fdrop((struct vfscore_file *)p);
+
+		return rc < 0 ? rc : 0;
+	}
 #endif /* CONFIG_LIBVFSCORE */
-		uk_ofile_release((struct uk_ofile *)p);
+	uk_ofile_release((struct uk_ofile *)p);
+	return 0;
 }
 
 /* Ops */
@@ -545,8 +548,7 @@ int uk_sys_close(int fd)
 	if (!p)
 		return -EBADF;
 	v = fdtab_decode(p);
-	file_rel(v.p, v.flags);
-	return 0;
+	return file_rel(v.p, v.flags);
 }
 
 int uk_sys_dup3(int oldfd, int newfd, int flags)
