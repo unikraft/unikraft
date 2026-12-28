@@ -260,6 +260,32 @@ int virtiofs_prep_sglist(struct uk_sglist *sg,
 }
 
 /**
+ * Send the request in `sg` on `vq` and wait for the reply.
+ *
+ * @return Length of the reply, or a negative error code
+ */
+static
+__ssz virtiofs_submit(struct virtqueue *vq, struct uk_sglist *sg,
+		      __u16 in_segs, __u16 out_segs)
+{
+	struct uk_thread *const current = uk_thread_current();
+	struct virtiofs_thread_cookie cookie = { .thread = current };
+	int r;
+
+	/* Enqueue request */
+	r = virtqueue_buffer_enqueue(vq, &cookie, sg, in_segs, out_segs);
+	if (unlikely(r < 0))
+		return r;
+	/* Notify the host & block until awoken by request completion */
+	uk_thread_block_until(current, 0);
+	virtqueue_host_notify(vq);
+	uk_sched_yield();
+
+	/* Awoken, request complete; cookie has length of reply from device */
+	return cookie.rlen;
+}
+
+/**
  * Perform a synchronous request on `vq`, as described by iovecs[num_iovec].
  */
 static
@@ -267,8 +293,6 @@ __ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
 			      const struct uk_virtiofs_iovecs *iovecs,
 			      __sz num_iovec, __sz in_iovcnt, __sz out_iovcnt)
 {
-	struct uk_thread *const current = uk_thread_current();
-	struct virtiofs_thread_cookie cookie = { .thread = current };
 	struct uk_sglist sg;
 	struct uk_sglist sg_out;
 	__u16 nseg;
@@ -337,17 +361,7 @@ __ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
 
 	sg.sg_nseg += out_segs;
 
-	/* Enqueue request */
-	r = virtqueue_buffer_enqueue(vq, &cookie, &sg, in_segs, out_segs);
-	if (unlikely(r < 0))
-		return r;
-	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
-	virtqueue_host_notify(vq);
-	uk_sched_yield();
-
-	/* Awoken, request complete; cookie has length of reply from device */
-	return cookie.rlen;
+	return virtiofs_submit(vq, &sg, in_segs, out_segs);
 }
 
 /**
@@ -358,8 +372,6 @@ __ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
 			  const struct uk_virtiofs_iovec *iov,
 			  __u16 in_iovlen, __u16 out_iovlen)
 {
-	struct uk_thread *const current = uk_thread_current();
-	struct virtiofs_thread_cookie cookie = { .thread = current };
 	const __u16 iovlen = in_iovlen + out_iovlen;
 	const __u16 nseg = virtiofs_maxsegs(iov, iovlen, vqlen);
 	struct uk_sglist sg;
@@ -385,17 +397,7 @@ __ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
 
 	sg.sg_nseg += out_segs;
 
-	/* Enqueue request */
-	r = virtqueue_buffer_enqueue(vq, &cookie, &sg, in_segs, out_segs);
-	if (unlikely(r < 0))
-		return r;
-	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
-	virtqueue_host_notify(vq);
-	uk_sched_yield();
-
-	/* Awoken, request complete; cookie has length of reply from device */
-	return cookie.rlen;
+	return virtiofs_submit(vq, &sg, in_segs, out_segs);
 }
 
 /* Minimal stub for a fuse header, enough to check length & opcode */
