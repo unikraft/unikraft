@@ -92,8 +92,6 @@ int pci_generic_config_read(__u8 bus, __u8 devfn,
 {
 	void *addr;
 
-	/* add rmb before io read */
-	uk_arch_io_rmb();
 	addr = pci_ecam_map_bus(bus, devfn, where);
 	if (!addr) {
 		memset(val, 0xff, size);
@@ -109,6 +107,9 @@ int pci_generic_config_read(__u8 bus, __u8 devfn,
 	else
 		uk_pr_err("not support size pci config read\n");
 
+	/* Order the config read before subsequent accesses */
+	uk_arch_io_rmb();
+
 	return 0;
 }
 
@@ -121,6 +122,9 @@ int pci_generic_config_write(__u8 bus, __u8 devfn,
 	if (!addr)
 		return -1;
 
+	/* Make prior memory writes visible before the config write */
+	uk_arch_io_wmb();
+
 	if (size == 1)
 		uk_arch_arm64_ioreg_write8(addr, val);
 	else if (size == 2)
@@ -130,7 +134,7 @@ int pci_generic_config_write(__u8 bus, __u8 devfn,
 	else
 		uk_pr_err("not support size pci config write\n");
 
-	/* add wmb after io write */
+	/* Complete the config write before subsequent accesses */
 	uk_arch_io_wmb();
 
 	return 0;
