@@ -79,7 +79,8 @@ int uk_sys_nanosleep(const struct timespec *req, struct timespec *rem)
 	before = ukplat_monotonic_clock();
 
 #if CONFIG_HAVE_SCHED
-	uk_sched_thread_sleep(nsec);
+	uk_thread_block_interruptible_until(uk_thread_current(), before + nsec);
+	uk_sched_yield();
 #else
 	__spin_wait(nsec);
 #endif
@@ -88,6 +89,9 @@ int uk_sys_nanosleep(const struct timespec *req, struct timespec *rem)
 	diff = after - before;
 
 	if (diff < nsec) {
+#if CONFIG_HAVE_SCHED
+		uk_thread_clear_interrupted(uk_thread_current());
+#endif
 		if (rem) {
 			rem->tv_sec = ukarch_time_nsec_to_sec(nsec - diff);
 			rem->tv_nsec = ukarch_time_subsec(nsec - diff);
@@ -110,8 +114,10 @@ int usleep(useconds_t usec)
 
 	ts.tv_sec = (long int) (usec / 1000000);
 	ts.tv_nsec = (long int) ukarch_time_usec_to_nsec(usec % 1000000);
-	if (uk_sys_nanosleep(&ts, &ts))
+	if (uk_sys_nanosleep(&ts, &ts)) {
+		errno = EINTR;
 		return -1;
+	}
 
 	return 0;
 }
