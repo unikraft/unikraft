@@ -46,6 +46,30 @@ static void signal_queue_locked(struct posix_process *proc,
 	proc->signal->queued_count++;
 }
 
+static bool signal_is_pending_locked(struct posix_thread *thread)
+{
+	struct posix_process *proc = thread->process;
+	int signum;
+
+	pprocess_signal_foreach(signum)
+		if ((IS_PENDING(thread->signal->sigqueue, signum) ||
+		     IS_PENDING(proc->signal->sigqueue, signum)) &&
+		    pprocess_signal_is_deliverable(thread, signum))
+			return true;
+	return false;
+}
+
+/* A thread must not stay interrupted if another one has taken the signal */
+static void signal_update_interrupted_locked(struct posix_process *proc)
+{
+	struct posix_thread *thread, *next;
+
+	uk_pprocess_foreach_pthread(proc, thread, next)
+		if (uk_thread_is_interrupted(thread->thread) &&
+		    !signal_is_pending_locked(thread))
+			uk_thread_clear_interrupted(thread->thread);
+}
+
 static struct uk_signal *signal_dequeue_locked(struct posix_process *proc,
 					       struct posix_thread *thread,
 					       int signum)
@@ -60,10 +84,12 @@ static struct uk_signal *signal_dequeue_locked(struct posix_process *proc,
 		return NULL;
 
 	uk_list_del(&sig->list_head);
-	if (uk_list_empty(&queue->list_head[signum]))
+	proc->signal->queued_count--;
+	if (uk_list_empty(&queue->list_head[signum])) {
 		__atomic_fetch_and(&queue->pending, ~(1UL << (signum - 1)),
 				   __ATOMIC_RELEASE);
-	proc->signal->queued_count--;
+		signal_update_interrupted_locked(proc);
+	}
 	return sig;
 }
 
@@ -90,6 +116,39 @@ static struct posix_thread *signal_find_waiter(struct posix_process *proc,
 	return NULL;
 }
 
+/* The thread that is blocked by a system call that the signal interrupts. The
+ * list starts with the main thread, which is the first choice on Linux as well.
+ */
+static struct posix_thread *signal_find_blocked(struct posix_process *proc,
+						int signum)
+{
+	struct posix_thread *thread, *next;
+
+	uk_pprocess_foreach_pthread(proc, thread, next)
+		if (uk_thread_is_interruptible(thread->thread) &&
+		    pprocess_signal_is_deliverable(thread, signum))
+			return thread;
+	return NULL;
+}
+
+/* Interrupt a thread, or all threads of the process that can take the signal.
+ * The first one that returns from a system call gets it.
+ */
+static void signal_interrupt_locked(struct posix_process *proc,
+				    struct posix_thread *thread, int signum)
+{
+	struct posix_thread *next;
+
+	if (thread) {
+		if (pprocess_signal_is_deliverable(thread, signum))
+			uk_thread_interrupt(thread->thread);
+		return;
+	}
+	uk_pprocess_foreach_pthread(proc, thread, next)
+		if (pprocess_signal_is_deliverable(thread, signum))
+			uk_thread_interrupt(thread->thread);
+}
+
 /* Caller holds pprocess_lock. A standard signal may already be queued. */
 static int signal_enqueue_locked(struct posix_process *proc,
 				 struct posix_thread *thread,
@@ -103,11 +162,14 @@ static int signal_enqueue_locked(struct posix_process *proc,
 		return -EAGAIN;
 
 	/* The signal goes to the thread that waits for it. No other thread
-	 * can take it until that thread runs.
+	 * can take it until that thread runs. SIGKILL is for all threads, the
+	 * first one that runs terminates the process.
 	 */
 	waiter = signal_find_waiter(proc, thread, signum);
 	if (waiter)
 		thread = waiter;
+	else if (!thread && signum != SIGKILL)
+		thread = signal_find_blocked(proc, signum);
 
 	queue = thread ? &thread->signal->sigqueue : &proc->signal->sigqueue;
 	if (signum < SIGRTMIN && IS_PENDING(*queue, signum))
@@ -117,6 +179,8 @@ static int signal_enqueue_locked(struct posix_process *proc,
 	if (waiter) {
 		waiter->state = POSIX_THREAD_RUNNING;
 		uk_semaphore_up(&waiter->signal->deliver_semaphore);
+	} else {
+		signal_interrupt_locked(proc, thread, signum);
 	}
 	return 1;
 }
@@ -214,6 +278,29 @@ int pprocess_signal_wait_set(struct posix_thread *thread,
 	uk_sigemptyset(&thread->signal->sigwait_set);
 	pprocess_lock_release(flags);
 	return rc;
+}
+
+bool pprocess_signal_is_pending(struct posix_thread *thread)
+{
+	uk_sigset_t pending;
+	unsigned long flags;
+	bool found;
+
+	/* System calls return here, avoid the lock if there is no signal */
+	pending = __atomic_load_n(&thread->signal->sigqueue.pending,
+				  __ATOMIC_ACQUIRE) |
+		  __atomic_load_n(&thread->process->signal->sigqueue.pending,
+				  __ATOMIC_ACQUIRE);
+	if (likely(!(pending & ~thread->signal->mask) &&
+		   !uk_thread_is_interrupted(thread->thread)))
+		return false;
+
+	flags = pprocess_lock_acquire();
+	found = signal_is_pending_locked(thread);
+	if (!found)
+		uk_thread_clear_interrupted(thread->thread);
+	pprocess_lock_release(flags);
+	return found;
 }
 
 struct uk_signal *pprocess_signal_dequeue(struct posix_process *proc,

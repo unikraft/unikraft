@@ -300,6 +300,11 @@ int pprocess_signal_wait_set(struct posix_thread *thread,
 			     const uk_sigset_t *set, __nsec deadline,
 			     struct uk_signal **sig);
 
+/* Check if the thread, the current one, has to take a signal. If not, its next
+ * system call is not interrupted.
+ */
+bool pprocess_signal_is_pending(struct posix_thread *thread);
+
 /* Restore the mask that rt_sigsuspend() has replaced */
 void pprocess_signal_restore_mask(struct posix_thread *thread);
 
