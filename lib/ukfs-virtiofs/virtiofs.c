@@ -24,6 +24,7 @@
 #include <uk/fs/pathutil.h>
 #include <uk/fs/template/live.h>
 #include <uk/init.h>
+#include <uk/plat/time.h>
 #include <uk/sched.h>
 
 #include "virtiofs-base.h"
@@ -142,15 +143,15 @@ int virtiofs_node_fetchattr(struct viofs_node *n)
 				     op, &n->attr);
 }
 
-/* Convenience inline for FUSE_DESTROY that prints errors, but ignores them */
+/* Log FUSE_DESTROY errors for callers that cannot propagate them. */
 static inline
-void fuse_destroy(struct viofs_dev *d)
+int fuse_destroy(struct viofs_dev *d)
 {
 	int r = virtiofs_fuse_destroy(&d->fdev);
 
 	if (unlikely(r))
-		/* Cannot meaningfully fail; print error and continue */
 		uk_pr_err("DESTROY operation failed on dev %p: %d\n", d, r);
+	return r;
 }
 
 static
@@ -169,6 +170,8 @@ struct viofs_dev *virtiofs_dev_open(struct uk_virtiofs_dev *vd)
 	err = uk_virtiofs_dev_configure(vd);
 	if (unlikely(err))
 		goto err_free;
+	d->fdev.mount_deadline = ukplat_monotonic_clock() +
+				 ukarch_time_sec_to_nsec(10);
 	err = virtiofs_fuse_init(&d->fdev);
 	if (unlikely(err))
 		goto err_shutdown;
@@ -177,10 +180,12 @@ struct viofs_dev *virtiofs_dev_open(struct uk_virtiofs_dev *vd)
 	if (unlikely(err))
 		goto err_destroy;
 
+	d->fdev.mount_deadline = 0;
 	return d;
 
 err_destroy:
-	fuse_destroy(d);
+	if (fuse_destroy(d) == -ETIMEDOUT)
+		err = -ETIMEDOUT;
 err_shutdown:
 	uk_virtiofs_dev_shutdown(vd);
 err_free:

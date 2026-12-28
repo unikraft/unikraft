@@ -18,6 +18,8 @@
 
 struct virtiofs_fuse_dev {
 	struct uk_virtiofs_dev *dev;
+	/* Set while the file system is being mounted */
+	__nsec mount_deadline;
 	uint64_t unique;
 };
 
