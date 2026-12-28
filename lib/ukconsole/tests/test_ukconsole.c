@@ -5,6 +5,9 @@
  */
 
 #include <errno.h>
+#if CONFIG_LIBNOLIBC
+#include <stdio.h>
+#endif
 #include <string.h>
 
 #include <uk/arch/limits.h>
@@ -316,5 +319,69 @@ UK_TESTCASE(uk_console_testsuite, broadcasts_complete_vectors)
 	UK_TEST_EXPECT_SNUM_EQ(output.masked_calls, 2);
 	UK_TEST_EXPECT_BYTES_EQ(output.bytes, "ab\r\n", 4);
 }
+
+#if CONFIG_LIBNOLIBC
+struct stdio_console_trace {
+	char sequence[4];
+	unsigned int calls;
+};
+
+struct stdio_console {
+	struct uk_console dev;
+	struct stdio_console_trace *trace;
+	char id;
+};
+
+static __ssz stdio_console_write(struct uk_console *dev,
+				 const char *buf __unused, __sz len)
+{
+	struct stdio_console *test =
+		__containerof(dev, struct stdio_console, dev);
+	struct stdio_console_trace *trace = test->trace;
+
+	if (trace) {
+		if (trace->calls < sizeof(trace->sequence))
+			trace->sequence[trace->calls] = test->id;
+		trace->calls++;
+	}
+	return len;
+}
+
+static const struct uk_console_ops stdio_ops = {
+	.out = stdio_console_write,
+};
+
+UK_TESTCASE(uk_console_testsuite, writes_stdio_body_and_crlf_per_device)
+{
+	struct stdio_console first = { .id = 'a' };
+	struct stdio_console second = { .id = 'b' };
+	struct stdio_console_trace fputs_trace = { 0 };
+	struct stdio_console_trace puts_trace = { 0 };
+	int fputs_result, puts_result;
+
+	uk_console_init(&first.dev, "stdio-a", &stdio_ops,
+			UK_CONSOLE_FLAG_STDOUT, UK_CONSOLE_CLASS_NONE);
+	uk_console_init(&second.dev, "stdio-b", &stdio_ops,
+			UK_CONSOLE_FLAG_STDOUT, UK_CONSOLE_CLASS_NONE);
+	uk_console_register(&first.dev);
+	uk_console_register(&second.dev);
+
+	first.trace = &fputs_trace;
+	second.trace = &fputs_trace;
+	fputs_result = fputs("fputs console line\n", stdout);
+	first.trace = &puts_trace;
+	second.trace = &puts_trace;
+	puts_result = puts("puts console line");
+	uk_console_unregister(&second.dev);
+	uk_console_unregister(&first.dev);
+
+	UK_TEST_EXPECT_SNUM_GE(fputs_result, 0);
+	UK_TEST_EXPECT_SNUM_GE(puts_result, 0);
+	UK_TEST_EXPECT_SNUM_EQ(fputs_trace.calls, 4);
+	UK_TEST_EXPECT_BYTES_EQ(fputs_trace.sequence, "aabb", 4);
+	UK_TEST_EXPECT_SNUM_EQ(puts_trace.calls, 4);
+	UK_TEST_EXPECT_BYTES_EQ(puts_trace.sequence, "aabb", 4);
+}
+#endif /* CONFIG_LIBNOLIBC */
 
 uk_testsuite_register(uk_console_testsuite, NULL);
