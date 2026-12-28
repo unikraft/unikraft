@@ -45,6 +45,9 @@ extern "C" {
 
 struct uk_sched;
 struct uk_thread;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+struct uk_vas;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
@@ -64,6 +67,11 @@ struct uk_thread {
 	uint32_t flags;
 	__snsec wakeup_time;
 	struct uk_sched *sched;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas;
+	struct uk_vas *vas_ref;
+	bool vas_releasing;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	struct uk_waitq_ticket wait_ticket;
 
 	struct {
@@ -174,12 +182,16 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
  */
 #define UK_THREADF_QUEUEABLE  (0x020)
 
+#if CONFIG_HAVE_SMP
+#define UK_THREADF_EXITING     (0x040)
+#define UK_THREADF_KILL_PENDING (0x080)
+#endif
+
 #define uk_thread_is_exited(t)   ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t) (!uk_thread_is_exited(t) \
 				  && ((t)->flags & UK_THREADF_RUNNABLE))
-#define uk_thread_is_blocked(t)  ((t)->flags &				\
-				  (UK_THREADF_EXITED | UK_THREADF_RUNNABLE) == \
-				  0x0)
+#define uk_thread_is_blocked(t) \
+	(((t)->flags & (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) == 0x0)
 #define uk_thread_is_queueable(t) ((t)->flags & UK_THREADF_QUEUEABLE)
 
 #define uk_thread_set_runnable(t) \
@@ -666,6 +678,16 @@ struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
 				       uk_thread_dtor_t dtor);
 
 void uk_thread_release(struct uk_thread *t);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * Bind a current or unpublished thread to a VAS. NULL selects the kernel VAS.
+ * The caller keeps a borrowed VAS live until the thread leaves it. A binding
+ * retains an owned VAS through thread release. The caller serializes binding
+ * and publication. Replacing an owned binding or switching the current VAS
+ * requires interrupts enabled and no caller-held locks.
+ */
+int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 void uk_thread_block_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);

@@ -149,24 +149,12 @@ ENTRY(lcpu_start16)
 	mov_start16	gdt32_ptr, %ax, 2
 	lgdt	(%eax)
 
-	/* ljmp encoding has 5 opcodes, thus 40 bits, which in our case
-	 * represent:
-	 * [39:31] = 0xea - the identifier opcode of ljmp itself
-	 * [31:15] = intersegment 2 byte immediate address to place into %eip
-	 * [15: 0] = value to be placed into code segment register
-	 * Thus, since we do not know the address of jump_to32 at runtime, we
-	 * will generate a reloc symbol to be resolved.
-	 * When we get to this point we would place into %eax the address
-	 * of jump_to32. For the ljmp to jump to this address we replace the
-	 * initial RELOC16(jump_to32) value with jump_to32 by patching at
-	 * runtime the [31:15] fields of ljmp - known to be at an offset
-	 * of -4 bytes ([15: 0] + [31:15]) from jump_to32, since this
-	 * address corresponds to the very next instruction in memory
-	 * after our ljmp.
+	/* Encode the far jump by hand: its offset gets relocated together with
+	 * the other start16 symbols.
 	 */
-	mov_start16	jump_to32, %ax, 2
-	movw	%ax, -4(%eax)
-	ljmp	$(gdt32_cs - gdt32), $START16_PLACEHOLDER
+	.byte	0xea
+	data_start16	short, jump_to32, 2
+	.word	(gdt32_cs - gdt32)
 
 .code32
 .globl jump_to32
@@ -285,15 +273,56 @@ END(lcpu_start32)
 .code64
 .section .text.boot.64
 ENTRY(lcpu_start64)
-	/* Request basic CPU features and APIC ID
-	 * TODO: This APIC ID is limited to 256. Better get from leaf 0x1f
+#if CONFIG_HAVE_SMP
+	/* Get the APIC ID of this CPU. Leaf 0xb returns all 32 bits. CPUs
+	 * without this leaf have an ID of 8 bits, see leaf 1.
 	 */
+	xorl	%eax, %eax
+	cpuid
+	cmpl	$0xb, %eax
+	jb	1f
+	movl	$0xb, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	movl	%edx, %r8d
+	testl	%ebx, %ebx
+	jnz	2f
+1:
 	movl	$1, %eax
 	cpuid
 	shrl	$24, %ebx
-
-	/* Use APIC_ID for indexing the cpu var array */
+	movl	%ebx, %r8d
+2:
+	/* APIC IDs can have gaps and any order. They are not an index into the
+	 * CPU variables. The boot CPU always has the index 0. It stores its ID,
+	 * because the list of the other CPUs is created with it.
+	 */
+	leaq	uk_pcpuvar_cpu_id(%rip), %r9
+	xorl	%ebx, %ebx
+	movl	$UK_ARCH_X86_64_APIC_MSR_BASE, %ecx
+	rdmsr
+	testl	$UK_ARCH_X86_64_APIC_BASE_BSP, %eax
+	jz	3f
 	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+	movq	%r8, (%rsp, %r9)
+	jmp	4f
+3:
+	/* The boot CPU has stored the IDs of the other CPUs */
+	incl	%ebx
+	cmpl	$CONFIG_UKPLAT_CPU_MAXCOUNT, %ebx
+	jae	fail_loop
+	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+	cmpq	%r8, (%rsp, %r9)
+	jne	3b
+4:
+#else /* !CONFIG_HAVE_SMP */
+	xorl	%ebx, %ebx
+	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+#endif /* !CONFIG_HAVE_SMP */
+
+	/* Request basic CPU features */
+	movl	$1, %eax
+	cpuid
 
 	/* Compute pointer into CPU variables array and store it in RBP
 	 * We do not use the frame pointer, yet
@@ -371,6 +400,41 @@ no_pku:
 no_avx512:
 #endif /* !__AVX512F__ */
 
+#if CONFIG_HAVE_SYSCALL || (CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING)
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+	/* The requested stack may only be mapped in the runtime table.
+	 * %rsp still holds the offset into the per-CPU section.
+	 */
+	leaq	.Lpaging_stack_end(%rip), %rax
+	addq	%rax, %rsp
+#else
+	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
+#endif
+	andq	$~0xf, %rsp
+	pushq	%rsi
+	subq	$0x8, %rsp
+
+#if CONFIG_HAVE_SYSCALL
+	call	ukplat_x86_64_syscall_init_cpu
+	testl	%eax, %eax
+	jnz	fail
+#endif /* CONFIG_HAVE_SYSCALL */
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+	/* Prepare local attributes before runtime can install page tables. */
+	xorl	%edi, %edi
+	call	uk_plat_native_paging_init_cpu
+	testl	%eax, %eax
+	jnz	fail
+
+	call	ukplat_x86_64_activate_boot_pt
+	testl	%eax, %eax
+	jnz	fail
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
+
+	addq	$0x8, %rsp
+	popq	%rsi
+#endif
+
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SARG_SYM), %rdi
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SENTRY_SYM), %rax
 	movq	UK_PCPUVAR_X86_64_GSREL(UK_LCPU_SSTACKP_SYM), %rsp
@@ -394,9 +458,17 @@ no_avx512:
 	 */
 	jmp	*%rax
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+.pushsection .uk_pcpuvar, "aw", @progbits
+	.balign	16
+	.zero	4096
+.Lpaging_stack_end:
+.popsection
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
+
 .pushsection .rodata
 lcpu_start64_fail_msg:
-.string "\nCRIT: Failed to boot on unsupported CPU: An extension is missing.\n"
+.string "\nCRIT: Failed to initialize x86 CPU.\n"
 .popsection
 
 fail:

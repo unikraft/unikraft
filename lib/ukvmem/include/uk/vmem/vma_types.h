@@ -72,6 +72,10 @@ static inline int uk_vma_reserve_ex(struct uk_vas *vas, __vaddr_t *vaddr,
  * contents is lost when the memory is unmapped. Demand paging is supported.
  */
 extern const struct uk_vma_ops uk_vma_anon_ops;
+#if CONFIG_LIBUKVMEM_ANON_COW
+extern const struct uk_vma_ops uk_vma_cow_anon_ops;
+extern const struct uk_vma_ops uk_vma_shared_anon_ops;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /**
  * Creates a new anonymous memory mapping. See uk_vma_map() for a description
