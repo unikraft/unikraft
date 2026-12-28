@@ -80,7 +80,7 @@ int uk_lcpu_init(struct uk_lcpu *this_lcpu)
 #endif /* CONFIG_HAVE_SMP */
 
 	/* Write back changes before marking CPU as online */
-	uk_arch_wmb();
+	uk_arch_smp_wmb();
 
 	/* Put the CPU in busy state. This will mark it as online. After this
 	 * point, functions may be queued to the CPU. However, IRQs are still
@@ -163,7 +163,7 @@ int uk_lcpu_fn_enqueue(struct uk_lcpu *lcpu, const struct uk_lcpu_func *fn)
 	/* Ensure everything is written back when we return and the arch
 	 * support code will raise the IRQ
 	 */
-	uk_arch_wmb();
+	uk_arch_io_wmb();
 
 	return 0;
 }
@@ -173,7 +173,7 @@ static void lcpu_fn_dequeue(struct uk_lcpu *this_lcpu, struct uk_lcpu_func *fn)
 	*fn = this_lcpu->fn;
 
 	/* Ensure that we have captured the whole function object */
-	uk_arch_rmb();
+	uk_arch_smp_rmb();
 
 	UK_ASSERT(fn->fn);
 
@@ -357,7 +357,7 @@ retry:
 		/* Ensure that the startup arguments have been written back
 		 * before issuing the startup call
 		 */
-		uk_arch_wmb();
+		uk_arch_io_wmb();
 
 		rc = pm_ops->start(lcpuidx[i]);
 		if (unlikely(rc)) {

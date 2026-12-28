@@ -125,7 +125,7 @@ static void p9front_recv(struct p9front_dev_ring *ring)
 	while (1) {
 		cons = ring->intf->in_cons;
 		prod = ring->intf->in_prod;
-		xen_rmb();
+		uk_arch_smp_rmb();
 
 		if (xen_9pfs_queued(prod, cons, ring_size) < sizeof(hdr)) {
 #if CONFIG_LIBUKSCHED

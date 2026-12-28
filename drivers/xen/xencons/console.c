@@ -135,7 +135,7 @@ retry:
 	prod = console_ring->out_prod;
 
 	/* make sure we have cons & prod before touching the ring */
-	uk_arch_mb();
+	uk_arch_smp_mb();
 	UK_BUGON((prod - cons) > sizeof(console_ring->out));
 
 	while ((sent < len) && ((prod - cons) < sizeof(console_ring->out))) {
@@ -154,7 +154,7 @@ retry:
 		sent++;
 	}
 	/* ensure characters are written before increasing out_prod */
-	uk_arch_wmb();
+	uk_arch_smp_wmb();
 	console_ring->out_prod = prod;
 
 	/* Is the console fully initialized?
@@ -195,7 +195,7 @@ static int hv_console_input(char *str, unsigned int maxlen)
 	cons = console_ring->in_cons;
 	prod = console_ring->in_prod;
 	/* make sure in_cons, in_prod are read before enqueuing */
-	uk_arch_rmb();
+	uk_arch_smp_rmb();
 	UK_BUGON((prod - cons) > sizeof(console_ring->in));
 
 	while (cons != prod && maxlen > 0) {
@@ -206,7 +206,7 @@ static int hv_console_input(char *str, unsigned int maxlen)
 		maxlen--;
 	}
 
-	uk_arch_wmb(); /* ensure finished operation before updating in_cons */
+	uk_arch_smp_mb(); /* ensure finished reads before updating in_cons */
 	console_ring->in_cons = cons;
 
 	return read;

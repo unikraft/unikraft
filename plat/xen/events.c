@@ -137,7 +137,7 @@ evtchn_port_t bind_evtchn(evtchn_port_t port, evtchn_handler_t handler,
 			   port);
 
 	ev_actions[port].data = data;
-	uk_arch_wmb();
+	uk_arch_smp_wmb();
 	ev_actions[port].handler = handler;
 	__uk_set_bit(port, bound_ports);
 
@@ -155,7 +155,7 @@ void unbind_evtchn(evtchn_port_t port)
 	clear_evtchn(port);
 
 	ev_actions[port].handler = default_handler;
-	uk_arch_wmb();
+	uk_arch_smp_wmb();
 	ev_actions[port].data = NULL;
 	__uk_clear_bit(port, bound_ports);
 

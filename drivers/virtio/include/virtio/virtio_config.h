@@ -148,10 +148,6 @@ void virtio_mmio_cread_bytes(const void *addr, const __u8 offset,
 }
 #else  /* !CONFIG_ARCH_X86_64 */
 
-/* IO barriers */
-#define __iormb()		uk_arch_rmb()
-#define __iowmb()		uk_arch_wmb()
-
 #define virtio_mmio_cwrite_bytes	virtio_cwrite_bytes
 #define virtio_mmio_cread_bytes		virtio_cread_bytes
 
@@ -165,7 +161,7 @@ static inline void virtio_cwrite_bytes(const void *addr, const __u8 offset,
 	count  = len / type_len;
 	for (i = 0; i < count; i++) {
 		io_addr = (void *)addr + offset + (i * type_len);
-		__iowmb();
+		uk_arch_io_wmb();
 		switch (type_len) {
 		case 1:
 			uk_arch_arm64_ioreg_write8(io_addr, ((__u8 *)buf)[i * type_len]);
@@ -205,7 +201,7 @@ static inline void virtio_cread_bytes(const void *addr, const __u8 offset,
 		default:
 			UK_CRASH("Unsupported virtio read operation\n");
 		}
-		__iormb();
+		uk_arch_io_rmb();
 	}
 }
 

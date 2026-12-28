@@ -93,7 +93,7 @@ uk_ring_enqueue(struct uk_ring *br, void *buf)
 		cons_tail = br->br_cons_tail;
 
 		if (prod_next == cons_tail) {
-			uk_arch_rmb();
+			uk_arch_smp_rmb();
 			if (prod_head == br->br_prod_head && cons_tail == br->br_cons_tail) {
 				br->br_drops++;
 				critical_exit();
