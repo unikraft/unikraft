@@ -346,19 +346,24 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	struct ukarch_execenv *execenv;
 	struct posix_thread *pthread;
 	struct posix_process *pproc;
+	uk_sigset_t saved_mask;
+	bool restore_mask;
 
 	UK_ASSERT(exit_ctx);
 
 	execenv = exit_ctx->execenv;
+	pthread = uk_pthread_current();
 
 	/* FIXME: This can go away once we eliminate the last syscall made
 	 *        by kernel context and pass execenv to syscalls in native
 	 *        mode.
 	 */
-	if (!execenv)
+	if (!execenv) {
+		if (pthread)
+			pprocess_signal_restore_mask(pthread);
 		return;
+	}
 
-	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
 	pproc = uk_pprocess_current();
@@ -378,6 +383,13 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGSTOP));
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGCONT));
 
+	/* rt_sigsuspend(): The handler runs with the mask of the caller. The
+	 * system calls of the handler must not restore the original one.
+	 */
+	restore_mask = pthread->signal->restore_mask;
+	saved_mask = pthread->signal->saved_mask;
+	pthread->signal->restore_mask = false;
+
 	/* Deliver all pending signals of this process & thread. The thread
 	 * goes first: a signal it has waited for is older than the ones that
 	 * were sent to the process since then.
@@ -385,6 +397,9 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	if (pthread->state == POSIX_THREAD_RUNNING)
 		deliver_pending_thread(pthread, execenv);
 	deliver_pending_proc(pproc, execenv);
+
+	if (restore_mask)
+		pthread->signal->mask = saved_mask;
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));

@@ -347,6 +347,14 @@ int pprocess_signal_send(struct posix_process *proc, int signum,
 	return pprocess_signal_send_finish(proc, sig, signum, rc);
 }
 
+void pprocess_signal_restore_mask(struct posix_thread *thread)
+{
+	if (!thread->signal->restore_mask)
+		return;
+	thread->signal->mask = thread->signal->saved_mask;
+	thread->signal->restore_mask = false;
+}
+
 static bool signal_is_unsupported(int signum)
 {
 	if (likely(signum != SIGSTOP && signum != SIGCONT))
@@ -680,6 +688,8 @@ int pprocess_signal_tdesc_init(struct posix_thread *thread)
 	td = thread->signal;
 
 	uk_sigemptyset(&td->mask);
+	uk_sigemptyset(&td->saved_mask);
+	td->restore_mask = false;
 	uk_sigemptyset(&td->sigqueue.pending);
 
 	pprocess_signal_foreach(signum)

@@ -197,9 +197,15 @@ struct uk_signal_pdesc {
  * process, signals can target individual
  * threads. For details on signal queues see
  * the description of `struct uk_signal_queue`.
+ *
+ * rt_sigsuspend() replaces the mask until the
+ * signal is delivered. `saved_mask` is the mask
+ * to restore if `restore_mask` is set.
  */
 struct uk_signal_tdesc {
 	uk_sigset_t mask;
+	uk_sigset_t saved_mask;
+	bool restore_mask;
 	uk_sigset_t sigwait_set;
 	struct uk_signal_queue sigqueue;
 	struct uk_semaphore deliver_semaphore;
@@ -284,6 +290,9 @@ void pprocess_signal_action_take(struct posix_process *proc, int signum,
  * returns from its system call.
  */
 void pprocess_signal_wait(struct posix_thread *thread);
+
+/* Restore the mask that rt_sigsuspend() has replaced */
+void pprocess_signal_restore_mask(struct posix_thread *thread);
 
 /* Clear pending signal(s) from process. If the signum corresponds to
  * an std-signal, it clears that an signal from pending. Otherwise,
