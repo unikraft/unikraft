@@ -177,6 +177,7 @@ UK_TESTCASE(posix_process, wait_for_running_child)
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 struct signal_alloc_probe {
 	struct uk_alloc *backing;
+	unsigned int allocs;
 	unsigned int frees;
 	struct uk_alloc allocator;
 };
@@ -186,6 +187,7 @@ static void *signal_alloc(struct uk_alloc *a, __sz size)
 	struct signal_alloc_probe *probe;
 
 	probe = __containerof(a, struct signal_alloc_probe, allocator);
+	probe->allocs++;
 	return uk_malloc(probe->backing, size);
 }
 
@@ -194,6 +196,7 @@ static void *signal_calloc(struct uk_alloc *a, __sz count, __sz size)
 	struct signal_alloc_probe *probe;
 
 	probe = __containerof(a, struct signal_alloc_probe, allocator);
+	probe->allocs++;
 	return uk_calloc(probe->backing, count, size);
 }
 
@@ -230,6 +233,111 @@ UK_TESTCASE(posix_process, thread_signal_allocator)
 	pprocess_signal_tdesc_free(&thread);
 	UK_TEST_EXPECT_SNUM_EQ(probe.frees, 1);
 }
+
+/* With LIBUKBOOT_MAINTHREAD, the thread of the unit tests has no process */
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && !CONFIG_LIBUKBOOT_MAINTHREAD
+/* Sets up a new thread like clone() called by this thread */
+static int signal_clone(struct uk_thread *child, __u64 flags)
+{
+	struct uk_thread *parent = uk_thread_current();
+	struct clone_args args = { .flags = flags };
+	struct posix_process_clone_event_data event = {
+		.cl_args = &args,
+		.cl_args_len = sizeof(args),
+		.child = child,
+		.parent = parent,
+		.ppid = ukthread2pid(parent),
+		.pid = ukthread2pid(child),
+		.tid = ukthread2tid(child),
+	};
+
+	return pprocess_raise_clone_event(&event);
+}
+
+/* Creates a process with two threads and releases both without a run.
+ * Returns the handler table that its first thread got or NULL on failure.
+ */
+static struct uk_sigaction *signal_clone_release(struct uk_alloc *a,
+						 __u64 flags, int *refs)
+{
+	const __u64 thread_flags = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+	struct uk_sigaction *actions = NULL;
+	struct uk_thread *leader, *thread;
+	struct posix_process *process;
+
+	leader = test_thread_create();
+	thread = test_thread_create();
+	if (!leader || !thread)
+		goto out;
+	process = pprocess_create(a, leader, uk_thread_current());
+	if (PTRISERR(process))
+		goto out;
+	if (PTRISERR(pprocess_create_pthread(process, thread))) {
+		uk_thread_uktls_var(thread, pthread_self) = NULL;
+		goto out;
+	}
+	if (signal_clone(leader, flags) < 0 ||
+	    signal_clone(thread, thread_flags) < 0)
+		goto out;
+	actions = process->signal->sigaction;
+	*refs = uk_load_n(&actions->refcnt.counter);
+out:
+	/* Nobody waits for a process whose clone has failed */
+	if (leader && uk_thread_uktls_var(leader, pthread_self))
+		uk_thread_uktls_var(leader, pthread_self)->clone_aborted = true;
+	if (thread && uk_thread_uktls_var(thread, pthread_self))
+		uk_thread_uktls_var(thread, pthread_self)->clone_aborted = true;
+	if (thread)
+		uk_thread_release(thread);
+	if (leader)
+		uk_thread_release(leader);
+	return actions;
+}
+
+UK_TESTCASE(posix_process, clone_frees_signal_descriptors)
+{
+	struct signal_alloc_probe probe = {
+		.allocator = {
+			.malloc = signal_alloc,
+			.calloc = signal_calloc,
+			.free = signal_free,
+		},
+	};
+	struct posix_process *process = uk_pprocess_current();
+	struct uk_sigaction *shared, *actions;
+	int before, refs = 0;
+
+	probe.backing = process->_a;
+	shared = process->signal->sigaction;
+	/* A second user of the table, as with CLONE_SIGHAND */
+	pprocess_signal_sigaction_acquire(shared);
+	before = uk_load_n(&shared->refcnt.counter);
+
+	/* A copy of the handlers has only one user */
+	actions = signal_clone_release(&probe.allocator, CLONE_VM, &refs);
+	UK_TEST_EXPECT_NOT_NULL(actions);
+	UK_TEST_EXPECT(actions != shared);
+	UK_TEST_EXPECT_SNUM_EQ(refs, 1);
+	UK_TEST_EXPECT(probe.allocs > 0);
+	UK_TEST_EXPECT_SNUM_EQ(probe.frees, probe.allocs);
+
+	actions = signal_clone_release(&probe.allocator,
+				       CLONE_VM | CLONE_CLEAR_SIGHAND, &refs);
+	UK_TEST_EXPECT_NOT_NULL(actions);
+	UK_TEST_EXPECT(actions != shared);
+	UK_TEST_EXPECT_SNUM_EQ(refs, 1);
+	UK_TEST_EXPECT_SNUM_EQ(probe.frees, probe.allocs);
+
+	actions = signal_clone_release(&probe.allocator,
+				       CLONE_VM | CLONE_SIGHAND, &refs);
+	UK_TEST_EXPECT_PTR_EQ(actions, shared);
+	UK_TEST_EXPECT_SNUM_EQ(refs, before + 1);
+	UK_TEST_EXPECT_SNUM_EQ(probe.frees, probe.allocs);
+
+	UK_TEST_EXPECT_SNUM_EQ(uk_load_n(&shared->refcnt.counter), before);
+	pprocess_signal_sigaction_release(shared);
+}
+#endif /* MULTIPROCESS && !MAINTHREAD */
 
 UK_TESTCASE(posix_process, coalesce_standard_signal)
 {
