@@ -195,7 +195,9 @@ int uk_vas_clone_process(struct uk_vas *src, struct uk_vas **out)
 	rc = uk_vas_create_process(src->a, &dst);
 	if (rc)
 		return rc;
+	vmem_cow_exclude_transfers(src);
 	rc = vmem_cow_clone(src, dst);
+	vmem_cow_admit_transfers(src);
 	if (rc)
 		return rc;
 	*out = dst;

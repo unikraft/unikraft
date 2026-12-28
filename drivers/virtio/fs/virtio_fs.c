@@ -11,6 +11,9 @@
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <uk/virtio_fs.h>
+#if CONFIG_LIBUKVMEM_ANON_COW
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 #include <virtio/virtio_bus.h>
 #include <virtio/virtio_fs.h>
@@ -442,30 +445,74 @@ struct vqret virtiofs_getvq(struct uk_virtiofs_dev *dev, const void *hdrbuf)
 	}
 }
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+/* Private buffers all belong to the active VAS, one announcement covers them */
+static struct uk_vas *
+virtiofs_transfer_begin(const struct uk_virtiofs_iovecs *iovecs, __sz num_iovec)
+{
+	const struct uk_virtiofs_iovec *iov;
+	struct uk_vas *vas = NULL;
+
+	for (__sz i = 0; i < num_iovec && !vas; i++)
+		for (__sz j = 0; j < iovecs[i].iovcnt && !vas; j++) {
+			iov = &iovecs[i].iov[j];
+			vas = uk_vas_transfer_begin(iov->iov_base,
+						    iov->iov_len);
+		}
+	return vas;
+}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+
 __ssz uk_virtiofs_request_vec(struct uk_virtiofs_dev *dev,
 			      const struct uk_virtiofs_iovecs *iovecs,
 			      __sz num_iovec, __sz in_iovcnt, __sz out_iovcnt)
 {
+#if CONFIG_LIBUKVMEM_ANON_COW
+	struct uk_vas *vas;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	struct vqret vq;
+	__ssz rc;
 
 	if (unlikely(num_iovec < 1 || in_iovcnt < 1 ||
 		     iovecs[0].iov[0].iov_len < VIRTIOFS_MIN_HDRSZ))
 		return -EINVAL;
 
 	vq = virtiofs_getvq(dev, iovecs[0].iov[0].iov_base);
-	return virtiofs_do_request_vec(vq.vq, vq.vqlen, iovecs,
-				       num_iovec, in_iovcnt, out_iovcnt);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	vas = virtiofs_transfer_begin(iovecs, num_iovec);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	rc = virtiofs_do_request_vec(vq.vq, vq.vqlen, iovecs,
+				     num_iovec, in_iovcnt, out_iovcnt);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	uk_vas_transfer_end(vas);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	return rc;
 }
 
 __ssz uk_virtiofs_request(struct uk_virtiofs_dev *dev,
 			  const struct uk_virtiofs_iovec *iov,
 			  __sz in_iovcnt, __sz out_iovcnt)
 {
+#if CONFIG_LIBUKVMEM_ANON_COW
+	const struct uk_virtiofs_iovecs iovecs = {
+		.iov = iov,
+		.iovcnt = in_iovcnt + out_iovcnt,
+	};
+	struct uk_vas *vas;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	struct vqret vq;
+	__ssz rc;
 
 	if (unlikely(in_iovcnt < 1 || iov[0].iov_len < VIRTIOFS_MIN_HDRSZ))
 		return -EINVAL;
 
 	vq = virtiofs_getvq(dev, iov[0].iov_base);
-	return virtiofs_do_request(vq.vq, vq.vqlen, iov, in_iovcnt, out_iovcnt);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	vas = virtiofs_transfer_begin(&iovecs, 1);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	rc = virtiofs_do_request(vq.vq, vq.vqlen, iov, in_iovcnt, out_iovcnt);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	uk_vas_transfer_end(vas);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	return rc;
 }

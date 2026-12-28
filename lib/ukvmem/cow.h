@@ -13,6 +13,10 @@ int vmem_cow_copy_needed(struct uk_vas *vas, __vaddr_t addr);
 void vmem_cow_set_pending(struct uk_vas *vas, bool pending);
 int vmem_cow_clone_frames(struct uk_vas *src, struct uk_vas *dst);
 
+/* Wait for the device transfers of the VAS and hold off new ones. */
+void vmem_cow_exclude_transfers(struct uk_vas *vas);
+void vmem_cow_admit_transfers(struct uk_vas *vas);
+
 #if CONFIG_LIBUKVMEM_FILE_COW
 struct cow_slot;
 

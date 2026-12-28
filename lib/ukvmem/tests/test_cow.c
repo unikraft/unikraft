@@ -6,7 +6,10 @@
 #include <uk/lcpu.h>
 #include <uk/nofault.h>
 #include <uk/paging.h>
+#include <uk/plat/time.h>
+#include <uk/sched.h>
 #include <uk/test.h>
+#include <uk/thread.h>
 #include <uk/vmem/process.h>
 #include <uk/vmem/vma_types.h>
 
@@ -627,6 +630,126 @@ UK_TESTCASE(anon_cow, shared_memory_identity)
 	uk_vas_put(dst);
 put_src:
 	uk_vas_put(src);
+}
+
+struct transfer_probe {
+	struct uk_vas *src;
+	struct uk_vas *dst;
+	const void *buffer;
+	int rc;
+	bool done;
+};
+
+static void transfer_probe_clone(void *arg) __noreturn;
+static void transfer_probe_clone(void *arg)
+{
+	struct transfer_probe *probe = arg;
+
+	probe->rc = uk_vas_clone_process(probe->src, &probe->dst);
+	__atomic_store_n(&probe->done, true, __ATOMIC_RELEASE);
+	uk_sched_thread_exit();
+}
+
+static void transfer_probe_begin(void *arg) __noreturn;
+static void transfer_probe_begin(void *arg)
+{
+	struct transfer_probe *probe = arg;
+	struct uk_vas *vas;
+
+	probe->rc = uk_thread_set_vas(uk_thread_current(), probe->src);
+	if (!probe->rc) {
+		vas = uk_vas_transfer_begin(probe->buffer, 1);
+		if (vas != probe->src)
+			probe->rc = -EINVAL;
+		uk_vas_transfer_end(vas);
+	}
+	if (uk_thread_set_vas(uk_thread_current(), NULL))
+		UK_CRASH("Cannot leave test address space\n");
+	__atomic_store_n(&probe->done, true, __ATOMIC_RELEASE);
+	uk_sched_thread_exit();
+}
+
+static void transfer_probe_wait(struct transfer_probe *probe)
+{
+	__nsec stop = ukplat_monotonic_clock() + 5000000000ULL;
+
+	while (!__atomic_load_n(&probe->done, __ATOMIC_ACQUIRE)) {
+		if (unlikely(ukplat_monotonic_clock() >= stop))
+			UK_CRASH("Clone and transfer block each other\n");
+		uk_sched_thread_sleep(1000000ULL);
+	}
+}
+
+UK_TESTCASE(anon_cow, transfers_and_clone_exclude_each_other)
+{
+	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
+	struct uk_vas *kernel = uk_vas_get_kernel(), *first, *second;
+	struct transfer_probe probe = { .done = false };
+	__vaddr_t addr = UK_PAGING_VADDR_ANY;
+	struct uk_thread *t;
+	int rc;
+
+	rc = uk_vas_create_process(kernel->a, &probe.src);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	rc = uk_vma_map(probe.src, &addr, UK_PAGING_PAGE_SIZE, rw, 0, NULL,
+			&uk_vma_cow_anon_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto put_src;
+	probe.buffer = (const void *)addr;
+
+	cow_test_activate(probe.src);
+	first = uk_vas_transfer_begin(probe.buffer, UK_PAGING_PAGE_SIZE);
+	/* Kernel buffers are not copied, so they do not hold off a clone. */
+	second = uk_vas_transfer_begin(&probe, sizeof(probe));
+	cow_test_activate(kernel);
+	UK_TEST_EXPECT_PTR_EQ(first, probe.src);
+	UK_TEST_EXPECT_NULL(second);
+
+	t = uk_sched_thread_create(uk_sched_current(), transfer_probe_clone,
+				   &probe, "cow-clone-test");
+	UK_TEST_EXPECT_NOT_NULL(t);
+	if (!t) {
+		uk_vas_transfer_end(first);
+		goto put_src;
+	}
+	uk_sched_thread_sleep(10000000ULL);
+	UK_TEST_EXPECT(!__atomic_load_n(&probe.done, __ATOMIC_ACQUIRE));
+
+	/* A clone that still waits must not hold off further transfers. */
+	cow_test_activate(probe.src);
+	second = uk_vas_transfer_begin(probe.buffer, 1);
+	cow_test_activate(kernel);
+	UK_TEST_EXPECT_PTR_EQ(second, probe.src);
+	uk_vas_transfer_end(first);
+	uk_sched_thread_sleep(10000000ULL);
+	UK_TEST_EXPECT(!__atomic_load_n(&probe.done, __ATOMIC_ACQUIRE));
+	uk_vas_transfer_end(second);
+	transfer_probe_wait(&probe);
+	UK_TEST_EXPECT_ZERO(probe.rc);
+	if (!probe.rc)
+		uk_vas_put(probe.dst);
+
+	/* A running clone holds off new transfers. */
+	probe.done = false;
+	vmem_cow_exclude_transfers(probe.src);
+	t = uk_sched_thread_create(uk_sched_current(), transfer_probe_begin,
+				   &probe, "cow-transfer-test");
+	UK_TEST_EXPECT_NOT_NULL(t);
+	if (t) {
+		uk_sched_thread_sleep(10000000ULL);
+		UK_TEST_EXPECT(!__atomic_load_n(&probe.done,
+						__ATOMIC_ACQUIRE));
+	}
+	vmem_cow_admit_transfers(probe.src);
+	if (t) {
+		transfer_probe_wait(&probe);
+		UK_TEST_EXPECT_ZERO(probe.rc);
+	}
+put_src:
+	uk_vas_put(probe.src);
 }
 
 /* The legacy VMem suite tears down the idle stacks. */

@@ -284,9 +284,26 @@ struct uk_vm_fault {
 /**
  * Populate a page-aligned device buffer and detach any COW-shared private
  * page before translating its address. Call with IRQs enabled. The caller
- * keeps the mapping live and excludes VAS cloning through DMA completion.
+ * keeps the mapping live and excludes VAS cloning through DMA completion,
+ * see uk_vas_transfer_begin().
  */
 int uk_vas_prepare_dma(struct uk_vas *vas, __vaddr_t addr, __sz len);
+
+/**
+ * Announce a device transfer to or from [addr, addr + len) in the active VAS.
+ * Until the matching uk_vas_transfer_end(), the VAS is not cloned, so that the
+ * device and the threads of the VAS keep using the same pages. Call it before
+ * the buffer is translated for the device. It may block while the VAS is being
+ * cloned.
+ *
+ * @return
+ *   The VAS to pass to uk_vas_transfer_end() after the transfer has completed
+ *   or failed, NULL if the buffer has no private copy-on-write pages.
+ */
+struct uk_vas *uk_vas_transfer_begin(const void *addr, __sz len);
+
+/** End a device transfer. Does nothing if vas is NULL. */
+void uk_vas_transfer_end(struct uk_vas *vas);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /** VMA operations */

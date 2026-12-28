@@ -2,6 +2,8 @@ uk_vas_get_active
 uk_vas_create_process
 uk_vas_clone_process
 uk_vas_prepare_dma
+uk_vas_transfer_begin
+uk_vas_transfer_end
 uk_vas_get
 uk_vas_get_kernel
 uk_vas_get_owner

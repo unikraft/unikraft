@@ -10,6 +10,7 @@
 #include <uk/tree.h>
 #include <uk/vmem/vma_ops.h>
 #include <uk/vmem/vma_types.h>
+#include <uk/wait.h>
 #if CONFIG_HAVE_SMP
 #include <uk/paging/batch.h>
 #include <uk/plat/spinlock.h>
@@ -49,9 +50,15 @@ struct cow_slot {
 
 UK_RB_HEAD(cow_slots, cow_slot);
 
+/* Value of vmem_cow.transfers while the VAS is being cloned */
+#define COW_TRANSFERS_EXCLUDED -1
+
 struct vmem_cow {
 	struct cow_pool *pool;
 	struct cow_slots slots;
+	/* Number of device transfers that use private pages of the VAS */
+	int transfers;
+	struct uk_waitq transfer_wait;
 #if CONFIG_HAVE_SMP
 	bool pending;
 #endif /* CONFIG_HAVE_SMP */
@@ -97,6 +104,8 @@ int vmem_cow_init(struct uk_vas *vas)
 	uk_refcount_init(&pool->refs, 1);
 	cow->pool = pool;
 	UK_RB_INIT(&cow->slots);
+	cow->transfers = 0;
+	uk_waitq_init(&cow->transfer_wait);
 #if CONFIG_HAVE_SMP
 	cow->pending = false;
 #endif /* CONFIG_HAVE_SMP */
@@ -118,6 +127,7 @@ void vmem_cow_fini(struct uk_vas *vas)
 		return;
 	UK_ASSERT(UK_RB_EMPTY(&cow->slots));
 	UK_ASSERT(!vmem_cow_pending(vas));
+	UK_ASSERT(!cow->transfers);
 	cow_pool_put(cow->pool);
 	uk_free(vas->a, cow);
 	vas->cow = NULL;
@@ -139,6 +149,71 @@ void vmem_cow_set_pending(struct uk_vas *vas __maybe_unused,
 #if CONFIG_HAVE_SMP
 	__atomic_store_n(&vas->cow->pending, pending, __ATOMIC_RELEASE);
 #endif /* CONFIG_HAVE_SMP */
+}
+
+static bool cow_transfer_try_begin(struct vmem_cow *cow)
+{
+	int count = __atomic_load_n(&cow->transfers, __ATOMIC_RELAXED);
+
+	while (count != COW_TRANSFERS_EXCLUDED)
+		if (__atomic_compare_exchange_n(&cow->transfers, &count,
+						count + 1, false,
+						__ATOMIC_ACQUIRE,
+						__ATOMIC_RELAXED))
+			return true;
+	return false;
+}
+
+static bool cow_transfer_try_exclude(struct vmem_cow *cow)
+{
+	int count = 0;
+
+	return __atomic_compare_exchange_n(&cow->transfers, &count,
+					   COW_TRANSFERS_EXCLUDED, false,
+					   __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+struct uk_vas *uk_vas_transfer_begin(const void *addr, __sz len)
+{
+	struct uk_vas *vas;
+
+	if (!len)
+		return NULL;
+	vas = uk_vas_get_owner(uk_vas_get_active(), (__vaddr_t)addr);
+	if (!vas || !vas->cow)
+		return NULL;
+	/* Do not queue behind a clone that still waits for other transfers:
+	 * these may need a lock that the caller holds, for example to read a
+	 * file page that is mapped into their buffer.
+	 */
+	uk_waitq_wait_event(&vas->cow->transfer_wait,
+			    cow_transfer_try_begin(vas->cow));
+	return vas;
+}
+
+void uk_vas_transfer_end(struct uk_vas *vas)
+{
+	int count;
+
+	if (!vas)
+		return;
+	count = __atomic_sub_fetch(&vas->cow->transfers, 1, __ATOMIC_RELEASE);
+	UK_ASSERT(count >= 0);
+	if (!count)
+		uk_waitq_wake_up(&vas->cow->transfer_wait);
+}
+
+void vmem_cow_exclude_transfers(struct uk_vas *vas)
+{
+	uk_waitq_wait_event(&vas->cow->transfer_wait,
+			    cow_transfer_try_exclude(vas->cow));
+}
+
+void vmem_cow_admit_transfers(struct uk_vas *vas)
+{
+	UK_ASSERT(vas->cow->transfers == COW_TRANSFERS_EXCLUDED);
+	__atomic_store_n(&vas->cow->transfers, 0, __ATOMIC_RELEASE);
+	uk_waitq_wake_up(&vas->cow->transfer_wait);
 }
 
 static void cow_frame_put(struct cow_frame *frame)

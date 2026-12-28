@@ -29,9 +29,10 @@ int uk_vas_create_process(struct uk_alloc *resident, struct uk_vas **out);
  * src and call with interrupts enabled. The result is unpublished and owns
  * one reference. On error, *out is NULL and src remains usable as before.
  *
- * The caller must complete device transfers involving private source
- * mappings and exclude new transfers until this function returns. This
- * includes buffers from the start of scatter/gather preparation.
+ * A device that still writes to a private source page would reach only one of
+ * the two copies. The function therefore waits until all transfers announced
+ * with uk_vas_transfer_begin() have ended and delays new ones until it
+ * returns. Do not call it from within such a transfer.
  */
 int uk_vas_clone_process(struct uk_vas *src, struct uk_vas **out);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
