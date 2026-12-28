@@ -1,3 +1,12 @@
-config LIBISRLIB
-    bool "isrlib: Interrupt-safe standard routines"
-    default n
+menuconfig LIBISRLIB
+	bool "isrlib: Interrupt-safe standard routines"
+	default n
+
+if LIBISRLIB
+
+config LIBISRLIB_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
+endif
