@@ -184,6 +184,13 @@ typedef int (*uk_file_setstat_func)(const struct uk_file *f,
  */
 #define UKFILE_CTL_FILE_FADVISE 3
 
+/*
+ * IO_TIMEOUT((bool)output, (__nsec *)duration, void)
+ * Return a positive value when a timeout applies. If duration is provided,
+ * store the timeout in nanoseconds. Zero duration means an unlimited wait.
+ */
+#define UKFILE_CTL_FILE_IO_TIMEOUT 4
+
 typedef int (*uk_file_ctl_func)(const struct uk_file *f, int fam, int req,
 				uintptr_t arg1, uintptr_t arg2, uintptr_t arg3);
 

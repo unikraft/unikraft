@@ -37,4 +37,12 @@ config LIBPOSIX_SOCKET_POLLED
 	bool
 	select LIBUKFILE_POLLED
 
+config LIBPOSIX_SOCKET_TIMEOUT_TEST
+	bool "Test blocking socket I/O deadlines"
+	select LIBPOSIX_SOCKET_POLLED
+	select LIBPOSIX_FDTAB
+	select LIBSYSCALL_SHIM
+	select LIBUKLOCK_SEMAPHORE
+	select LIBUKTEST
+
 endif

@@ -8,6 +8,8 @@
 
 #include <poll.h>
 
+#include <uk/arch/limits.h>
+#include <uk/plat/time.h>
 #include <uk/posix-fdio.h>
 
 #include "fdio-impl.h"
@@ -21,6 +23,35 @@
 	((struct iovec){ .iov_base = (buf), .iov_len = (count) })
 
 #define _SHOULD_BLOCK(r, m) ((r) == -EAGAIN && _IS_BLOCKING((m)))
+
+int uk_sys_wait_io_retry(const struct uk_file *file, uk_pollevent events,
+			 struct uk_sys_io_wait *wait)
+{
+	if (!wait->initialized) {
+		__nsec duration = 0;
+		const bool output = events & UKFD_POLLOUT;
+
+		if (file->ops->ctl &&
+		    uk_file_ctl(file, UKFILE_CTL_FILE,
+				UKFILE_CTL_FILE_IO_TIMEOUT, output,
+				(uintptr_t)&duration, 0) > 0 &&
+		    duration) {
+			const __nsec now = ukplat_monotonic_clock();
+
+			/* The scheduler uses signed wakeup times. */
+			if (now >= (__nsec)__SNSEC_MAX ||
+			    duration > (__nsec)__SNSEC_MAX - now)
+				wait->deadline = __SNSEC_MAX;
+			else
+				wait->deadline = now + duration;
+		}
+		wait->initialized = true;
+	}
+
+	if (wait->deadline && ukplat_monotonic_clock() >= wait->deadline)
+		return -EAGAIN;
+	return uk_file_poll_until(file, events, wait->deadline) ? 0 : -EAGAIN;
+}
 
 /* RWF flags not supported by our libc's yet; defining them for bincompat */
 #ifndef RWF_NOWAIT
@@ -55,6 +86,7 @@ ssize_t fdio_get_eof(const struct uk_file *f)
 ssize_t uk_sys_preadv(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 		      off_t offset)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t r;
 	long flags;
 	int iolock;
@@ -82,7 +114,10 @@ ssize_t uk_sys_preadv(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 			uk_file_runlock(f);
 		if (!_SHOULD_BLOCK(r, mode))
 			break;
-		uk_file_poll(f, UKFD_POLLIN|UKFD_POLL_ALWAYS);
+		r = uk_sys_wait_io_retry(f, UKFD_POLLIN | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
 	}
 	return r;
 }
@@ -94,6 +129,7 @@ ssize_t uk_sys_pread(struct uk_ofile *of, void *buf, size_t count, off_t offset)
 
 ssize_t uk_sys_readv(struct uk_ofile *of, const struct iovec *iov, int iovcnt)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t r;
 	long flags;
 	size_t off;
@@ -131,7 +167,10 @@ ssize_t uk_sys_readv(struct uk_ofile *of, const struct iovec *iov, int iovcnt)
 			break;
 		if (seekable)
 			_of_unlock(of);
-		uk_file_poll(f, UKFD_POLLIN|UKFD_POLL_ALWAYS);
+		r = uk_sys_wait_io_retry(f, UKFD_POLLIN | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
 	}
 
 	if (seekable) {
@@ -151,6 +190,7 @@ ssize_t uk_sys_read(struct uk_ofile *of, void *buf, size_t count)
 ssize_t uk_sys_preadv2(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 		       off_t offset, int flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t r;
 	size_t off;
 	long xflags;
@@ -199,7 +239,10 @@ ssize_t uk_sys_preadv2(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 			break;
 		if (use_pos)
 			_of_unlock(of);
-		uk_file_poll(f, UKFD_POLLIN|UKFD_POLL_ALWAYS);
+		r = uk_sys_wait_io_retry(f, UKFD_POLLIN | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
 	}
 
 	if (use_pos) {
@@ -215,6 +258,7 @@ ssize_t uk_sys_preadv2(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 ssize_t uk_sys_pwritev(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 		       off_t offset)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t r;
 	long flags;
 	const struct uk_file *f;
@@ -242,7 +286,10 @@ ssize_t uk_sys_pwritev(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 			uk_file_wunlock(f);
 		if (!_SHOULD_BLOCK(r, mode))
 			break;
-		uk_file_poll(f, UKFD_POLLOUT|UKFD_POLL_ALWAYS);
+		r = uk_sys_wait_io_retry(f, UKFD_POLLOUT | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
 	}
 
 	return r;
@@ -256,6 +303,7 @@ ssize_t uk_sys_pwrite(struct uk_ofile *of, const void *buf, size_t count,
 
 ssize_t uk_sys_writev(struct uk_ofile *of, const struct iovec *iov, int iovcnt)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t r;
 	off_t off;
 	long flags;
@@ -302,7 +350,10 @@ ssize_t uk_sys_writev(struct uk_ofile *of, const struct iovec *iov, int iovcnt)
 			break;
 		if (seekable)
 			_of_unlock(of);
-		uk_file_poll(f, UKFD_POLLOUT|UKFD_POLL_ALWAYS);
+		r = uk_sys_wait_io_retry(f, UKFD_POLLOUT | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
 	}
 
 	if (seekable) {
@@ -322,6 +373,7 @@ ssize_t uk_sys_write(struct uk_ofile *of, const void *buf, size_t count)
 ssize_t uk_sys_pwritev2(struct uk_ofile *of, const struct iovec *iov,
 			int iovcnt, off_t offset, int flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t r;
 	off_t off;
 	long xflags;
@@ -382,7 +434,10 @@ ssize_t uk_sys_pwritev2(struct uk_ofile *of, const struct iovec *iov,
 			break;
 		if (use_pos)
 			_of_unlock(of);
-		uk_file_poll(f, UKFD_POLLOUT|UKFD_POLL_ALWAYS);
+		r = uk_sys_wait_io_retry(f, UKFD_POLLOUT | UKFD_POLL_ALWAYS,
+					 &wait);
+		if (r)
+			return r;
 	}
 
 	if (use_pos) {
