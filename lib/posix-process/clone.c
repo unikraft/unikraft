@@ -401,6 +401,13 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	clone_setup_child_ctx(execenv, child, (__uptr)stack);
 
+	ret = pprocess_bind_thread_vas(child);
+	if (unlikely(ret)) {
+		uk_pr_err("Could not set the address space of tid %d (%d)\n",
+			  child_tid, ret);
+		goto err_free_child;
+	}
+
 	target = s;
 #if CONFIG_HAVE_SMP && CONFIG_ARCH_X86_64
 	if ((flags & CLONE_THREAD) && !(flags & CLONE_VFORK)) {

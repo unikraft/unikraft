@@ -277,6 +277,11 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 	event_data.pid = pprocess->pid;
 	pprocess_raise_ppexit_event(&event_data);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	/* Do not keep the memory until the parent collects the exit status */
+	pprocess_set_vas(pprocess, NULL);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
 	uk_semaphore_up(&pprocess->exit_semaphore);
 
 	/* Unblock wait */

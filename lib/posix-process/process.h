@@ -23,6 +23,9 @@
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 #include <uk/mutex.h>
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
+#if CONFIG_LIBUKVMEM
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM */
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 extern struct uk_thread *pprocess_thread_main;
@@ -84,6 +87,9 @@ struct posix_process {
 #endif
 	__u64 exit_signal;
 	int exit_status;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas; /* own reference, NULL for the kernel VAS */
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 	struct {
 		struct uk_mutex mtx;
@@ -260,6 +266,34 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,
 				      struct uk_thread *parent);
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * INTERNAL. Set the address space of a process
+ *
+ * Takes a reference to the new address space and drops the one to the old
+ * address space. This does not change the address space of existing threads.
+ * The caller excludes concurrent clones. Requires a schedulable context.
+ *
+ * @param process process to change
+ * @param vas     owned address space or NULL for the kernel address space
+ */
+void pprocess_set_vas(struct posix_process *process, struct uk_vas *vas);
+
+/**
+ * INTERNAL. Let a new thread run in the address space of its process
+ *
+ * @param thread thread with an initialized context that did not start yet
+ * @return zero on success or negative value on failure
+ */
+int pprocess_bind_thread_vas(struct uk_thread *thread);
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+static inline int pprocess_bind_thread_vas(struct uk_thread *thread
+					   __unused)
+{
+	return 0;
+}
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 
 int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	     struct ukarch_execenv *execenv);

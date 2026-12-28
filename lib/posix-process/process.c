@@ -326,6 +326,31 @@ int uk_posix_process_create_pthread(struct uk_thread *thread)
 	return 0;
 }
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+void pprocess_set_vas(struct posix_process *process, struct uk_vas *vas)
+{
+	struct uk_vas *old = process->vas;
+
+	UK_ASSERT(!vas || uk_vas_is_owned(vas));
+
+	uk_vas_get(vas);
+	process->vas = vas;
+	uk_vas_put(old);
+}
+
+int pprocess_bind_thread_vas(struct uk_thread *thread)
+{
+	struct posix_thread *pthread;
+
+	pthread = uk_thread_uktls_var(thread, pthread_self);
+	UK_ASSERT(pthread);
+	/* Threads run in the kernel VAS by default */
+	if (!pthread->process->vas)
+		return 0;
+	return uk_thread_set_vas(thread, pthread->process->vas);
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
 /* Create a new posix process for a given thread */
 struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,
@@ -441,6 +466,12 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 		ret = -EAGAIN;
 		goto err_free_pprocess;
 	}
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	/* CLONE_VM, uk_clone() replaces it for a copy */
+	if (parent_pprocess)
+		pprocess_set_vas(pprocess, parent_pprocess->vas);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	{
 		unsigned long flags = pprocess_lock_acquire();
@@ -579,6 +610,11 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 				     (uk_thread_fn2_t)fn,
 				     (void *)(unsigned long)argc,
 				     (void *)argv);
+	ret = pprocess_bind_thread_vas(child);
+	if (unlikely(ret)) {
+		uk_pr_err("Could not set the address space (%d)\n", ret);
+		goto err_free_thread;
+	}
 	ret = uk_sched_thread_add(s, child);
 	if (unlikely(ret < 0)) {
 		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
@@ -639,6 +675,9 @@ void pprocess_put(struct posix_process *pprocess)
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	pprocess_signal_pdesc_free(pprocess);
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	pprocess_set_vas(pprocess, NULL);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	uk_free(pprocess->_a, pprocess);
 
