@@ -19,6 +19,7 @@
 struct virtiofs_fuse_dev {
 	struct uk_virtiofs_dev *dev;
 	uint64_t unique;
+	uint32_t max_write; /* Maximum size of a write request */
 };
 
 /* Lifecycle messages */

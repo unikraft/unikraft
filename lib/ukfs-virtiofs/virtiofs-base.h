@@ -105,7 +105,7 @@ ssize_t virtiofs_file_read(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_read_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, UINT32_MAX),
 		.flags = flags
 	};
 
@@ -120,7 +120,7 @@ ssize_t virtiofs_file_write(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_write_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, UINT32_MAX),
 		.flags = flags
 	};
 
