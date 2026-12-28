@@ -103,6 +103,12 @@ static int nl_close(posix_sock *s)
 	if (nl_ctx->drv->ops->close)
 		nl_ctx->drv->ops->close(nl_ctx);
 
+	if (nl_ctx->nl_peekbuf) {
+		uk_pr_debug("Releasing peeked netlink message %p\n",
+			    nl_ctx->nl_peekbuf);
+		nlbuf_free(nl_ctx->nl_peekbuf);
+	}
+
 	/* Release queued and unsent messages */
 	while (uk_mbox_recv_try(nl_ctx->nl_recvqueue, (void **)&nlbuf) == 0) {
 		uk_pr_debug("Releasing unconsumed netlink message %p\n", nlbuf);
@@ -278,8 +284,32 @@ static ssize_t nl_sendto(posix_sock *s,
 	return len;
 }
 
-static ssize_t nl_recvmsg(posix_sock *s, struct msghdr *msg,
-			  int flags __unused)
+static int nl_dequeue(struct nl_ctx *nl_ctx, struct uk_streambuf **nlbuf,
+		      int peek)
+{
+	struct uk_streambuf *buf;
+
+	if (nl_ctx->nl_peekbuf) {
+		buf = nl_ctx->nl_peekbuf;
+		if (!peek)
+			nl_ctx->nl_peekbuf = NULL;
+	} else {
+		uk_pr_debug("Picking up packet from netlink mbox\n");
+		if (unlikely(uk_mbox_recv_try(nl_ctx->nl_recvqueue,
+					      (void **)&buf)))
+			/* No pending messages */
+			return -EAGAIN;
+		if (unlikely(!buf))
+			return -EIO;
+		if (peek)
+			nl_ctx->nl_peekbuf = buf;
+	}
+
+	*nlbuf = buf;
+	return 0;
+}
+
+static ssize_t nl_recvmsg(posix_sock *s, struct msghdr *msg, int flags)
 {
 	struct uk_streambuf *nlbuf;
 	struct nl_ctx *nl_ctx = sock2nlctx(s);
@@ -293,19 +323,18 @@ static ssize_t nl_recvmsg(posix_sock *s, struct msghdr *msg,
 	size_t cur = 0;
 	size_t msglen;
 	size_t cpylen;
+	int ret;
 
-	uk_pr_debug("Picking up packet from netlink mbox\n");
-	if (unlikely(uk_mbox_recv_try(nl_ctx->nl_recvqueue, (void **)&nlbuf)))
-		/* No pending messages */
-		return -EAGAIN;
-	if (unlikely(!nlbuf))
-		return -EIO;
+	ret = nl_dequeue(nl_ctx, &nlbuf, flags & MSG_PEEK);
+	if (unlikely(ret))
+		return ret;
 
 	msglen = nlbuf_len(nlbuf);
 	cpylen = uk_iov_scatter(msg->msg_iov, msg->msg_iovlen,
 				nlbuf_data(nlbuf), msglen,
 				&iovi, &cur);
-	nlbuf_free(nlbuf);
+	if (!(flags & MSG_PEEK))
+		nlbuf_free(nlbuf);
 	uk_pr_debug("Message received\n");
 
 	/* Fill in msg struct & return */
@@ -315,11 +344,11 @@ static ssize_t nl_recvmsg(posix_sock *s, struct msghdr *msg,
 		       MIN(msg->msg_namelen, sizeof(nl_addr)));
 		msg->msg_namelen = sizeof(nl_addr);
 	}
-	return (ssize_t)cpylen;
+	return (ssize_t)((flags & MSG_TRUNC) ? msglen : cpylen);
 }
 
 static ssize_t nl_recvfrom(posix_sock *s,
-			   void *buf, size_t len, int flags __unused,
+			   void *buf, size_t len, int flags,
 			   struct sockaddr *from, socklen_t *fromlen)
 {
 	struct uk_streambuf *nlbuf;
@@ -330,23 +359,24 @@ static ssize_t nl_recvfrom(posix_sock *s,
 		.nl_pid = 0, /* All messages originate from the kernel */
 		.nl_groups = 0 /* All messages are unicast */
 	};
+	size_t msglen;
 	size_t cpylen;
+	int ret;
 
 	if (unlikely(!buf))
 		return -EFAULT;
 	if (unlikely(from && !fromlen))
 		return -EINVAL;
 
-	uk_pr_debug("Picking up packet from netlink mbox\n");
-	if (unlikely(uk_mbox_recv_try(nl_ctx->nl_recvqueue, (void **)&nlbuf)))
-		/* No pending messages */
-		return -EAGAIN;
-	if (unlikely(!nlbuf))
-		return -EIO;
+	ret = nl_dequeue(nl_ctx, &nlbuf, flags & MSG_PEEK);
+	if (unlikely(ret))
+		return ret;
 
-	cpylen = MIN(nlbuf_len(nlbuf), len);
+	msglen = nlbuf_len(nlbuf);
+	cpylen = MIN(msglen, len);
 	memcpy(buf, nlbuf_data(nlbuf), cpylen);
-	nlbuf_free(nlbuf);
+	if (!(flags & MSG_PEEK))
+		nlbuf_free(nlbuf);
 	uk_pr_debug("Message received\n");
 
 	if (from) {
@@ -354,7 +384,7 @@ static ssize_t nl_recvfrom(posix_sock *s,
 		*fromlen = sizeof(nl_addr);
 	}
 
-	return (ssize_t)cpylen;
+	return (ssize_t)((flags & MSG_TRUNC) ? msglen : cpylen);
 }
 
 static void *nl_accept4(posix_sock *s __unused,
