@@ -16,4 +16,9 @@ if LIBUKMPI
 	default n
 	help
 		Provide mailbox communication interface
+
+	config LIBUKMPI_MBOX_TEST
+	bool "Test mailbox operations"
+	depends on LIBUKMPI_MBOX
+	select LIBUKTEST
 endif
