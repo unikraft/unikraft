@@ -66,6 +66,12 @@ static bool vmem_vma_private_cow(const struct uk_vma_ops *ops)
 #endif
 	return ops == &uk_vma_cow_anon_ops;
 }
+
+static bool vmem_vma_shared_anon(const struct uk_vma_ops *ops)
+{
+	return ops == &uk_vma_shared_anon_ops ||
+	       ops == &uk_vma_shared_anon_attachment_ops;
+}
 #endif
 
 struct vmem_update {
@@ -843,7 +849,7 @@ static inline int vmem_vma_need_split(struct uk_vma *vma, __sz len,
 	return (len > 0) && (!attr || (vma->attr != *attr));
 }
 
-#if CONFIG_LIBUKVMEM_FILE_BACKING
+#if CONFIG_LIBUKVMEM_FILE_BACKING || CONFIG_LIBUKVMEM_ANON_COW
 static int vmem_vma_check_attr(struct uk_vma *start, struct uk_vma *end,
 			       unsigned long attr)
 {
@@ -889,7 +895,7 @@ static int vmem_vma_split_vmas(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	if (unlikely(rc))
 		return rc;
 
-#if CONFIG_LIBUKVMEM_FILE_BACKING
+#if CONFIG_LIBUKVMEM_FILE_BACKING || CONFIG_LIBUKVMEM_ANON_COW
 	if (attr) {
 		rc = vmem_vma_check_attr(vma_start, vma_end, *attr);
 		if (unlikely(rc))
@@ -1046,8 +1052,9 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 	return rc;
 }
 
-#if CONFIG_HAVE_SMP
-int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr)
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW
+static int vmem_unmap_at(struct uk_vas *vas, __vaddr_t addr,
+			 const struct uk_vma_ops *ops)
 {
 	struct vmem_update update;
 	struct uk_vma *vma;
@@ -1055,15 +1062,33 @@ int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr)
 
 	vmem_update_begin(vas, &update, false);
 	vma = vmem_vma_find(vas, addr, 0);
-	if (vma)
+	if (!vma)
+		rc = -ENOENT;
+	else if (ops && (addr != vma->start || vma->ops != ops))
+		rc = -EINVAL;
+	else
 		rc = vmem_unmap(vas, vma->start, uk_vma_len(vma),
 				UK_VMA_FLAG_STRICT_VMA_CHECK);
-	else
-		rc = -ENOENT;
 	vmem_update_end(vas, &update, false);
 	return rc;
 }
+#endif /* CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_ANON_COW */
+
+#if CONFIG_HAVE_SMP
+int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr)
+{
+	return vmem_unmap_at(vas, addr, NULL);
+}
 #endif /* CONFIG_HAVE_SMP */
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+int uk_vma_unmap_at_exact(struct uk_vas *vas, __vaddr_t addr,
+			  const struct uk_vma_ops *ops)
+{
+	UK_ASSERT(ops);
+	return vmem_unmap_at(vas, addr, ops);
+}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 static __vaddr_t vmem_first_fit(struct uk_vas *vas, __vaddr_t base, __sz align,
 				__sz len)
@@ -1457,7 +1482,7 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	}
 
 #if CONFIG_LIBUKVMEM_ANON_COW
-	if (vmem_vma_private_cow(ops) || ops == &uk_vma_shared_anon_ops) {
+	if (vmem_vma_private_cow(ops) || vmem_vma_shared_anon(ops)) {
 		if (!vas->cow || (order && algn_lvl != UK_PAGING_PAGE_LEVEL))
 			return -ENOTSUP;
 		to_lvl = UK_PAGING_PAGE_LEVEL;
@@ -1614,7 +1639,7 @@ retry:
 			vmem_vma_unmap(vma, vma->start, uk_vma_len(vma));
 #elif CONFIG_LIBUKVMEM_ANON_COW
 			if (vmem_vma_private_cow(vma->ops) ||
-			    vma->ops == &uk_vma_shared_anon_ops)
+			    vmem_vma_shared_anon(vma->ops))
 				vmem_vma_unmap(vma, va, len);
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 			goto unlock;
@@ -2286,7 +2311,7 @@ static int vmem_handle_fault(struct uk_vas *vas, __vaddr_t vaddr,
 	if (rc && (ctx.type & UK_VMA_FAULT_NONPRESENT) &&
 	    (type & UK_VMA_FAULT_IRQS_ENABLED) &&
 	    (vmem_vma_private_cow(ctx.vma->ops) ||
-	     ctx.vma->ops == &uk_vma_shared_anon_ops)) {
+	     vmem_vma_shared_anon(ctx.vma->ops))) {
 		/* Reclaim empty tables only when we can wait for shootdown. */
 		lvl = UK_PAGING_PAGE_LEVEL;
 		if (!uk_paging_pt_walk(pt, vbase, &lvl, NULL, &pte) &&

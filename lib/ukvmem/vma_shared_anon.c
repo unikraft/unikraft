@@ -12,7 +12,7 @@
 #include <uk/plat/spinlock.h>
 #endif /* CONFIG_HAVE_SMP */
 
-struct shared_anon_backing {
+struct uk_vma_shared_anon {
 	struct uk_alloc *a;
 	struct uk_falloc *fa;
 	__atomic refs;
@@ -30,11 +30,11 @@ struct shared_anon_backing {
 
 struct shared_anon_vma {
 	struct uk_vma vma;
-	struct shared_anon_backing *backing;
+	struct uk_vma_shared_anon *backing;
 	__sz first;
 };
 
-static void shared_anon_put(struct shared_anon_backing *backing)
+void uk_vma_shared_anon_release(struct uk_vma_shared_anon *backing)
 {
 	__sz i;
 
@@ -52,15 +52,15 @@ static void shared_anon_destroy(struct uk_vma *vma)
 	struct shared_anon_vma *shared;
 
 	shared = __containerof(vma, struct shared_anon_vma, vma);
-	shared_anon_put(shared->backing);
+	uk_vma_shared_anon_release(shared->backing);
 }
 
 static void shared_anon_result(struct uk_vm_fault_op *op, int status,
 			       struct uk_paging_batch *batch __unused)
 {
-	struct shared_anon_backing *backing;
+	struct uk_vma_shared_anon *backing;
 
-	backing = __containerof(op, struct shared_anon_backing, operation);
+	backing = __containerof(op, struct uk_vma_shared_anon, operation);
 	if (status)
 		uk_ffree(backing->fa, backing->pending_frame, 1);
 	else
@@ -70,31 +70,25 @@ static void shared_anon_result(struct uk_vm_fault_op *op, int status,
 #endif /* CONFIG_HAVE_SMP */
 }
 
-static int shared_anon_new(struct uk_vas *vas, __vaddr_t addr __unused,
-			   __sz len, void *data __unused,
-			   unsigned long attr __unused, unsigned long *flags,
-			   struct uk_vma **out)
+static int shared_anon_alloc(struct uk_vas *vas, __sz len, bool uninitialized,
+			     struct uk_vma_shared_anon **out)
 {
 	const __sz count = len / UK_PAGING_PAGE_SIZE;
-	struct shared_anon_backing *backing;
-	struct shared_anon_vma *shared;
+	struct uk_vma_shared_anon *backing;
 	__sz i;
 
+	if (!len || !UK_PAGING_PAGE_ALIGNED(len))
+		return -EINVAL;
 	if (count > (__SZ_MAX - sizeof(*backing)) / sizeof(backing->pages[0]))
-		return -ENOMEM;
-	shared = uk_malloc(vas->a, sizeof(*shared));
-	if (!shared)
 		return -ENOMEM;
 	backing = uk_malloc(vas->a, sizeof(*backing) +
 				    count * sizeof(backing->pages[0]));
-	if (!backing) {
-		uk_free(vas->a, shared);
+	if (!backing)
 		return -ENOMEM;
-	}
 	backing->a = vas->a;
 	backing->fa = vas->pt->fa;
 	backing->count = count;
-	backing->uninitialized = (*flags & UK_VMA_MAP_UNINITIALIZED) != 0;
+	backing->uninitialized = uninitialized;
 	backing->operation.result = shared_anon_result;
 	uk_refcount_init(&backing->refs, 1);
 #if CONFIG_HAVE_SMP
@@ -102,8 +96,34 @@ static int shared_anon_new(struct uk_vas *vas, __vaddr_t addr __unused,
 #endif /* CONFIG_HAVE_SMP */
 	for (i = 0; i < count; i++)
 		backing->pages[i] = UK_PAGING_PADDR_INV;
+	*out = backing;
+	return 0;
+}
+
+int uk_vma_shared_anon_create(struct uk_vas *vas, __sz len,
+			      struct uk_vma_shared_anon **out)
+{
+	return shared_anon_alloc(vas, len, false, out);
+}
+
+static int shared_anon_new(struct uk_vas *vas, __vaddr_t addr __unused,
+			   __sz len, void *data __unused,
+			   unsigned long attr __unused, unsigned long *flags,
+			   struct uk_vma **out)
+{
+	struct shared_anon_vma *shared;
+	int rc;
+
+	shared = uk_malloc(vas->a, sizeof(*shared));
+	if (!shared)
+		return -ENOMEM;
+	rc = shared_anon_alloc(vas, len, *flags & UK_VMA_MAP_UNINITIALIZED,
+			       &shared->backing);
+	if (rc) {
+		uk_free(vas->a, shared);
+		return rc;
+	}
 	shared->vma.name = NULL;
-	shared->backing = backing;
 	shared->first = 0;
 	*out = &shared->vma;
 	return 0;
@@ -112,7 +132,7 @@ static int shared_anon_new(struct uk_vas *vas, __vaddr_t addr __unused,
 static int shared_anon_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
 {
 	struct shared_anon_vma *shared;
-	struct shared_anon_backing *backing;
+	struct uk_vma_shared_anon *backing;
 	__sz index;
 	__paddr_t paddr;
 	int rc = 0;
@@ -240,6 +260,91 @@ const struct uk_vma_ops uk_vma_shared_anon_ops = {
 	.unmap = shared_anon_unmap,
 	.split = shared_anon_split,
 	.merge = shared_anon_merge,
+	.set_attr = uk_vma_op_set_attr,
+	.advise = shared_anon_advise,
+};
+
+struct shared_anon_attachment_vma {
+	struct shared_anon_vma shared;
+	struct uk_vma_shared_anon_attachment attachment;
+};
+
+static struct shared_anon_attachment_vma *
+shared_anon_attachment(struct uk_vma *vma)
+{
+	struct shared_anon_vma *shared;
+
+	shared = __containerof(vma, struct shared_anon_vma, vma);
+	return __containerof(shared, struct shared_anon_attachment_vma, shared);
+}
+
+static int attachment_alloc(struct uk_alloc *alloc,
+			    const struct uk_vma_shared_anon_attachment *args,
+			    struct uk_vma **out)
+{
+	struct shared_anon_attachment_vma *vma;
+
+	vma = uk_malloc(alloc, sizeof(*vma));
+	if (!vma)
+		return -ENOMEM;
+	vma->shared.vma.name = NULL;
+	vma->shared.backing = args->backing;
+	vma->shared.first = 0;
+	vma->attachment = *args;
+	uk_refcount_acquire(&args->backing->refs);
+	args->attach(args->arg);
+	*out = &vma->shared.vma;
+	return 0;
+}
+
+static int attachment_new(struct uk_vas *vas, __vaddr_t addr __unused,
+			  __sz len, void *data, unsigned long attr,
+			  unsigned long *flags __unused, struct uk_vma **out)
+{
+	const struct uk_vma_shared_anon_attachment *args = data;
+
+	if (len / UK_PAGING_PAGE_SIZE != args->backing->count)
+		return -EINVAL;
+	if (args->readonly && (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+		return -EACCES;
+	return attachment_alloc(vas->a, args, out);
+}
+
+static int attachment_clone(struct uk_vma *vma, struct uk_vas *dst,
+			    struct uk_vma **out)
+{
+	struct shared_anon_attachment_vma *map = shared_anon_attachment(vma);
+
+	return attachment_alloc(dst->a, &map->attachment, out);
+}
+
+static void attachment_destroy(struct uk_vma *vma)
+{
+	struct shared_anon_attachment_vma *map = shared_anon_attachment(vma);
+
+	map->attachment.detach(map->attachment.arg);
+	shared_anon_destroy(vma);
+}
+
+static int attachment_check_attr(struct uk_vma *vma, unsigned long attr)
+{
+	struct shared_anon_attachment_vma *map = shared_anon_attachment(vma);
+
+	if (map->attachment.readonly && (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+		return -EACCES;
+	return 0;
+}
+
+const struct uk_vma_ops uk_vma_shared_anon_attachment_ops = {
+	.clone_cow = attachment_clone,
+	.shared_id = shared_anon_id,
+	.new = attachment_new,
+	.destroy = attachment_destroy,
+	.fault = shared_anon_fault,
+	.unmap = shared_anon_unmap,
+	.split = uk_vma_op_deny,
+	.merge = uk_vma_op_deny,
+	.check_attr = attachment_check_attr,
 	.set_attr = uk_vma_op_set_attr,
 	.advise = shared_anon_advise,
 };

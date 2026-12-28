@@ -461,9 +461,11 @@ struct uk_vma_ops {
 			    struct uk_vma_file_read *read);
 #endif
 
-#if CONFIG_LIBUKVMEM_FILE_BACKING
+#if CONFIG_LIBUKVMEM_FILE_BACKING || CONFIG_LIBUKVMEM_ANON_COW
 	/* Validate a permission change without altering the page table. */
 	int (*check_attr)(struct uk_vma *vma, unsigned long attr);
+#endif
+#if CONFIG_LIBUKVMEM_FILE_BACKING
 	/* Capture a backing reference under the VAS lock without file I/O. */
 	void (*sync_prepare)(struct uk_vma *vma, struct uk_vma_sync *sync);
 #endif
@@ -876,6 +878,12 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 /** Unmap the whole VMA containing addr. */
 int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr);
 #endif /* CONFIG_HAVE_SMP */
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+/** Atomically unmap the VMA starting at addr if its backend matches. */
+int uk_vma_unmap_at_exact(struct uk_vas *vas, __vaddr_t addr,
+			  const struct uk_vma_ops *ops);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /**
  * Changes the paging attributes in the specified virtual address range.

@@ -23,6 +23,7 @@ uk_vma_shared_id
 uk_vma_map
 uk_vma_unmap
 uk_vma_unmap_at
+uk_vma_unmap_at_exact
 uk_vma_set_attr
 uk_vma_sync
 uk_vma_advise
@@ -30,6 +31,9 @@ uk_vma_advise
 uk_vma_anon_ops
 uk_vma_cow_anon_ops
 uk_vma_shared_anon_ops
+uk_vma_shared_anon_attachment_ops
+uk_vma_shared_anon_create
+uk_vma_shared_anon_release
 uk_vma_dma_ops
 uk_vma_rsvd_ops
 uk_vma_stack_ops
