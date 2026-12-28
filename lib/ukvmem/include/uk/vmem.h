@@ -34,10 +34,18 @@
  * are supported.                        └───────────────────────┘ 0xffffff...f
  */
 
+#include <stdbool.h>
+
 #include <uk/config.h>
+#if CONFIG_HAVE_SMP
+#include <uk/arch/spinlock.h>
+#endif /* CONFIG_HAVE_SMP */
 #include <uk/arch/types.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/refcount.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #endif /* CONFIG_LIBUKPAGING */
@@ -47,14 +55,37 @@ extern "C" {
 #endif
 
 struct uk_pagetable;
+#if CONFIG_LIBUKVMEM_ANON_COW
+struct vmem_cow;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 struct uk_vma;
 struct uk_vma_ops;
+#if CONFIG_HAVE_SMP
+struct vmem_update;
+#endif /* CONFIG_HAVE_SMP */
 
-/** Virtual address space (VAS) */
+/** Virtual address space (VAS)
+ *
+ * On SMP every function that maps, unmaps, or changes a VMA or destroys the
+ * VAS may wait until the other CPUs have invalidated their TLBs. Call these
+ * functions with IRQs enabled and without a lock held. Faults on absent pages
+ * can proceed with IRQs masked, including during COW TLB completion. A COW
+ * write fault that must change a present mapping or wait for its replacement
+ * returns -EWOULDBLOCK if the interrupted context had IRQs masked. Kernel
+ * code with IRQs masked must run on a stack outside private COW mappings,
+ * including when it changes the active VAS directly.
+ */
 struct uk_vas {
 	/** Allocator to use for VMAs */
 	struct uk_alloc *a;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	struct vmem_cow *cow;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	__atomic refs;
+	void (*release)(struct uk_vas *vas);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #ifdef CONFIG_LIBUKPAGING
 	/** Page table that represents the virtual address space */
@@ -62,10 +93,30 @@ struct uk_vas {
 
 	/** Base address where to start putting new VMAs */
 	__vaddr_t vma_base;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	__vaddr_t range_start;
+	__vaddr_t range_end;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #endif /* CONFIG_LIBUKPAGING */
 
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
+#if CONFIG_LIBUKVMEM_FILE_RELOAD
+	/* Pages whose new contents are being read without the lock */
+	struct uk_list_head reloads;
+#endif
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+#endif
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING
+	struct vmem_update *update;
+#endif
+#if CONFIG_HAVE_SMP
+	/* Changes that wait for other CPUs to confirm their TLB invalidation.
+	 * No further change may begin until all of them have finished.
+	 */
+	unsigned int completing;
+#endif /* CONFIG_HAVE_SMP */
 
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
@@ -73,15 +124,22 @@ struct uk_vas {
 };
 
 /**
- * Returns the current paging flag and temporarily disables demand-paging for
- * the address space.
+ * Returns the current paging state and temporarily disables demand-paging.
+ * On SMP this applies to the calling CPU. Restore the state before yielding.
+ * Until then an access may also fail if another CPU changes mappings close to
+ * the accessed address at the same time.
  *
  * @param vas
  *   The address space to disable paging for
  *
  * @return
- *   The current paging flag
+ *   The state to pass to uk_vas_paging_restoref()
  */
+#if CONFIG_HAVE_SMP
+unsigned long uk_vas_paging_savef(struct uk_vas *vas);
+void uk_vas_paging_restoref(struct uk_vas *vas, unsigned long state);
+bool uk_vas_paging_enabled(struct uk_vas *vas);
+#else /* !CONFIG_HAVE_SMP */
 static inline unsigned long uk_vas_paging_savef(struct uk_vas *vas)
 {
 	unsigned long saved_flags = vas->flags;
@@ -103,6 +161,12 @@ static inline void uk_vas_paging_restoref(struct uk_vas *vas,
 {
 	vas->flags = (vas->flags & ~UK_VAS_FLAG_NO_PAGING) | flag;
 }
+
+static inline bool uk_vas_paging_enabled(struct uk_vas *vas)
+{
+	return vas && !(vas->flags & UK_VAS_FLAG_NO_PAGING);
+}
+#endif /* !CONFIG_HAVE_SMP */
 
 /** Virtual memory area (VMA) */
 struct uk_vma {
@@ -137,6 +201,22 @@ static inline __sz uk_vma_len(struct uk_vma *vma)
 
 	return vma->end - vma->start;
 }
+
+#if CONFIG_LIBUKVMEM_ANON_COW
+struct uk_paging_batch;
+
+/**
+ * Complete ownership of a proposed mapping under the VAS and paging locks.
+ * A zero status commits it and any other status discards it. Keep the
+ * descriptor alive until the callback. A non-NULL batch keeps replaced
+ * mappings alive until TLB invalidation completes. The callback must not
+ * block or reenter the VAS or paging code.
+ */
+struct uk_vm_fault_op {
+	void (*result)(struct uk_vm_fault_op *op, int status,
+		       struct uk_paging_batch *batch);
+};
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /** Page fault context */
 struct uk_vm_fault {
@@ -176,6 +256,9 @@ struct uk_vm_fault {
 #define UK_VMA_FAULT_MISCONFIG		0x08 /* Misconfiguration in PT */
 
 #define UK_VMA_FAULT_SOFT		0x10 /* Software-generated fault */
+#if CONFIG_LIBUKVMEM_ANON_COW
+#define UK_VMA_FAULT_IRQS_ENABLED	0x20 /* In the interrupted context */
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	const unsigned int type;
 
 	/**
@@ -190,11 +273,52 @@ struct uk_vm_fault {
 
 	/** Trap frame */
 	struct uk_lcpu_regs *regs;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	/** Set by a backend that needs to commit or undo a new mapping. */
+	struct uk_vm_fault_op **operation;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 #endif /* CONFIG_LIBUKPAGING */
 };
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+/**
+ * Populate a page-aligned device buffer and detach any COW-shared private
+ * page before translating its address. Call with IRQs enabled. The caller
+ * keeps the mapping live and excludes VAS cloning through DMA completion.
+ */
+int uk_vas_prepare_dma(struct uk_vas *vas, __vaddr_t addr, __sz len);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+
 /** VMA operations */
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+/* A reference to a backing object that can be used after unlocking the VAS. */
+struct uk_vma_sync {
+	const void *target;
+	int (*writeback)(const void *target);
+	void (*release)(const void *target);
+};
+#endif
+
+#if CONFIG_LIBUKVMEM_FILE_RELOAD
+struct uk_vma_file_read {
+	const void *file;
+	__off offset;
+	int (*read)(const void *file, void *dst, __sz len, __off offset);
+	void (*release)(const void *file);
+};
+#endif
+
 struct uk_vma_ops {
+#if CONFIG_LIBUKVMEM_ANON_COW
+	/**
+	 * Prepare backend metadata for a VMA in an unpublished clone. This
+	 * runs under the source VAS lock on SMP. Leave *out NULL to use the
+	 * default base VMA allocation. The caller copies the base fields.
+	 * No callback means this mapping cannot be cloned.
+	 */
+	int (*clone_cow)(struct uk_vma *vma, struct uk_vas *dst,
+			 struct uk_vma **out);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	/**
 	 * Returns the base virtual address from which to begin the search for
 	 * a large enough hole to allocate.
@@ -273,6 +397,12 @@ struct uk_vma_ops {
 	 * The handler may use a temporary mapping (see uk_paging_page_kmap())
 	 * to initialize the physical memory.
 	 *
+	 * On SMP the handler runs with the VAS lock held and local IRQs
+	 * disabled. It is not called if the access has become valid in the
+	 * meantime. The handler may only replace a present mapping if the
+	 * access that raised the fault happened with IRQs enabled and without
+	 * a lock held, because this waits for the other CPUs.
+	 *
 	 * Cannot be __NULL, if the VMA should map physical memory.
 	 *
 	 * @param vma
@@ -286,6 +416,32 @@ struct uk_vma_ops {
 	 *   0 on success, a negative errno error otherwise
 	 */
 	int (*fault)(struct uk_vma *vma, struct uk_vm_fault *fault);
+
+#if CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_FILE_BACKING || \
+	CONFIG_LIBUKVMEM_FILE_RELOAD
+	/**
+	 * Read a range into unpublished memory in thread context before a
+	 * populated mapping is installed. The offset is relative to the VMA.
+	 */
+	int (*populate_read)(struct uk_vma *vma, void *dst, __sz len, __sz off);
+#endif
+
+#if CONFIG_LIBUKVMEM_FILE_RELOAD
+	/* Hold a file reference for an unlocked, VMA-relative read. */
+	int (*read_prepare)(struct uk_vma *vma, __sz off,
+			    struct uk_vma_file_read *read);
+#endif
+
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+	/* Validate a permission change without altering the page table. */
+	int (*check_attr)(struct uk_vma *vma, unsigned long attr);
+	/* Capture a backing reference under the VAS lock without file I/O. */
+	void (*sync_prepare)(struct uk_vma *vma, struct uk_vma_sync *sync);
+#endif
+#if CONFIG_LIBUKVMEM_FILE_COW
+	/* Eagerly prepared pages use the address space's COW ownership. */
+	bool cow_pages;
+#endif
 
 	/**
 	 * Unmaps a range of the VMA. It is the handler's responsibily to
@@ -391,9 +547,27 @@ struct uk_vma_ops {
 };
 
 /**
- * Returns the currently active virtual address space.
+ * Returns the virtual address space registered on the calling CPU, or NULL
+ * if no virtual address space is registered there.
+ *
+ * A secondary CPU started directly with uk_lcpu_start() must call
+ * uk_vas_set_active() before using operations that require an active VAS.
  */
 struct uk_vas *uk_vas_get_active(void);
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/** Bounds of the root entry shared by all thread address spaces. */
+#define UK_VAS_KERNEL_END UK_PAL_PAGE_Lx_SIZE(UK_PAL_PT_LEVELS - 1)
+
+/** Publish the boot VAS after validating the resident exception state. */
+int uk_vas_set_kernel(struct uk_vas *vas);
+
+/** Return the boot VAS, which remains live throughout scheduler operation. */
+struct uk_vas *uk_vas_get_kernel(void);
+
+/** Return the VAS that owns the mapping at vaddr. */
+struct uk_vas *uk_vas_get_owner(struct uk_vas *vas, __vaddr_t vaddr);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 /**
  * Switches the currently active virtual address space.
@@ -414,13 +588,42 @@ int uk_vas_set_active(struct uk_vas *vas);
  * @param pt
  *   The page table to use for the address space
  * @param a
- *   Pointer to an allocator that should be used to allocate VMA metadata
+ *   Pointer to an allocator that should be used to allocate VMA metadata.
+ *   On SMP, allocating and freeing VMA metadata must not fault into this VAS.
  *
  * @return
  *   0 on success, a negative errno error otherwise
  */
 int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt,
 		struct uk_alloc *a);
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * Limit VMA placement to [start, end). The caller exclusively owns the empty,
+ * inactive VAS until configuration is complete. Existing PTEs are unchanged.
+ */
+int uk_vas_set_bounds(struct uk_vas *vas, __vaddr_t start, __vaddr_t end);
+
+/**
+ * Initialize an owned VAS with one caller reference. Binding a thread to the
+ * VAS holds a reference until the thread is rebound or its stack is freed.
+ * The final callback owns all teardown and runs with interrupts enabled and
+ * outside scheduler and paging locks.
+ */
+int uk_vas_init_owned(struct uk_vas *vas, struct uk_pagetable *pt,
+		      struct uk_alloc *a, void (*release)(struct uk_vas *));
+
+/** Acquire a reference to a VAS the caller already keeps alive. */
+struct uk_vas *uk_vas_get(struct uk_vas *vas);
+
+/** Release a reference. A last reference requires a schedulable context. */
+void uk_vas_put(struct uk_vas *vas);
+
+static inline bool uk_vas_is_owned(const struct uk_vas *vas)
+{
+	return vas && vas->release;
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 /**
  * Unmaps and frees all VMAs in the virtual address space and finalizes the
@@ -434,6 +637,9 @@ void uk_vas_destroy(struct uk_vas *vas);
 
 /**
  * Returns the virtual memory area at the given virtual address.
+ *
+ * On SMP the lookup releases the VAS lock before returning. The caller must
+ * own the VMA and keep it alive while using the returned pointer.
  *
  * @param vas
  *   The virtual address space to operate on
@@ -603,6 +809,11 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		 unsigned long flags);
 
+#if CONFIG_HAVE_SMP
+/** Unmap the whole VMA containing addr. */
+int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr);
+#endif /* CONFIG_HAVE_SMP */
+
 /**
  * Changes the paging attributes in the specified virtual address range.
  *
@@ -629,6 +840,11 @@ int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
  */
 int uk_vma_set_attr(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		    unsigned long attr, unsigned long flags);
+
+#if CONFIG_LIBUKVMEM_FILE_BACKING
+/* Synchronize the shared backing objects in a fully mapped address range. */
+int uk_vma_sync(struct uk_vas *vas, __vaddr_t addr, __sz len);
+#endif
 
 /* VMA advices */
 #define UK_VMA_ADV_DONTNEED		0x01 /* Physical memory can be freed */

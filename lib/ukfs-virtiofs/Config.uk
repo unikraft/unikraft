@@ -16,4 +16,10 @@ config LIBUKFS_VIRTIOFS_IOMEM
 		Support for the ukfile mem() operation, required for supporting
 		shared file mappings.
 
+config LIBUKFS_VIRTIOFS_IOMEM_TEST
+	bool "Test VirtioFS cached transfers"
+	depends on LIBUKFS_VIRTIOFS_IOMEM
+	select LIBUKTEST
+	default n
+
 endif
