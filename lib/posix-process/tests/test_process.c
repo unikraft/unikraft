@@ -50,6 +50,78 @@ UK_TESTCASE(posix_process, release_unstarted_thread)
 	UK_TEST_EXPECT_PTR_EQ(pid2pprocess(UK_PID_INIT), process);
 }
 
+static struct uk_thread *test_thread_create(void)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+
+	return uk_thread_create_container(a, NULL, 0, a, 0, a, true,
+					  "posix-process-test", NULL, NULL);
+}
+
+/* Drops the POSIX thread and leaves its process behind without a signal */
+static void test_thread_leave(struct posix_thread *pthread)
+{
+	unsigned long flags = pprocess_lock_acquire();
+
+	pprocess_claim_pthread_locked(pthread);
+	pprocess_lock_release(flags);
+	pprocess_release_pthread(pthread);
+}
+
+/* Allocates every TID once and counts how often it gets the given one */
+static unsigned int test_tid_rounds(struct posix_process *process,
+				    struct uk_thread *thread, pid_t tid)
+{
+	struct posix_thread *pthread;
+	unsigned int found = 0;
+
+	for (unsigned int i = 0; i < TIDMAP_SIZE; i++) {
+		pthread = pprocess_create_pthread(process, thread);
+		if (PTRISERR(pthread))
+			break;
+		found += pthread->tid == tid;
+		test_thread_leave(pthread);
+	}
+	return found;
+}
+
+UK_TESTCASE(posix_process, reserve_pid_until_release)
+{
+	struct uk_alloc *a = uk_alloc_get_default();
+	struct uk_thread *leader, *thread;
+	struct posix_process *init, *process;
+	unsigned int found;
+	pid_t pid;
+
+	init = pid2pprocess(UK_PID_INIT);
+	if (!init || CONFIG_LIBPOSIX_PROCESS_MAX_PID < 4)
+		return;
+	leader = test_thread_create();
+	thread = test_thread_create();
+	UK_TEST_EXPECT(leader && thread);
+	if (!leader || !thread)
+		goto release;
+	process = pprocess_create(a, leader, NULL);
+	UK_TEST_EXPECT(!PTRISERR(process));
+	if (PTRISERR(process))
+		goto release;
+	pid = process->pid;
+	test_thread_leave(uk_thread_uktls_var(leader, pthread_self));
+
+	found = test_tid_rounds(init, thread, pid);
+	UK_TEST_EXPECT_SNUM_EQ(found, 0);
+	UK_TEST_EXPECT_PTR_EQ(pid2pprocess(pid), process);
+
+	pprocess_release(process);
+	found = test_tid_rounds(init, thread, pid);
+	UK_TEST_EXPECT(found > 0);
+release:
+	if (leader)
+		uk_thread_release(leader);
+	if (thread)
+		uk_thread_release(thread);
+}
+
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 struct signal_alloc_probe {
 	struct uk_alloc *backing;

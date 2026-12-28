@@ -294,9 +294,8 @@ void pprocess_release_pthread(struct posix_thread *pthread)
 	uk_thread_uktls_var(pthread->thread, pthread_self) = NULL;
 	UK_ASSERT(uk_list_empty(&pthread->thread_list_entry));
 	__atomic_store_n(&tid_thread[pthread->tid], NULL, __ATOMIC_RELEASE);
-#if CONFIG_HAVE_SMP
+	/* The number stays reserved while it is the PID of a process */
 	if (!pid_process[pthread->tid])
-#endif
 		uk_clear_bit(pthread->tid, tid_map);
 	pprocess_lock_release(flags);
 
@@ -617,10 +616,8 @@ void pprocess_release(struct posix_process *pprocess)
 			uk_list_del_init(&pprocess->child_list_entry);
 		pid = pprocess->pid;
 		__atomic_store_n(&pid_process[pid], NULL, __ATOMIC_RELEASE);
-#if CONFIG_HAVE_SMP
 		if (!tid_thread[pid])
 			uk_clear_bit(pid, tid_map);
-#endif
 		pprocess_lock_release(flags);
 	}
 
