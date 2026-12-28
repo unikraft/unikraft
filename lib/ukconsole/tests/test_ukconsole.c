@@ -4,6 +4,10 @@
  * You may not use this file except in compliance with the License.
  */
 
+#include <errno.h>
+#include <string.h>
+
+#include <uk/arch/limits.h>
 #include <uk/prio.h>
 #include <uk/print.h>
 #include <uk/console.h>
@@ -176,5 +180,99 @@ UK_TESTCASE(uk_console_testsuite, writes_complete_kernel_lines)
 	UK_TEST_EXPECT(is_captured_line(&capture->records[3], "xxxxxxxx"));
 }
 #endif /* CONFIG_LIBUKPRINT_PRINTK */
+
+struct vector_console {
+	struct uk_console dev;
+	char bytes[8];
+	__sz room;
+	__sz written;
+	unsigned int calls;
+	unsigned int masked_calls;
+	unsigned int fail_at;
+};
+
+static __isr __ssz vector_console_write(struct uk_console *dev,
+					const char *buf, __sz len)
+{
+	struct vector_console *test =
+		__containerof(dev, struct vector_console, dev);
+
+	test->calls++;
+	test->masked_calls += !!uk_lcpu_irqs_disabled();
+	if (test->calls == test->fail_at)
+		return -EIO;
+	len = MIN(len, test->room);
+	for (__sz i = 0; i < len; i++)
+		test->bytes[test->written + i] = buf[i];
+	test->written += len;
+	test->room -= len;
+	return len;
+}
+
+static const struct uk_console_ops vector_ops = {
+	.out = vector_console_write,
+	.emerg_out = vector_console_write,
+};
+
+UK_TESTCASE(uk_console_testsuite, writes_vectors_with_irqs_masked)
+{
+	struct vector_console test = { .room = sizeof(test.bytes) };
+	const struct uk_console_iovec line[] = {
+		{ .buf = "ab", .len = 2 },
+		{ .buf = "\r\n", .len = 2 },
+	};
+	int masked_before = uk_lcpu_irqs_disabled();
+	__ssz ret;
+
+	uk_console_init(&test.dev, "vector", &vector_ops, 0,
+			UK_CONSOLE_CLASS_NONE);
+	ret = uk_console_out_directv(&test.dev, line, ARRAY_SIZE(line));
+	UK_TEST_EXPECT_SNUM_EQ(ret, 4);
+	UK_TEST_EXPECT_SNUM_EQ(uk_console_emerg_out_direct(&test.dev, "!", 1),
+			       1);
+	UK_TEST_EXPECT_SNUM_EQ(test.calls, 3);
+	UK_TEST_EXPECT_SNUM_EQ(test.masked_calls, 3);
+	UK_TEST_EXPECT_SNUM_EQ(uk_lcpu_irqs_disabled(), masked_before);
+	UK_TEST_EXPECT_BYTES_EQ(test.bytes, "ab\r\n!", 5);
+}
+
+UK_TESTCASE(uk_console_testsuite, validates_vectors_and_handles_short_writes)
+{
+	struct vector_console test = { .room = 3 };
+	const struct uk_console_iovec line[] = {
+		{ .buf = "ab", .len = 2 },
+		{ .buf = "\r\n", .len = 2 },
+		{ .buf = "ignored", .len = 7 },
+	};
+	const struct uk_console_iovec invalid[] = {
+		{ .buf = "a", .len = 1 },
+		{ .buf = NULL, .len = 1 },
+	};
+	const struct uk_console_iovec overflow[] = {
+		{ .buf = "a", .len = (__sz)__SSZ_MAX },
+		{ .buf = "b", .len = 1 },
+	};
+	__ssz ret;
+
+	uk_console_init(&test.dev, "short", &vector_ops, 0,
+			UK_CONSOLE_CLASS_NONE);
+	ret = uk_console_out_directv(&test.dev, invalid, ARRAY_SIZE(invalid));
+	UK_TEST_EXPECT_SNUM_EQ(ret, -EINVAL);
+	ret = uk_console_out_directv(&test.dev, overflow, ARRAY_SIZE(overflow));
+	UK_TEST_EXPECT_SNUM_EQ(ret, -EOVERFLOW);
+	UK_TEST_EXPECT_ZERO(test.calls);
+
+	ret = uk_console_out_directv(&test.dev, line, ARRAY_SIZE(line));
+	UK_TEST_EXPECT_SNUM_EQ(ret, 3);
+	UK_TEST_EXPECT_SNUM_EQ(test.calls, 2);
+	UK_TEST_EXPECT_BYTES_EQ(test.bytes, "ab\r", 3);
+	test.room = 4;
+	test.fail_at = 4;
+	ret = uk_console_out_directv(&test.dev, line, ARRAY_SIZE(line));
+	UK_TEST_EXPECT_SNUM_EQ(ret, -EIO);
+	UK_TEST_EXPECT_SNUM_EQ(test.calls, 4);
+	UK_TEST_EXPECT_SNUM_EQ(test.masked_calls, 4);
+	UK_TEST_EXPECT_SNUM_EQ(uk_console_out_direct(&test.dev, "!", 1), 1);
+}
 
 uk_testsuite_register(uk_console_testsuite, NULL);
