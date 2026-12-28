@@ -24,9 +24,8 @@
 	(UK_PAGING_PAGE_SIZE * HEAP_PAGES)
 
 #if CONFIG_LIBUKVMEM
-int pprocess_brk_init_zone(struct posix_process *pprocess)
+static int pprocess_brk_map_zone(struct uk_vas *vas, void **base)
 {
-	struct uk_vas *vas = pprocess_get_vas(pprocess);
 	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
 	__vaddr_t va = UK_PAGING_VADDR_ANY;
 	int rc;
@@ -41,9 +40,15 @@ int pprocess_brk_init_zone(struct posix_process *pprocess)
 	if (unlikely(rc))
 		return rc;
 
-	pprocess->brk_ctx.base = (void *)va;
+	*base = (void *)va;
 
 	return 0;
+}
+
+int pprocess_brk_init_zone(struct posix_process *pprocess)
+{
+	return pprocess_brk_map_zone(pprocess_get_vas(pprocess),
+				     &pprocess->brk_ctx.base);
 }
 #else /* !CONFIG_LIBUKVMEM */
 int pprocess_brk_init_zone(struct posix_process *pprocess)
@@ -115,11 +120,27 @@ static inline int pprocess_brk_free_zone(struct posix_process *pprocess)
 }
 #endif /* !CONFIG_LIBUKVMEM */
 
+static void pprocess_brk_release_zone(struct posix_process *pprocess)
+{
+	int rc;
+
+	uk_pr_debug("Freeing brk heap region: %p-%p\n",
+		    pprocess->brk_ctx.base,
+		    (__u8 *)pprocess->brk_ctx.base + HEAP_LEN);
+
+	rc = pprocess_brk_free_zone(pprocess);
+	if (unlikely(rc))
+		UK_CRASH("Failed to free brk space (%lu KiB).\n",
+			 (__u64)HEAP_LEN / 1024);
+
+	pprocess->brk_ctx.pos = 0;
+	pprocess->brk_ctx.base = __NULL;
+}
+
 static int pprocess_brk_free(void *arg)
 {
 	struct posix_process_ppexit_event_data *event_data;
 	struct posix_process *pprocess;
-	int rc;
 
 	UK_ASSERT(arg);
 
@@ -147,17 +168,7 @@ static int pprocess_brk_free(void *arg)
 	 * TODO: Reconsider synchronization approach when ukvmem API might lead
 	 * to thread yielding.
 	 */
-	uk_pr_debug("Freeing brk heap region: %p-%p\n",
-		    pprocess->brk_ctx.base,
-		    (__u8 *)pprocess->brk_ctx.base + HEAP_LEN);
-
-	rc = pprocess_brk_free_zone(pprocess);
-	if (unlikely(rc))
-		UK_CRASH("Failed to free brk space (%lu KiB).\n",
-			 (__u64)HEAP_LEN / 1024);
-
-	pprocess->brk_ctx.pos = 0;
-	pprocess->brk_ctx.base = __NULL;
+	pprocess_brk_release_zone(pprocess);
 
 	return 0;
 }
