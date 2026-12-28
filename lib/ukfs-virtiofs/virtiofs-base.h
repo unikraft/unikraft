@@ -26,6 +26,7 @@ struct viofs_dev;
 
 struct viofs_node {
 	uint64_t inode;
+	uint64_t nlookup; /* Lookup references on the device; see dev->maplk */
 	uint64_t fh;
 	UK_RB_ENTRY(viofs_node) rb_entry; /* Link in inode mapping */
 	struct viofs_dev *dev;
@@ -44,6 +45,7 @@ void virtiofs_init_node(struct viofs_node *n, struct viofs_dev *dev,
 			uint64_t inode, struct viofs_node *parent)
 {
 	n->inode = inode;
+	n->nlookup = 1;
 	n->dev = dev;
 	n->parent = parent;
 	n->flags = 0;
@@ -105,7 +107,7 @@ ssize_t virtiofs_file_read(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_read_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, UINT32_MAX),
 		.flags = flags
 	};
 
@@ -120,7 +122,7 @@ ssize_t virtiofs_file_write(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_write_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, UINT32_MAX),
 		.flags = flags
 	};
 

@@ -42,7 +42,7 @@ UK_CTASSERT(__offsetof(struct uk_fs_dirent, d_name) ==
  * alignment requirements for a following dirent64.
  */
 #define UKFS_DIRENT_RECLEN(namelen) \
-	ALIGN_UP(sizeof(struct uk_fs_dirent) + (namelen) + 1, \
+	ALIGN_UP(__offsetof(struct uk_fs_dirent, d_name) + (namelen) + 1, \
 		 __alignof__(struct dirent64))
 
 /**

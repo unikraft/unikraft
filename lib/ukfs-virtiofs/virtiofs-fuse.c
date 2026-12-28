@@ -228,6 +228,14 @@ int virtiofs_fuse_init(struct virtiofs_fuse_dev *fdev)
 		goto err_destroy;
 	}
 
+	/* Check maximum size of a write; we depend on it for every write */
+	if (unlikely(paylen < FIELDLEN(struct fuse_init_out, max_write) ||
+		     !out.max_write)) {
+		err = -EPROTO;
+		goto err_destroy;
+	}
+	fdev->max_write = out.max_write;
+
 	return 0;
 
 err_destroy:
@@ -608,7 +616,7 @@ int virtiofs_fuse_link(struct virtiofs_fuse_dev *fdev, uint64_t node,
 }
 
 int virtiofs_fuse_open(struct virtiofs_fuse_dev *fdev, uint64_t node,
-		       uint32_t flags, struct fuse_open_out *out)
+		       bool dir, uint32_t flags, struct fuse_open_out *out)
 {
 	struct fuse_in_header hdr = {
 		.nodeid = node
@@ -625,7 +633,7 @@ int virtiofs_fuse_open(struct virtiofs_fuse_dev *fdev, uint64_t node,
 	};
 	ssize_t rlen;
 
-	init_hdr(fdev, &hdr, FUSE_OPEN, sizeof(in));
+	init_hdr(fdev, &hdr, dir ? FUSE_OPENDIR : FUSE_OPEN, sizeof(in));
 	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 2);
 	return check_reply_payload(rlen, &ohdr, sizeof(*out));
 }
@@ -664,32 +672,55 @@ ssize_t virtiofs_fuse_write(struct virtiofs_fuse_dev *fdev, uint64_t node,
 	struct fuse_in_header hdr = {
 		.nodeid = node
 	};
+	struct fuse_write_in win = *in;
 	struct fuse_write_out out;
 	struct fuse_out_header ohdr;
 	const struct uk_virtiofs_iovec ihdr_iov[] = {
 		{ &hdr, sizeof(hdr) },
-		{ (void *)in, sizeof(*in) },
+		{ &win, sizeof(win) },
 	};
 	const struct uk_virtiofs_iovec ohdr_iov[] = {
 		{ &ohdr, sizeof(ohdr) },
 		{ &out, sizeof(out) }
 	};
-	const struct uk_virtiofs_iovecs iovecs[] = {
-		{ ihdr_iov, 2 },
-		{ (const struct uk_virtiofs_iovec *)write_iov, iovcnt },
-		{ ohdr_iov, 2 }
-	};
+	struct uk_virtiofs_iovec last;
+	size_t whole = 0;
 	size_t paylen;
+	size_t rem;
 	ssize_t rlen;
 	int err;
 
-	if (unlikely(!payload_sum(&paylen, sizeof(*in), in->size)))
+	/* The device may reject a write above its maximum size, and the data
+	 * must have exactly the size in the request. Send all buffers that fit
+	 * and, if there is room left, the start of the next one.
+	 */
+	win.size = MIN(in->size, fdev->max_write);
+	rem = win.size;
+	while (whole < iovcnt && write_iov[whole].iov_len <= rem)
+		rem -= write_iov[whole++].iov_len;
+	if (rem) {
+		UK_ASSERT(whole < iovcnt);
+		last.iov_base = write_iov[whole].iov_base;
+		last.iov_len = rem;
+	}
+
+	const struct uk_virtiofs_iovecs iovecs[] = {
+		{ ihdr_iov, 2 },
+		{ (const struct uk_virtiofs_iovec *)write_iov, whole },
+		{ &last, !!rem },
+		{ ohdr_iov, 2 }
+	};
+
+	if (unlikely(!payload_sum(&paylen, sizeof(win), win.size)))
 		return -EDOM;
 
 	init_hdr(fdev, &hdr, FUSE_WRITE, paylen);
-	rlen = uk_virtiofs_request_vec(fdev->dev, iovecs, 3, 2 + iovcnt, 2);
+	rlen = uk_virtiofs_request_vec(fdev->dev, iovecs, 4, 2 + whole + !!rem,
+				       2);
 	if (unlikely((err = check_reply_payload(rlen, &ohdr, sizeof(out)))))
 		return err;
+	if (unlikely(out.size > win.size))
+		return -EIO; /* Device is talking nonsense */
 	return out.size;
 }
 
@@ -713,7 +744,7 @@ int virtiofs_fuse_statfs(struct virtiofs_fuse_dev *fdev,
 }
 
 int virtiofs_fuse_release(struct virtiofs_fuse_dev *fdev,
-			  uint64_t node, uint64_t fh)
+			  uint64_t node, bool dir, uint64_t fh)
 {
 	struct fuse_in_header hdr = {
 		.nodeid = node
@@ -729,13 +760,14 @@ int virtiofs_fuse_release(struct virtiofs_fuse_dev *fdev,
 	};
 	ssize_t rlen;
 
-	init_hdr(fdev, &hdr, FUSE_RELEASE, sizeof(in));
+	init_hdr(fdev, &hdr, dir ? FUSE_RELEASEDIR : FUSE_RELEASE, sizeof(in));
 	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 1);
 	return check_reply(rlen, &ohdr);
 }
 
 int virtiofs_fuse_fsync(struct virtiofs_fuse_dev *fdev,
-			uint64_t node, uint64_t fh, uint32_t fsync_flags)
+			uint64_t node, bool dir, uint64_t fh,
+			uint32_t fsync_flags)
 {
 	struct fuse_in_header hdr = {
 		.nodeid = node
@@ -752,7 +784,7 @@ int virtiofs_fuse_fsync(struct virtiofs_fuse_dev *fdev,
 	};
 	ssize_t rlen;
 
-	init_hdr(fdev, &hdr, FUSE_FSYNC, sizeof(in));
+	init_hdr(fdev, &hdr, dir ? FUSE_FSYNCDIR : FUSE_FSYNC, sizeof(in));
 	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 1);
 	return check_reply(rlen, &ohdr);
 }

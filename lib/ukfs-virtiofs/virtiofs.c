@@ -264,7 +264,9 @@ void virtiofs_node_close(struct viofs_node *n)
 	int r;
 
 	if (n->flags & VIRTIOFS_NODE_OPEN) {
-		r = virtiofs_fuse_release(&n->dev->fdev, n->inode, n->fh);
+		r = virtiofs_fuse_release(&n->dev->fdev, n->inode,
+					  virtiofs_node_fmode(n) == S_IFDIR,
+					  n->fh);
 
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
@@ -279,7 +281,7 @@ void virtiofs_node_forget(struct viofs_node *n)
 {
 	int r;
 
-	r = virtiofs_fuse_forget(&n->dev->fdev, n->inode, 1);
+	r = virtiofs_fuse_forget(&n->dev->fdev, n->inode, n->nlookup);
 	UK_ASSERT(r <= 0);
 	if (unlikely(r))
 		/* We cannot fail; log error */
@@ -353,15 +355,16 @@ int virtiofs_try_open(struct viofs_node *n)
 	int r;
 
 	if (virtiofs_node_fmode(n) == S_IFDIR) {
-		r = virtiofs_fuse_open(&n->dev->fdev, n->inode,
+		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, true,
 				       O_DIRECTORY, &out);
 	} else if (virtiofs_node_fmode(n) == S_IFLNK) {
-		r = virtiofs_fuse_open(&n->dev->fdev, n->inode,
+		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, false,
 				       O_NOFOLLOW | O_PATH, &out);
 	} else {
-		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, O_RDWR, &out);
+		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, false,
+				       O_RDWR, &out);
 		if (r == -EACCES)
-			r = virtiofs_fuse_open(&n->dev->fdev, n->inode,
+			r = virtiofs_fuse_open(&n->dev->fdev, n->inode, false,
 					       O_RDONLY, &out);
 	}
 	if (!r)
@@ -819,7 +822,9 @@ int virtiofs_fsync(struct viofs_node *n, uint32_t flags)
 			return r;
 	}
 	/* Send fsync to device */
-	return virtiofs_fuse_fsync(&n->dev->fdev, n->inode, n->fh, flags);
+	return virtiofs_fuse_fsync(&n->dev->fdev, n->inode,
+				   virtiofs_node_fmode(n) == S_IFDIR, n->fh,
+				   flags);
 }
 
 static
@@ -1046,6 +1051,9 @@ struct viofs_node *virtiofs_newnode(struct fuse_entry_out *out,
 	return newnode;
 }
 
+/* Return the node for a FUSE entry reply. The lookup reference that the device
+ * has added with the reply goes to the node, or is given back on error.
+ */
 static
 struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 				    struct viofs_node *parent)
@@ -1068,6 +1076,7 @@ struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 			}
 			/* Existing node; update attr after unlock */
 			update_attr = true;
+			newnode->nlookup++;
 		} else {
 			newnode = virtiofs_newnode(out, parent);
 			if (!PTRISERR(newnode)) {
@@ -1085,6 +1094,8 @@ struct viofs_node *virtiofs_getnode(struct fuse_entry_out *out,
 	}
 	if (update_attr)
 		newnode->attr = out->attr;
+	if (unlikely(PTRISERR(newnode)))
+		virtiofs_fuse_forget(&dev->fdev, out->nodeid, 1);
 	return newnode;
 }
 
@@ -1127,10 +1138,8 @@ int virtiofs_live_fs_lookup(struct viofs_node *n,
 		return r;
 
 	newnode = virtiofs_getnode(&out, n);
-	if (unlikely(PTRISERR(newnode))) {
-		r = PTR2ERR(newnode);
-		goto out_noderr;
-	}
+	if (unlikely(PTRISERR(newnode)))
+		return PTR2ERR(newnode);
 
 	switch (virtiofs_node_fmode(newnode)) {
 	case S_IFLNK:
@@ -1145,17 +1154,17 @@ int virtiofs_live_fs_lookup(struct viofs_node *n,
 		*nout = cur;
 		return UKFS_STOP_NOD;
 	default:
-		/* Unknown file type; forget & report not found */
+		/* Unknown file type; release & report not found */
 		/* TODO: handle special files */
 		virtiofs_live_release(newnode);
-		r = -ENOENT;
-		break;
+		return -ENOENT;
 	}
-
-out_noderr:
-	virtiofs_fuse_forget(&n->dev->fdev, out.nodeid, 1);
-	return r;
 }
+
+/* A dirent64 with its terminating NUL must not be larger than the FUSE dirent
+ * it is converted from, see virtiofs_live_fs_listdir().
+ */
+UK_CTASSERT(__offsetof(struct uk_fs_dirent, d_name) + 1 <= FUSE_NAME_OFFSET);
 
 static
 ssize_t virtiofs_live_fs_listdir(struct viofs_node *n, size_t *curp,
@@ -1344,11 +1353,39 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 	}
 }
 
+/* Requests that remove or rename a directory entry only contain its name, but
+ * the device may refuse them if it does not know the inode, which is the case
+ * if no node refers to it. Hold a lookup reference for the time of the request.
+ */
+static
+int virtiofs_name_acquire(struct viofs_node *dir, const char *name, size_t len,
+			  uint64_t *inode)
+{
+	struct fuse_entry_out out;
+	const union virtiofs_fuse_entry_outp op = { .full = &out };
+	int r;
+
+	r = virtiofs_fuse_lookup(&dir->dev->fdev, dir->inode, name, len,
+				 op, NULL);
+	UK_ASSERT(r <= 0);
+	if (unlikely(r))
+		return r;
+	*inode = out.nodeid;
+	return 0;
+}
+
+static
+void virtiofs_name_release(struct viofs_node *dir, uint64_t inode)
+{
+	virtiofs_fuse_forget(&dir->dev->fdev, inode, 1);
+}
+
 static
 int virtiofs_live_fs_unlink(struct viofs_node *n,
 			    const char *name, size_t len, unsigned int flags,
 			    unsigned long mntflags __unused)
 {
+	uint64_t inode;
 	int r;
 
 	/* Refuse to operate on '.' and '..' */
@@ -1356,16 +1393,23 @@ int virtiofs_live_fs_unlink(struct viofs_node *n,
 		     uk_fs_path_isdotdot(name, len)))
 		return -EINVAL;
 
+	r = virtiofs_name_acquire(n, name, len, &inode);
+	if (unlikely(r))
+		return r;
+
 	/* Mux between unlink & rmdir based on flags */
-	if (flags & UKFS_UNLINK_DIR)
-		return virtiofs_fuse_rmdir(&n->dev->fdev, n->inode, name, len);
-	else if (flags & UKFS_UNLINK_NODIR)
-		return virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
-	/* ... or try both */
-	r = virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
-	if (r == -EISDIR)
-		r = virtiofs_fuse_rmdir(&n->dev->fdev, n->inode,
-					name, len);
+	if (flags & UKFS_UNLINK_DIR) {
+		r = virtiofs_fuse_rmdir(&n->dev->fdev, n->inode, name, len);
+	} else if (flags & UKFS_UNLINK_NODIR) {
+		r = virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
+	} else {
+		/* ... or try both */
+		r = virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
+		if (r == -EISDIR)
+			r = virtiofs_fuse_rmdir(&n->dev->fdev, n->inode,
+						name, len);
+	}
+	virtiofs_name_release(n, inode);
 	return r;
 }
 
@@ -1376,15 +1420,24 @@ int virtiofs_live_fs_rename(struct viofs_node *n,
 			    const char *dname, size_t dlen,
 			    unsigned int flags, unsigned long mntflags __unused)
 {
+	uint64_t inode;
+	int r;
+
+	r = virtiofs_name_acquire(n, name, nlen, &inode);
+	if (unlikely(r))
+		return r;
+
 	/* rename2 is not supported by all devices; use it only when required */
 	if (flags)
-		return virtiofs_fuse_rename2(&n->dev->fdev,
-					     n->inode, name, nlen,
-					     dest->inode, dname, dlen, flags);
+		r = virtiofs_fuse_rename2(&n->dev->fdev,
+					  n->inode, name, nlen,
+					  dest->inode, dname, dlen, flags);
 	else
-		return virtiofs_fuse_rename(&n->dev->fdev,
-					    n->inode, name, nlen,
-					    dest->inode, dname, dlen);
+		r = virtiofs_fuse_rename(&n->dev->fdev,
+					 n->inode, name, nlen,
+					 dest->inode, dname, dlen);
+	virtiofs_name_release(n, inode);
+	return r;
 }
 
 static
