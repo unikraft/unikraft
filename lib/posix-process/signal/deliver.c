@@ -404,16 +404,48 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 		UK_BUG(); /* noreturn */
 	}
 
-	/* If the application masks or ignores this signal, panic.
-	 * A general-purpose OS would terminate the application.
-	 * Being a unikernel, we treat this as a non-recoverable
-	 * error instead.
+	/* Cascading fault: if the process altstack is already in
+	 * use, we are faulting inside our own signal handler
+	 * running on it. Re-entering the handler would just
+	 * recurse (and handle_self() asserts on SS_ONSTACK), so
+	 * terminate the process instead.
+	 * FIXME: Cascading faulting without an altstack recurses.
 	 */
-	if (!pprocess_signal_is_deliverable(pthread, error->signum))
-		goto err_panic;
+	if (KERN_SIGACTION(pproc, error->signum)->ks_handler != SIG_DFL &&
+	    KERN_SIGACTION(pproc, error->signum)->ks_handler != SIG_IGN &&
+	    (KERN_SIGACTION(pproc, error->signum)->ks_flags & SA_ONSTACK) &&
+	    (pproc->signal->altstack.ss_flags & SS_ONSTACK)) {
+		uk_pr_err("SIG%d at 0x%lx: cascading, kill pid %d\n",
+			  error->signum, error->vaddr, pproc->pid);
+		uk_sigact_term(error->signum); /* noreturn */
+	}
 
-	if (KERN_SIGACTION(pproc, error->signum)->ks_handler == SIG_DFL)
-		goto err_panic;
+	/* A synchronous hardware fault is a forced signal: like
+	 * Linux's force_sig_info(), it cannot be effectively
+	 * blocked or ignored. If the thread masks it, deliver it
+	 * anyway and drop it from the mask (Linux unblocks
+	 * forced signals permanently). If the process ignores it,
+	 * reset the disposition to SIG_DFL, as POSIX leaves
+	 * SIG_IGN for these signals undefined. With SIG_DFL,
+	 * do_deliver() below applies the default action and
+	 * terminates the process, like a general-purpose OS does,
+	 * instead of taking down the whole unikernel. This is
+	 * what lets runtimes that abort themselves via SIG_DFL or
+	 * with the fault signal masked - e.g. the Go runtime's
+	 * dieFromSignal() after "stack split at bad time" - exit
+	 * cleanly instead of crashing the kernel.
+	 */
+	if (IS_MASKED(pthread, error->signum)) {
+		uk_pr_warn("SIG%d for pf at 0x%lx masked; force-deliver\n",
+			   error->signum, error->vaddr);
+		uk_sigdelset(&pthread->signal->mask, error->signum);
+	}
+
+	if (IS_IGNORED(pproc, error->signum)) {
+		KERN_SIGACTION(pproc, error->signum)->ks_handler = SIG_DFL;
+		uk_pr_warn("SIG%d for pf at 0x%lx ignored; force SIG_DFL\n",
+			   error->signum, error->vaddr);
+	}
 
 	/* Prepare siginfo */
 	set_siginfo_kill(error->signum, &sig.siginfo);
@@ -422,8 +454,4 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 	do_deliver(pthread, &sig, ee);
 
 	return;
-
-err_panic:
-	/* FIXME: Cascading faulting */
-	UK_CRASH("Cannot deliver SIGSEGV for pf at 0x%lx\n", error->vaddr);
 }
