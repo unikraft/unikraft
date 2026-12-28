@@ -12,6 +12,7 @@
 
 #include <uk/essentials.h>
 #include <uk/arch.h>
+#include <uk/arch/ctx.h>
 #include <uk/assert.h>
 #include <uk/atomic.h>
 #if CONFIG_HAVE_SMP
@@ -35,7 +36,33 @@
  */
 __uk_pcpuvar struct uk_lcpu uk_lcpus;
 
+#if CONFIG_HAVE_SMP
+static __uk_pcpuvar __u64 lcpu_startup_pending;
+#endif
+
 static const struct uk_lcpu_pm_ops *pm_ops;
+
+unsigned int uk_lcpu_discovered_count(void)
+{
+	unsigned int count = 1;
+
+	/* The entries of CPUs that do not exist keep the index 0 */
+	while (count < CONFIG_UKPLAT_CPU_MAXCOUNT &&
+	       uk_pcpuvar_lval(count, uk_pcpuvar_cpu_idx) == count)
+		count++;
+	return count;
+}
+
+void uk_lcpu_init_auxsp(__uptr auxsp, __uptr uktlsp)
+{
+	struct ukarch_auxspcb *auxspcb;
+
+	ukarch_auxsp_init(auxsp);
+	auxspcb = ukarch_auxsp_get_cb(auxsp);
+	UK_ASSERT(auxspcb);
+	ukarch_auxspcb_set_uktlsp(auxspcb, uktlsp);
+	uk_lcpu_set_auxsp(auxsp);
+}
 
 int uk_lcpu_pm_ops_register(const struct uk_lcpu_pm_ops *ops)
 {
@@ -77,6 +104,7 @@ int uk_lcpu_init(struct uk_lcpu *this_lcpu)
 
 #if CONFIG_HAVE_SMP
 	this_lcpu->fn.fn = __NULL;
+	uk_pcpuvar_current_set(lcpu_startup_pending, 1);
 #endif /* CONFIG_HAVE_SMP */
 
 	/* Write back changes before marking CPU as online */
@@ -138,31 +166,15 @@ void uk_lcpu_halt_irq_until(__nsec until)
 #if CONFIG_HAVE_SMP
 int uk_lcpu_fn_enqueue(struct uk_lcpu *lcpu, const struct uk_lcpu_func *fn)
 {
-	void (*old_fn)(struct uk_lcpu_regs *, void *);
+	void (*empty)(struct uk_lcpu_regs *, void *) = __NULL;
 
 	UK_ASSERT(fn->fn);
 
-	old_fn = uk_load_n(&lcpu->fn.fn);
-
-	/* Check if the slot is empty */
-	if (old_fn != __NULL)
+	if (!uk_compare_exchange_n(&lcpu->fn.fn, &empty, fn->fn))
 		return -EAGAIN;
 
-	/* It is empty, try to store the function */
-	if (uk_compare_exchange_sync(&lcpu->fn.fn, old_fn,
-				     fn->fn) != fn->fn)
-		return -EAGAIN;
-
-	/* We have acquired the slot! Also store the user argument.
-	 * It is safe to do it afterwards, because the RUN IRQ handler will
-	 * only take one function and return afterwards. And we only raise the
-	 * IRQ after finishing setup.
-	 */
-	lcpu->fn.user = fn->user;
-
-	/* Ensure everything is written back when we return and the arch
-	 * support code will raise the IRQ
-	 */
+	/* Publish the argument before the caller sends the RUN interrupt. */
+	UK_WRITE_ONCE(lcpu->fn.user, fn->user);
 	uk_arch_wmb();
 
 	return 0;
@@ -170,15 +182,15 @@ int uk_lcpu_fn_enqueue(struct uk_lcpu *lcpu, const struct uk_lcpu_func *fn)
 
 static void lcpu_fn_dequeue(struct uk_lcpu *this_lcpu, struct uk_lcpu_func *fn)
 {
-	*fn = this_lcpu->fn;
-
-	/* Ensure that we have captured the whole function object */
+	/* The producer publishes the argument before sending the IPI. */
 	uk_arch_rmb();
+	fn->fn = __atomic_load_n(&this_lcpu->fn.fn, __ATOMIC_ACQUIRE);
+	fn->user = UK_READ_ONCE(this_lcpu->fn.user);
 
 	UK_ASSERT(fn->fn);
 
-	/* Free the slot. Another function object can be queued afterwards */
-	this_lcpu->fn.fn = __NULL;
+	/* Return the slot after reading both parts of the request. */
+	__atomic_store_n(&this_lcpu->fn.fn, __NULL, __ATOMIC_RELEASE);
 }
 
 static int lcpu_ipi_run_handler(void *args __unused)
@@ -250,6 +262,37 @@ int uk_lcpu_mp_init(unsigned long run_irq, unsigned long wakeup_irq)
 	return 0;
 }
 
+void uk_lcpu_startup_complete(void)
+{
+	unsigned long irqf = uk_lcpu_save_irqf();
+
+	if (uk_pcpuvar_current_get(lcpu_startup_pending)) {
+		uk_pcpuvar_current_set(lcpu_startup_pending, 0);
+		/* Preserve the busy counts of queued RUN requests. */
+		uk_dec(&uk_lcpu_get_current()->state);
+	}
+	uk_lcpu_restore_irqf(irqf);
+}
+
+void __noreturn uk_lcpu_idle(void)
+{
+	uk_lcpu_startup_complete();
+
+	/* Enable IRQs. If there are functions queued we will
+	 * immediately jump to the IRQ handler.
+	 */
+	uk_lcpu_enable_irq();
+	while (1) {
+		/* Besides interrupts in general, the halt can be
+		 * interrupted by calls to uk_lcpu_run().
+		 */
+		if (!pm_ops || !pm_ops->halt)
+			uk_arch_spinwait();
+		else
+			pm_ops->halt();
+	}
+}
+
 void __weak __noreturn uk_lcpu_entry_default(struct uk_lcpu *this_lcpu)
 {
 	__uptr sentry, sstackp, sarg;
@@ -271,27 +314,8 @@ void __weak __noreturn uk_lcpu_entry_default(struct uk_lcpu *this_lcpu)
 	if (sentry && sentry != (__uptr)uk_lcpu_entry_default) {
 		/* Does not return */
 		uk_arch_jump_to_with_arg(sstackp, sentry, sarg);
-	} else {
-		/* We are coming from BUSY0 state and want to transition to
-		 * IDLE state. However, there can be functions queued already
-		 * so we have to use a decrement here.
-		 */
-		uk_dec(&this_lcpu->state);
-
-		/* Enable IRQs. If there are functions queued we will
-		 * immediately jump to the IRQ handler.
-		 */
-		uk_lcpu_enable_irq();
-		while (1) {
-			/* Besides interrupts in general, the halt can be
-			 * interrupted by calls to uk_lcpu_run().
-			 */
-			if (!pm_ops || !pm_ops->halt)
-				uk_arch_spinwait();
-			else
-				pm_ops->halt();
-		}
 	}
+	uk_lcpu_idle();
 }
 
 int uk_lcpu_start(const __u64 lcpuidx[], unsigned int *num,
@@ -408,8 +432,8 @@ static inline int lcpu_transition_safe(struct uk_lcpu *lcpu, int incr)
 		if (!uk_lcpu_state_is_online(old))
 			return 0;
 
-		UK_ASSERT(old <= INT_MAX - incr);
-		UK_ASSERT(old >= INT_MIN + incr);
+		UK_ASSERT(incr > 0 ? old <= INT_MAX - incr :
+			  old >= INT_MIN - incr);
 		new = old + incr;
 
 		UK_ASSERT(uk_lcpu_state_is_online(new));
@@ -432,8 +456,9 @@ int uk_lcpu_run(const __u64 lcpuidx[], unsigned int *num,
 	UK_ASSERT(fn);
 
 	for (i = 0, n = *num; i < n; i++) {
-		if (uk_pcpuvar_lval(lcpuidx[i],
-				    uk_pcpuvar_cpu_id) == this_cpu_id)
+		const __u64 id = uk_pcpuvar_lval(lcpuidx[i], uk_pcpuvar_cpu_id);
+
+		if (id == this_cpu_id)
 			continue;
 
 		lcpu = &uk_pcpuvar_lval(lcpuidx[i], uk_lcpus);
@@ -447,30 +472,24 @@ int uk_lcpu_run(const __u64 lcpuidx[], unsigned int *num,
 		/* We successfully performed the state transition. Now queue
 		 * the function and trigger its execution
 		 */
-		while (1) {
+		for (;;) {
 			rc = uk_lcpu_fn_enqueue(lcpu, fn);
-			if (unlikely(rc))
-				goto lcpu_run_err;
-
-			rc = uk_pal_except_send_ipi(uk_pcpuvar_lval(lcpuidx[i],
-							uk_pcpuvar_cpu_id),
-						    *uk_lcpu_run_irqv);
-			if (unlikely(rc)) {
-				/* Retry if we could not enqueue the function
-				 * and it is ok to block
-				 */
-				if ((rc == -EAGAIN) &&
-				    (!(flags & UK_LCPU_RFLG_DONOTBLOCK)))
-					continue;
-
-				/* Try to transition back one busy level. We
-				 * don't care if the CPU is no longer online
-				 */
+			if (!rc)
+				break;
+			if (rc != -EAGAIN ||
+			    (flags & UK_LCPU_RFLG_DONOTBLOCK)) {
 				lcpu_transition_safe(lcpu, -1);
 				goto lcpu_run_err;
 			}
+			uk_arch_spinwait();
+		}
 
-			break;
+		rc = uk_pal_except_send_ipi(id, *uk_lcpu_run_irqv);
+		if (unlikely(rc)) {
+			__atomic_store_n(&lcpu->fn.fn, __NULL,
+					 __ATOMIC_RELEASE);
+			lcpu_transition_safe(lcpu, -1);
+			goto lcpu_run_err;
 		}
 	}
 
