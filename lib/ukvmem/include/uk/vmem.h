@@ -287,6 +287,14 @@ struct uk_vma_ops {
 	 */
 	int (*fault)(struct uk_vma *vma, struct uk_vm_fault *fault);
 
+#if CONFIG_HAVE_SMP
+	/**
+	 * Read a range into unpublished memory in thread context before a
+	 * populated mapping is installed. The offset is relative to the VMA.
+	 */
+	int (*populate_read)(struct uk_vma *vma, void *dst, __sz len, __sz off);
+#endif /* CONFIG_HAVE_SMP */
+
 	/**
 	 * Unmaps a range of the VMA. It is the handler's responsibily to
 	 * perform the actual unmap in the page table and potentially release
@@ -391,7 +399,11 @@ struct uk_vma_ops {
 };
 
 /**
- * Returns the currently active virtual address space.
+ * Returns the virtual address space registered on the calling CPU, or NULL
+ * if no virtual address space is registered there.
+ *
+ * A secondary CPU started directly with uk_lcpu_start() must call
+ * uk_vas_set_active() before using operations that require an active VAS.
  */
 struct uk_vas *uk_vas_get_active(void);
 

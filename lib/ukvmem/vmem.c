@@ -18,12 +18,17 @@
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/config.h>
+#if CONFIG_HAVE_SMP
+#include <uk/falloc.h>
+#include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
+#endif /* CONFIG_HAVE_SMP */
 
-/*
- * Pointer to currently active virtual address space.
- * TODO: This should move to a CPU-local variable
- */
+#if CONFIG_HAVE_SMP
+static __uk_pcpuvar struct uk_vas *vmem_active_vas;
+#else /* !CONFIG_HAVE_SMP */
 static struct uk_vas *vmem_active_vas;
+#endif /* !CONFIG_HAVE_SMP */
 
 /* Forward declarations */
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
@@ -31,21 +36,38 @@ static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 
 struct uk_vas *uk_vas_get_active(void)
 {
+#if CONFIG_HAVE_SMP
+	return uk_pcpuvar_current_get(vmem_active_vas);
+#else /* !CONFIG_HAVE_SMP */
 	return vmem_active_vas;
+#endif /* !CONFIG_HAVE_SMP */
+}
+
+static inline void vmem_set_active(struct uk_vas *vas)
+{
+#if CONFIG_HAVE_SMP
+	uk_pcpuvar_current_set(vmem_active_vas, vas);
+#else /* !CONFIG_HAVE_SMP */
+	vmem_active_vas = vas;
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 int uk_vas_set_active(struct uk_vas *vas)
 {
+#if CONFIG_HAVE_SMP
+	unsigned long irqf = uk_lcpu_save_irqf();
+#endif /* CONFIG_HAVE_SMP */
+	int rc = 0;
+
 #ifdef CONFIG_LIBUKPAGING
-	int rc;
-
 	rc = uk_paging_pt_set_active(vas->pt);
-	if (unlikely(rc))
-		return rc;
 #endif /* CONFIG_LIBUKPAGING */
-
-	vmem_active_vas = vas;
-	return 0;
+	if (!rc)
+		vmem_set_active(vas);
+#if CONFIG_HAVE_SMP
+	uk_lcpu_restore_irqf(irqf);
+#endif /* CONFIG_HAVE_SMP */
+	return rc;
 }
 
 int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
@@ -82,8 +104,8 @@ void uk_vas_destroy(struct uk_vas *vas)
 
 	UK_ASSERT(uk_list_empty(&vas->vma_list));
 
-	if (vmem_active_vas == vas)
-		vmem_active_vas = __NULL;
+	if (uk_vas_get_active() == vas)
+		vmem_set_active(__NULL);
 }
 
 static void vmem_vma_destroy(struct uk_vma *vma)
@@ -601,18 +623,174 @@ static int vmem_mapx_populate(struct uk_pagetable *pt __unused,
 	return 0;
 }
 
+/* Find the address range for a new mapping without changing the VAS. Returns
+ * the VMAs to replace, if any, in vma_start and vma_end.
+ */
+static int vmem_map_range(struct uk_vas *vas, __vaddr_t *vaddr, __sz *length,
+			  unsigned long flags, const struct uk_vma_ops *ops,
+			  void *args, int algn_lvl, struct uk_vma **vma_start,
+			  struct uk_vma **vma_end)
+{
+	__vaddr_t va = *vaddr, base, start;
+	__sz len = *length;
+	int rc, strict;
+
+	*vma_start = __NULL;
+	*vma_end = __NULL;
+
+	if (va == UK_PAGING_VADDR_ANY) {
+		/* Select the first virtual address range starting at the
+		 * mapping base that can accommodate the requested VMA.
+		 */
+		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
+					 vas->vma_base;
+
+		va = vmem_first_fit(vas, base, UK_PAGING_PAGE_Lx_SIZE(algn_lvl),
+				    len);
+		if (unlikely(va == UK_PAGING_VADDR_INV))
+			return -ENOMEM;
+	} else {
+		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
+			return -EINVAL;
+
+		/* The caller specified an exact address to map to. We only
+		 * allow this if the mapping does not collide with other
+		 * mappings. However, we enforce the new mapping if the replace
+		 * flag is provided by unmapping everything in the range first.
+		 */
+		if ((*vma_start = vmem_vma_find(vas, va, len))) {
+			if (unlikely(!(flags & UK_VMA_MAP_REPLACE)))
+				return -EEXIST;
+
+			strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+			start = va;
+			rc = vmem_vma_find_range(vas, &start, &len, vma_start,
+						 vma_end, strict);
+			if (unlikely(rc))
+				return rc;
+		}
+	}
+
+	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl));
+	UK_ASSERT(va <= __VADDR_MAX - len);
+
+	/* Applications can request invalid memory ranges in mmap. In case the
+	 * address is not valid, then ENOMEM is the specfied error code.
+	 * This should only happen rarely in practice, for example when JS
+	 * engines (mozjs) do weird stuff to figure out the available address
+	 * bits.
+	 */
+	if (unlikely(!uk_paging_vaddr_range_isvalid(va, len)))
+		return -ENOMEM;
+
+	*vaddr = va;
+	*length = len;
+	return 0;
+}
+
+#if CONFIG_HAVE_SMP
+struct vmem_prefill {
+	__paddr_t *frames;
+	__sz count;
+	__sz transferred;
+	unsigned int level;
+};
+
+static void vmem_prefill_release(struct uk_vas *vas, struct vmem_prefill *fill)
+{
+	struct uk_falloc *fa = vas->pt->fa;
+	unsigned long pages = UK_PAGING_PAGE_Lx_SIZE(fill->level) /
+			      UK_PAGING_PAGE_SIZE;
+	__sz i;
+
+	if (!fill->frames)
+		return;
+	for (i = fill->transferred; i < fill->count; i++)
+		fa->ffree(fa, fill->frames[i], pages);
+	uk_free(vas->a, fill->frames);
+	*fill = (struct vmem_prefill){ 0 };
+}
+
+static int vmem_prefill_read(struct uk_vma *vma, struct vmem_prefill *fill,
+			     __sz len, unsigned int level)
+{
+	struct uk_falloc *fa = vma->vas->pt->fa;
+	__sz size = UK_PAGING_PAGE_Lx_SIZE(level);
+	unsigned long pages = size / UK_PAGING_PAGE_SIZE;
+	__sz count = len / size;
+	__sz i;
+	int rc;
+
+	if (unlikely(!count || count > __SZ_MAX / sizeof(*fill->frames)))
+		return -ENOMEM;
+
+	fill->level = level;
+	fill->frames = uk_malloc(vma->vas->a, count * sizeof(*fill->frames));
+	if (unlikely(!fill->frames))
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		__paddr_t paddr = UK_PAGING_PADDR_ANY;
+		void *dst;
+
+		rc = fa->falloc(fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
+		if (unlikely(rc))
+			return rc;
+		fill->frames[fill->count++] = paddr;
+		dst = (void *)uk_pt_frame_vaddr(paddr);
+		rc = vma->ops->populate_read(vma, dst, size, i * size);
+		if (unlikely(rc))
+			return rc;
+	}
+
+	return 0;
+}
+
+static int vmem_prefill_map(struct uk_vma *vma, struct vmem_prefill *fill)
+{
+	struct uk_pagetable *pt = vma->vas->pt;
+	__sz size = UK_PAGING_PAGE_Lx_SIZE(fill->level);
+	__sz count = uk_vma_len(vma) / size;
+	unsigned long flags = UK_PAGING_PAGE_FLAG_FORCE_SIZE |
+			      UK_PAGING_PAGE_FLAG_SIZE(fill->level);
+	__sz i;
+	int rc;
+
+	UK_ASSERT(count <= fill->count);
+	for (i = 0; i < count; i++) {
+		rc = uk_paging_page_map(pt, vma->start + i * size,
+					fill->frames[i], 1, vma->attr, flags);
+		if (unlikely(rc)) {
+			if (fill->transferred)
+				vmem_vma_unmap(vma, vma->start,
+					       fill->transferred * size);
+			return rc;
+		}
+		fill->transferred++;
+	}
+	return 0;
+}
+#endif /* CONFIG_HAVE_SMP */
+
 int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	       unsigned long attr, unsigned long flags, const char *name,
 	       const struct uk_vma_ops *ops, void *args)
 {
 	unsigned int order = UK_VMA_MAP_SIZE_TO_ORDER(flags);
-	int rc, to_lvl, algn_lvl, strict;
-	struct uk_vma *vma_start = __NULL;
-	struct uk_vma *vma_end = __NULL;
-	struct uk_vma *vma = __NULL;
+	int rc, to_lvl, algn_lvl;
+	const unsigned long req_flags = flags;
+	const __sz req_len = len;
+	struct uk_vma *vma_start;
+	struct uk_vma *vma_end;
+	struct uk_vma *vma;
 	unsigned long extf;
 	unsigned long flgs;
-	__vaddr_t va, base;
+	__vaddr_t va;
+#if CONFIG_HAVE_SMP
+	struct vmem_prefill fill = { 0 };
+	__vaddr_t new_va;
+	__sz new_len;
+#endif /* CONFIG_HAVE_SMP */
 
 	UK_ASSERT(vas);
 	UK_ASSERT(vaddr);
@@ -634,63 +812,23 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(len, algn_lvl)))
 		return -EINVAL;
 
+#if CONFIG_HAVE_SMP
+retry:
+#endif /* CONFIG_HAVE_SMP */
 	va = *vaddr;
-	if (va == UK_PAGING_VADDR_ANY) {
-		/* Select the first virtual address range starting at the
-		 * mapping base that can accommodate the requested VMA.
-		 */
-		base = (ops->get_base) ? ops->get_base(vas, args, flags) :
-					 vas->vma_base;
-
-		va = vmem_first_fit(vas, base, UK_PAGING_PAGE_Lx_SIZE(algn_lvl),
-				    len);
-		if (unlikely(va == UK_PAGING_VADDR_INV))
-			return -ENOMEM;
-	} else {
-		if (unlikely(!UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl)))
-			return -EINVAL;
-
-		/* The caller specified an exact address to map to. We only
-		 * allow this if the mapping does not collide with other
-		 * mappings. However, we enforce the new mapping if the replace
-		 * flag is provided by unmapping everything in the range first.
-		 */
-		if ((vma_start = vmem_vma_find(vas, va, len))) {
-			if (unlikely(!(flags & UK_VMA_MAP_REPLACE)))
-				return -EEXIST;
-
-			strict = (flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
-			rc = vmem_vma_split_vmas(vas, va, len, __NULL,
-						 &vma_start, &vma_end, strict);
-			if (unlikely(rc))
-				return rc;
-
-			/* It could be that during the split operation we
-			 * recognized that len must be aligned to a larger
-			 * page size to allow the split.
-			 */
-			UK_ASSERT(vma_end->end > vma_start->start);
-			len = vma_end->end - vma_start->start;
-		}
-	}
-
-	UK_ASSERT(UK_PAGING_PAGE_Lx_ALIGNED(va, algn_lvl));
-	UK_ASSERT(va <= __VADDR_MAX - len);
-
-	/* Applications can request invalid memory ranges in mmap. In case the
-	 * address is not valid, then ENOMEM is the specfied error code.
-	 * This should only happen rarely in practice, for example when JS
-	 * engines (mozjs) do weird stuff to figure out the available address
-	 * bits.
-	 */
-	if (unlikely(!uk_paging_vaddr_range_isvalid(va, len)))
-		return -ENOMEM;
+	len = req_len;
+	flags = req_flags;
+	rc = vmem_map_range(vas, &va, &len, flags, ops, args, algn_lvl,
+			    &vma_start, &vma_end);
+	if (unlikely(rc))
+		return rc;
 
 	/* Create a new VMA for the requested range. */
 	if (ops->new) {
 		/* Split also needs to allocate a new VMA */
 		UK_ASSERT(ops->split);
 
+		vma = __NULL;
 		rc = ops->new(vas, va, len, args, attr, &flags, &vma);
 		if (unlikely(rc))
 			return rc;
@@ -703,22 +841,6 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	}
 
 	UK_ASSERT(vma);
-
-	/* If this mapping replaces existing VMAs we now have to unmap them
-	 * before we attempt to map the new VMA because this entail changes to
-	 * the page table.
-	 */
-	if (vma_start) {
-		UK_ASSERT(vma_end);
-
-		/* Unlink all VMAs starting from vma_start to vma_end */
-		vma_start->vma_list.prev->next = vma_end->vma_list.next;
-		vma_end->vma_list.next->prev   = vma_start->vma_list.prev;
-
-		vmem_vma_unmap_and_free_vmas(vma_start, vma_end);
-	}
-
-	UK_ASSERT(vmem_vma_find(vas, va, len) == __NULL);
 
 	/* Extract extended flags */
 	extf = flags & (UK_VMA_MAP_EXTF_MASK << UK_VMA_MAP_EXTF_SHIFT);
@@ -737,6 +859,70 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 	if (flags & UK_VMA_MAP_UNINITIALIZED)
 		vma->flags |= UK_VMA_FLAG_UNINITIALIZED;
 
+#if CONFIG_HAVE_SMP
+	/* Reading file contents may sleep, so this happens before any previous
+	 * mapping is removed.
+	 */
+	if ((flags & UK_VMA_MAP_POPULATE) && ops->populate_read) {
+		rc = vmem_prefill_read(vma, &fill, len, algn_lvl);
+		if (unlikely(rc))
+			goto destroy;
+	}
+
+	/* The VAS may have changed in the meantime. */
+	new_va = *vaddr;
+	new_len = req_len;
+	rc = vmem_map_range(vas, &new_va, &new_len, flags, ops, args, algn_lvl,
+			    &vma_start, &vma_end);
+	if (unlikely(rc))
+		goto destroy;
+
+	/* The contents that were read do not depend on the address. All other
+	 * VMAs are created for one particular range.
+	 */
+	if (unlikely(fill.frames ? new_len > len :
+				   ops->new && (new_va != va ||
+						new_len != len))) {
+		vmem_prefill_release(vas, &fill);
+		vmem_vma_destroy(vma);
+		goto retry;
+	}
+	va = new_va;
+	len = new_len;
+	vma->start = va;
+	vma->end = va + len;
+#endif /* CONFIG_HAVE_SMP */
+
+	/* If this mapping replaces existing VMAs we now have to unmap them
+	 * before we attempt to map the new VMA because this entail changes to
+	 * the page table.
+	 */
+	if (vma_start) {
+		rc = vmem_vma_split_vmas(vas, va, req_len, __NULL, &vma_start,
+					 &vma_end,
+					 flags & UK_VMA_FLAG_STRICT_VMA_CHECK);
+		if (unlikely(rc))
+			goto destroy;
+
+		UK_ASSERT(vma_end->end - vma_start->start == len);
+
+		/* Unlink all VMAs starting from vma_start to vma_end */
+		vma_start->vma_list.prev->next = vma_end->vma_list.next;
+		vma_end->vma_list.next->prev   = vma_start->vma_list.prev;
+
+		vmem_vma_unmap_and_free_vmas(vma_start, vma_end);
+	}
+
+	UK_ASSERT(vmem_vma_find(vas, va, len) == __NULL);
+
+#if CONFIG_HAVE_SMP
+	if (fill.frames) {
+		rc = vmem_prefill_map(vma, &fill);
+		if (unlikely(rc))
+			goto destroy;
+		flags &= ~UK_VMA_MAP_POPULATE;
+	}
+#endif /* CONFIG_HAVE_SMP */
 	if (flags & UK_VMA_MAP_POPULATE) {
 		UK_ASSERT(vma->ops->fault);
 
@@ -760,17 +946,25 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
 			 * have an unrecoverable error and the address range
 			 * will be empty!
 			 */
-			vmem_vma_destroy(vma);
-
-			return rc;
+			goto destroy;
 		}
 	}
 
 	vmem_vma_insert(vas, vma);
 	vmem_vma_try_merge(vma);
+#if CONFIG_HAVE_SMP
+	vmem_prefill_release(vas, &fill);
+#endif /* CONFIG_HAVE_SMP */
 
 	*vaddr = va;
 	return 0;
+
+destroy:
+#if CONFIG_HAVE_SMP
+	vmem_prefill_release(vas, &fill);
+#endif /* CONFIG_HAVE_SMP */
+	vmem_vma_destroy(vma);
+	return rc;
 }
 
 int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
