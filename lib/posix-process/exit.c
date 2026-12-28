@@ -25,13 +25,6 @@
 	((_pt)->state == POSIX_THREAD_BLOCKED_WAIT &&			\
 	 ((_pt)->wait_pid == (_pid) || (_pt)->wait_pid == -1))
 
-#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
-#define PTHREAD_BLOCKING_ON_SIGNAL(_pt)					\
-	((_pt)->state == POSIX_THREAD_BLOCKED_SIGNAL)
-#else /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-#define PTHREAD_BLOCKING_ON_SIGNAL(_pt)		    0
-#endif /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-
 int pprocess_exit_status = PPROCESS_EXIT_STATUS_UNSET;
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
@@ -67,6 +60,44 @@ static void pprocess_reparent_children(struct posix_process *pprocess)
 		}
 	}
 	pprocess_lock_release(pflags);
+}
+
+/* Make the exit status visible to the parent. This is the last step of an
+ * exit: As soon as the lock is released, the parent can release the process.
+ * The caller holds a reference and has released everything else.
+ */
+static void pprocess_publish_exit(struct posix_process *pprocess,
+				  enum posix_process_state state,
+				  int exit_status, bool autoreap)
+{
+	struct posix_process *parent;
+	struct posix_thread *pt, *ptn;
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	if (state == POSIX_PROCESS_EXITED)
+		pprocess->exit_status = exit_status & 0xff;
+	else /* POSIX_PROCESS_KILLED */
+		pprocess->exit_status = exit_status;
+	pprocess->state = state;
+
+	/* May be NULL if init terminated early */
+	parent = pprocess->parent;
+	if (parent) {
+		/* A waiter also has to see that the last child is gone */
+		uk_pprocess_foreach_pthread(parent, pt, ptn) {
+			if (PTHREAD_WAITING_FOR_PID(pt, pprocess->pid))
+				uk_semaphore_up(&pt->wait_semaphore);
+		}
+	}
+	if (autoreap) {
+		uk_list_del_init(&pprocess->child_list_entry);
+		pprocess->parent = NULL;
+	}
+	pprocess_lock_release(flags);
+
+	if (autoreap)
+		pprocess_release(pprocess);
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
@@ -222,7 +253,6 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 {
 	struct posix_process_ppexit_event_data event_data;
 	struct posix_process *parent_process;
-	struct posix_thread *pt, *ptn;
 	__bool nowait = false;
 	unsigned long flags;
 	int ret __maybe_unused;
@@ -232,6 +262,9 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 
 	UK_ASSERT(pprocess);
 	uk_pr_debug("pid %d: exit process\n", pprocess->pid);
+
+	/* The parent can release the process once it sees the status */
+	pprocess_get(pprocess);
 
 	/* May be NULL if init terminated early */
 	flags = pprocess_lock_acquire();
@@ -263,13 +296,6 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 	 */
 	UK_ASSERT(uk_list_empty(&pprocess->threads));
 
-	/* Update process state & exit_status*/
-	if (state == POSIX_PROCESS_EXITED)
-		pprocess->exit_status = exit_status & 0xff;
-	else /* POSIX_PROCESS_KILLED */
-		pprocess->exit_status = exit_status;
-	pprocess->state = state;
-
 	/* Reparent child processes to init */
 	pprocess_reparent_children(pprocess);
 
@@ -282,26 +308,10 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 	pprocess_set_vas(pprocess, NULL);
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
+	pprocess_publish_exit(pprocess, state, exit_status, nowait);
+
 	uk_semaphore_up(&pprocess->exit_semaphore);
-
-	/* Unblock wait */
-	if (parent_process && !nowait) {
-		unsigned long pflags = pprocess_lock_acquire();
-		bool wake_wait = false;
-
-		uk_pprocess_foreach_pthread(parent_process, pt, ptn) {
-			if (PTHREAD_WAITING_FOR_PID(pt, pprocess->pid) ||
-			    PTHREAD_BLOCKING_ON_SIGNAL(pt)) {
-				wake_wait = true;
-				break;
-			}
-		}
-		pprocess_lock_release(pflags);
-		if (wake_wait)
-			uk_semaphore_up(&parent_process->wait_semaphore);
-	} else if (nowait) { /* release now */
-		pprocess_release(pprocess);
-	}
+	pprocess_put(pprocess);
 	if (parent_process)
 		pprocess_put(parent_process);
 }

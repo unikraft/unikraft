@@ -223,6 +223,7 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 	pthread->parent = uk_pthread_current();
 	pthread->tid = tid;
 	pthread->thread = th;
+	uk_semaphore_init(&pthread->wait_semaphore, 0);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	err = pprocess_signal_tdesc_alloc(pthread);
@@ -410,7 +411,6 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	}
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
-	uk_semaphore_init(&pprocess->wait_semaphore, 0);
 	uk_semaphore_init(&pprocess->exit_semaphore, 0);
 	uk_semaphore_init(&pprocess->threads_drained, 0);
 
@@ -737,7 +737,7 @@ static void posix_thread_fini(struct uk_thread *thread)
 	struct posix_process *pprocess;
 	struct posix_thread *pthread;
 	bool became_empty = false;
-	bool clone_aborted;
+	bool clone_aborted, release;
 
 	/* The syscall exit path may already own the thread's exit. */
 	pthread = pprocess_claim_pthread_exit(thread, &became_empty);
@@ -747,6 +747,8 @@ static void posix_thread_fini(struct uk_thread *thread)
 	pprocess = pthread->process;
 	UK_ASSERT(pprocess);
 	clone_aborted = pthread->clone_aborted;
+	/* UK_PID_INIT cannot be waited, release here */
+	release = clone_aborted || pprocess->pid == UK_PID_INIT;
 
 	/* Terminate and release thread */
 	pprocess_exit_pthread(pthread, POSIX_THREAD_EXITED, 0);
@@ -759,8 +761,7 @@ static void posix_thread_fini(struct uk_thread *thread)
 		if (clone_aborted)
 			pprocess_detach_parent(pprocess);
 		pprocess_finish_group_exit(pprocess, POSIX_PROCESS_EXITED, 0);
-		/* UK_PID_INIT cannot be waited, release here */
-		if (clone_aborted || pprocess->pid == UK_PID_INIT)
+		if (release)
 			pprocess_release(pprocess);
 	}
 }

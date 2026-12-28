@@ -74,7 +74,6 @@ struct posix_process {
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-	struct uk_semaphore wait_semaphore;
 	struct uk_semaphore exit_semaphore;
 	struct uk_semaphore threads_drained;
 	unsigned int thread_exits;
@@ -112,6 +111,7 @@ struct posix_thread {
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	struct uk_semaphore wait_semaphore;
 	pid_t wait_pid;
 	enum posix_thread_state exit_request;
 	bool vfork;
