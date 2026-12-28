@@ -33,3 +33,10 @@ address space. Shared mappings refer to the same pinned file pages in both
 address spaces. Private mappings load the file at `mmap()` time and copy a
 page on the first write after cloning. `MADV_DONTNEED` prepares each
 replacement in the frame that will back the mapping.
+
+With `LIBPOSIX_MMAP_SYSV_SHM`, processes can share memory with `shmget()`,
+`shmat()` and `shmdt()`. `shmctl()` supports `IPC_STAT` and `IPC_RMID`, other
+commands fail with `EINVAL`. All processes count as the owner of a segment.
+Segments with huge pages are not supported. An attachment can only be changed
+as a whole. On Linux, `munmap()` and `mprotect()` also accept a part of it,
+here they fail with `EPERM`.

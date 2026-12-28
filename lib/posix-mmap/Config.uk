@@ -8,6 +8,17 @@ menuconfig LIBPOSIX_MMAP
 
 if LIBPOSIX_MMAP
 
+config LIBPOSIX_MMAP_SYSV_SHM
+	bool "System V shared memory"
+	depends on LIBUKVMEM_ANON_COW && LIBPOSIX_PROCESS && LIBPOSIX_USER
+	depends on ARCH_X86_64 || ARCH_ARM_64
+	depends on LIBUKLOCK
+	select LIBUKNOFAULT
+	help
+	  Provide shmget(), shmat() and shmdt(), and the commands IPC_STAT
+	  and IPC_RMID of shmctl(). Processes share the memory of a segment
+	  with each other, and a child inherits the attachments of its parent.
+
 config LIBPOSIX_MMAP_TEST
 	bool "Enable unit tests"
 	default n
