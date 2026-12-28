@@ -267,6 +267,24 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,
 				      struct uk_thread *parent);
 
+#if CONFIG_LIBUKVMEM
+/**
+ * INTERNAL. Get the address space of a process
+ *
+ * @param process process to look at
+ * @return address space, valid as long as the process keeps it
+ */
+static inline struct uk_vas *pprocess_get_vas(struct posix_process *process
+					      __maybe_unused)
+{
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	return process->vas ? process->vas : uk_vas_get_kernel();
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+	return uk_vas_get_active();
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+}
+#endif /* CONFIG_LIBUKVMEM */
+
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 /**
  * INTERNAL. Set the address space of a process
@@ -329,7 +347,7 @@ int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
 /**
  * Set up the brk zone of a process
  *
- * With CONFIG_LIBUKVMEM the zone is mapped in the active address space.
+ * With CONFIG_LIBUKVMEM the zone is mapped in the address space of the process.
  *
  * @param pprocess process to set up the zone for
  * @return zero on success, negative value on error

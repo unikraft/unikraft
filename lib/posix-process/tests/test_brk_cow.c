@@ -23,13 +23,12 @@ UK_TESTCASE(posix_brk_cow, clone_heap_mapping)
 	UK_TEST_EXPECT_ZERO(rc);
 	if (rc)
 		return;
-	brk_test_activate(src);
+	process.vas = src;
 	rc = pprocess_brk_init_zone(&process);
 	UK_TEST_EXPECT_ZERO(rc);
-	if (rc) {
-		brk_test_activate(kernel);
+	if (rc)
 		goto put;
-	}
+	brk_test_activate(src);
 	words = process.brk_ctx.base;
 	uk_store_n(&words[0], 11);
 	uk_store_n(&words[1], 22);

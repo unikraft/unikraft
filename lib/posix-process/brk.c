@@ -26,7 +26,7 @@
 #if CONFIG_LIBUKVMEM
 int pprocess_brk_init_zone(struct posix_process *pprocess)
 {
-	struct uk_vas *vas = uk_vas_get_active();
+	struct uk_vas *vas = pprocess_get_vas(pprocess);
 	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
 	__vaddr_t va = UK_PAGING_VADDR_ANY;
 	int rc;
@@ -104,7 +104,7 @@ POSIX_PROCESS_CLONE_HANDLER(CLONE_VFORK, pprocess_brk_init);
 #if CONFIG_LIBUKVMEM
 static inline int pprocess_brk_free_zone(struct posix_process *pprocess)
 {
-	return uk_vma_unmap(uk_vas_get_active(),
+	return uk_vma_unmap(pprocess_get_vas(pprocess),
 			    (__vaddr_t)pprocess->brk_ctx.base, HEAP_LEN, 0);
 }
 #else /* !CONFIG_LIBUKVMEM */
@@ -235,7 +235,7 @@ static inline int memzero_brk_inrange(__uptr cur_brk, __uptr addr)
 		    free_start, free_end,
 		    (free_end - free_start) >> UK_PAGING_PAGE_SHIFT);
 
-	rc = uk_vma_advise(uk_vas_get_active(), free_start,
+	rc = uk_vma_advise(pprocess_get_vas(uk_pprocess_current()), free_start,
 			   free_end - free_start, UK_VMA_ADV_DONTNEED, 0);
 	if (unlikely(rc)) {
 		uk_pr_err("Failed to free up pages between 0x%lx-0x%lx\n",
