@@ -15,15 +15,22 @@
 
 #include "process.h"
 
-void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
-			      struct ukarch_execenv *execenv,
-			      __uptr ip, __uptr sp);
+static void pprocess_exec_wake_parent(struct posix_thread *pthread)
+{
+	struct posix_thread *parent = pthread->parent;
+
+	pthread->vfork = false;
+	if (parent->state == POSIX_THREAD_BLOCKED_VFORK) {
+		uk_pr_debug("Waking up parent (tid %d)\n", parent->tid);
+		parent->state = POSIX_THREAD_RUNNING;
+		uk_thread_wake(parent->thread);
+	}
+}
 
 /* arg0: execenv_new, arg1: stack_old */
 static void __noreturn execve_ctx_switch(long arg0, long arg1)
 {
 	struct ukarch_execenv *execenv_new;
-	struct posix_thread *pthread_parent;
 	struct posix_thread *pthread;
 	struct uk_thread *this_thread;
 	void *stack_old;
@@ -37,12 +44,10 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
-	pthread_parent = pthread->parent;
-
 	/* If there is no parent, then must be calling execve()
 	 * from init without having called vfork().
 	 */
-	if (!pthread_parent) {
+	if (!pthread->parent) {
 		UK_ASSERT(pthread->process);
 		UK_ASSERT(pthread->process->pid == UK_PID_INIT);
 		goto switch_ctx;
@@ -51,17 +56,10 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	/* If we're coming from VFORK it's time to wake up the parent.
 	 * Otherwise, free the old stack.
 	 */
-	if (pthread->vfork) {
-		pthread->vfork = false;
-		if (pthread_parent->state == POSIX_THREAD_BLOCKED_VFORK) {
-			uk_pr_debug("Waking up parent (tid %d)\n",
-				    pthread_parent->tid);
-			pthread_parent->state = POSIX_THREAD_RUNNING;
-			uk_thread_wake(pthread_parent->thread);
-		}
-	} else if (stack_old) {
+	if (pthread->vfork)
+		pprocess_exec_wake_parent(pthread);
+	else if (stack_old)
 		uk_free(this_thread->_mem.stack_a, stack_old);
-	}
 
 	uk_pr_debug("Switching context\n");
 switch_ctx:
@@ -105,9 +103,8 @@ static void pprocess_exec_end(struct posix_process *process)
 }
 #endif /* CONFIG_HAVE_SMP */
 
-UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
-		      char *const *, argv,
-		      char *const *, envp)
+static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
+			 char *const *argv, char *const *envp)
 {
 	struct posix_process_execve_event_data event_data;
 	struct uk_binfmt_loader_args loader_args;
@@ -130,11 +127,6 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	UK_ASSERT(this_thread);
 	process = uk_pprocess_current();
 	UK_ASSERT(process);
-#if CONFIG_HAVE_SMP
-	rc = pprocess_exec_begin(process);
-	if (rc)
-		return rc;
-#endif
 
 	loader_args.argv = (const char **)argv;
 	loader_args.envp = (const char **)envp;
@@ -158,8 +150,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	stack_new = uk_malloc(this_thread->_mem.stack_a, STACK_SIZE);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
-		rc = -ENOMEM;
-		goto err_finish_exec;
+		return -ENOMEM;
 	}
 
 	loader_args.stack_size = STACK_SIZE;
@@ -241,9 +232,25 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 err_free_stack_new:
 	uk_free(this_thread->_mem.stack_a, stack_new);
 
-err_finish_exec:
+	return rc;
+}
+
+UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
+		      char *const *, argv,
+		      char *const *, envp)
+{
+	int rc;
+
 #if CONFIG_HAVE_SMP
-	pprocess_exec_end(process);
+	rc = pprocess_exec_begin(uk_pprocess_current());
+	if (rc)
+		return rc;
+#endif
+
+	rc = pprocess_exec(execenv, pathname, argv, envp);
+
+#if CONFIG_HAVE_SMP
+	pprocess_exec_end(uk_pprocess_current());
 #endif
 	return rc;
 }

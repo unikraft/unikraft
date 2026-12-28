@@ -392,6 +392,18 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *data);
  *         or negative value on error.
  */
 int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
+
+/**
+ * INTERNAL. Set up the context that a new program starts with
+ *
+ * @param execenv_new receives the context
+ * @param execenv     saved context of the caller of execve()
+ * @param ip          entry point of the program
+ * @param sp          stack pointer of the program
+ */
+void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
+			      struct ukarch_execenv *execenv,
+			      __uptr ip, __uptr sp);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
 
 #if CONFIG_LIBPOSIX_PROCESS_BRK
