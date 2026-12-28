@@ -335,7 +335,8 @@ static int virtio_netdev_rx_fillup(struct virtio_net_device *vndev,
 	UK_ASSERT(POWER_OF_2(vndev->buf_descr_count));
 	nb_desc = ALIGN_DOWN(nb_desc, vndev->buf_descr_count);
 	while (filled < nb_desc) {
-		req = MIN(nb_desc / vndev->buf_descr_count, RX_FILLUP_BATCHLEN);
+		req = MIN((nb_desc - filled) / vndev->buf_descr_count,
+			  RX_FILLUP_BATCHLEN);
 		cnt = rxq->alloc_rxpkts(rxq->alloc_rxpkts_argp, netbuf, req);
 		for (i = 0; i < cnt; i++) {
 			uk_pr_debug("Enqueue netbuf %"PRIu16"/%"PRIu16" (%p) to virtqueue %p...\n",
