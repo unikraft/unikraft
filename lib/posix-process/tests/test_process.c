@@ -1,5 +1,11 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
+#define _GNU_SOURCE /* struct clone_args */
+
+#include <errno.h>
+#include <sched.h>
+#include <signal.h>
+
 #include <uk/alloc.h>
 #include <uk/errptr.h>
 #include <uk/test.h>
@@ -121,6 +127,31 @@ release:
 	if (thread)
 		uk_thread_release(thread);
 }
+
+/* With LIBUKBOOT_MAINTHREAD, the thread of the unit tests has no process */
+#if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS && !CONFIG_LIBUKBOOT_MAINTHREAD
+UK_TESTCASE(posix_process, failed_clone_leaves_no_process)
+{
+	struct clone_args args = {
+		.flags = CLONE_VM | CLONE_NEWNS, /* no support for namespaces */
+		.exit_signal = SIGCHLD,
+	};
+	struct posix_process *process, *child, *next;
+	struct ukarch_execenv execenv = { 0 };
+	unsigned int before = 0, after = 0;
+	int rc;
+
+	process = uk_pprocess_current();
+	uk_pprocess_foreach_child(process, child, next)
+		before++;
+	rc = uk_clone(&args, sizeof(args), &execenv);
+	UK_TEST_EXPECT_SNUM_EQ(rc, -ENOTSUP);
+	uk_pprocess_foreach_child(process, child, next)
+		after++;
+	UK_TEST_EXPECT_SNUM_EQ(after, before);
+	UK_TEST_EXPECT_ZERO(process->clones);
+}
+#endif /* MULTIPROCESS && !MAINTHREAD */
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 struct signal_alloc_probe {

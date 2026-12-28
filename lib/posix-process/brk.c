@@ -126,7 +126,9 @@ static int pprocess_brk_free(void *arg)
 	event_data = (struct posix_process_ppexit_event_data *)arg;
 	pprocess = pid2pprocess(event_data->pid);
 
-	UK_ASSERT(pprocess->brk_ctx.base);
+	/* A failed clone can end the process before it gets a brk zone */
+	if (!pprocess->brk_ctx.base)
+		return 0;
 
 	/**
 	 * The process is exiting and if there is any thread currently holding

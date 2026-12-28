@@ -527,6 +527,7 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 	struct posix_process_execve_event_data execve_data;
 	struct posix_process *child_process;
 	struct uk_sched *s = uk_sched_current();
+	struct posix_thread *pthread;
 	struct uk_thread *parent;
 	struct uk_thread *child;
 	int ret;
@@ -589,6 +590,9 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 
 err_free_thread:
 	/* also issues exit events */
+	pthread = uk_thread_uktls_var(child, pthread_self);
+	if (pthread)
+		pthread->clone_aborted = true;
 	uk_thread_release(child);
 
 	return ret;
@@ -677,12 +681,24 @@ static int posix_process_init(struct uk_init_ctx *ictx)
 
 uk_late_initcall(posix_process_init, 0x0);
 
+static void pprocess_detach_parent(struct posix_process *pprocess)
+{
+	unsigned long flags = pprocess_lock_acquire();
+
+	if (pprocess->parent) {
+		uk_list_del_init(&pprocess->child_list_entry);
+		pprocess->parent = NULL;
+	}
+	pprocess_lock_release(flags);
+}
+
 /* Thread release: Release TID and posix_thread */
 static void posix_thread_fini(struct uk_thread *thread)
 {
 	struct posix_process *pprocess;
 	struct posix_thread *pthread;
 	bool became_empty = false;
+	bool clone_aborted;
 
 	/* The syscall exit path may already own the thread's exit. */
 	pthread = pprocess_claim_pthread_exit(thread, &became_empty);
@@ -691,15 +707,21 @@ static void posix_thread_fini(struct uk_thread *thread)
 
 	pprocess = pthread->process;
 	UK_ASSERT(pprocess);
+	clone_aborted = pthread->clone_aborted;
 
 	/* Terminate and release thread */
 	pprocess_exit_pthread(pthread, POSIX_THREAD_EXITED, 0);
 
 	/* If last thread, also release the process */
 	if (became_empty) {
+		/* The parent never learns the PID of a failed clone. It must
+		 * not get a signal for it and cannot wait for it.
+		 */
+		if (clone_aborted)
+			pprocess_detach_parent(pprocess);
 		pprocess_finish_group_exit(pprocess, POSIX_PROCESS_EXITED, 0);
 		/* UK_PID_INIT cannot be waited, release here */
-		if (pprocess->pid == UK_PID_INIT)
+		if (clone_aborted || pprocess->pid == UK_PID_INIT)
 			pprocess_release(pprocess);
 	}
 }
