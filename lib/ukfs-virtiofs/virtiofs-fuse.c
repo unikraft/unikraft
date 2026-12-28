@@ -616,7 +616,7 @@ int virtiofs_fuse_link(struct virtiofs_fuse_dev *fdev, uint64_t node,
 }
 
 int virtiofs_fuse_open(struct virtiofs_fuse_dev *fdev, uint64_t node,
-		       uint32_t flags, struct fuse_open_out *out)
+		       bool dir, uint32_t flags, struct fuse_open_out *out)
 {
 	struct fuse_in_header hdr = {
 		.nodeid = node
@@ -633,7 +633,7 @@ int virtiofs_fuse_open(struct virtiofs_fuse_dev *fdev, uint64_t node,
 	};
 	ssize_t rlen;
 
-	init_hdr(fdev, &hdr, FUSE_OPEN, sizeof(in));
+	init_hdr(fdev, &hdr, dir ? FUSE_OPENDIR : FUSE_OPEN, sizeof(in));
 	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 2);
 	return check_reply_payload(rlen, &ohdr, sizeof(*out));
 }
@@ -744,7 +744,7 @@ int virtiofs_fuse_statfs(struct virtiofs_fuse_dev *fdev,
 }
 
 int virtiofs_fuse_release(struct virtiofs_fuse_dev *fdev,
-			  uint64_t node, uint64_t fh)
+			  uint64_t node, bool dir, uint64_t fh)
 {
 	struct fuse_in_header hdr = {
 		.nodeid = node
@@ -760,13 +760,14 @@ int virtiofs_fuse_release(struct virtiofs_fuse_dev *fdev,
 	};
 	ssize_t rlen;
 
-	init_hdr(fdev, &hdr, FUSE_RELEASE, sizeof(in));
+	init_hdr(fdev, &hdr, dir ? FUSE_RELEASEDIR : FUSE_RELEASE, sizeof(in));
 	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 1);
 	return check_reply(rlen, &ohdr);
 }
 
 int virtiofs_fuse_fsync(struct virtiofs_fuse_dev *fdev,
-			uint64_t node, uint64_t fh, uint32_t fsync_flags)
+			uint64_t node, bool dir, uint64_t fh,
+			uint32_t fsync_flags)
 {
 	struct fuse_in_header hdr = {
 		.nodeid = node
@@ -783,7 +784,7 @@ int virtiofs_fuse_fsync(struct virtiofs_fuse_dev *fdev,
 	};
 	ssize_t rlen;
 
-	init_hdr(fdev, &hdr, FUSE_FSYNC, sizeof(in));
+	init_hdr(fdev, &hdr, dir ? FUSE_FSYNCDIR : FUSE_FSYNC, sizeof(in));
 	rlen = uk_virtiofs_request(fdev->dev, iov, 2, 1);
 	return check_reply(rlen, &ohdr);
 }

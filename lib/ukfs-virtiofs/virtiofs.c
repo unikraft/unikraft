@@ -264,7 +264,9 @@ void virtiofs_node_close(struct viofs_node *n)
 	int r;
 
 	if (n->flags & VIRTIOFS_NODE_OPEN) {
-		r = virtiofs_fuse_release(&n->dev->fdev, n->inode, n->fh);
+		r = virtiofs_fuse_release(&n->dev->fdev, n->inode,
+					  virtiofs_node_fmode(n) == S_IFDIR,
+					  n->fh);
 
 		UK_ASSERT(r <= 0);
 		if (unlikely(r))
@@ -353,15 +355,16 @@ int virtiofs_try_open(struct viofs_node *n)
 	int r;
 
 	if (virtiofs_node_fmode(n) == S_IFDIR) {
-		r = virtiofs_fuse_open(&n->dev->fdev, n->inode,
+		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, true,
 				       O_DIRECTORY, &out);
 	} else if (virtiofs_node_fmode(n) == S_IFLNK) {
-		r = virtiofs_fuse_open(&n->dev->fdev, n->inode,
+		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, false,
 				       O_NOFOLLOW | O_PATH, &out);
 	} else {
-		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, O_RDWR, &out);
+		r = virtiofs_fuse_open(&n->dev->fdev, n->inode, false,
+				       O_RDWR, &out);
 		if (r == -EACCES)
-			r = virtiofs_fuse_open(&n->dev->fdev, n->inode,
+			r = virtiofs_fuse_open(&n->dev->fdev, n->inode, false,
 					       O_RDONLY, &out);
 	}
 	if (!r)
@@ -819,7 +822,9 @@ int virtiofs_fsync(struct viofs_node *n, uint32_t flags)
 			return r;
 	}
 	/* Send fsync to device */
-	return virtiofs_fuse_fsync(&n->dev->fdev, n->inode, n->fh, flags);
+	return virtiofs_fuse_fsync(&n->dev->fdev, n->inode,
+				   virtiofs_node_fmode(n) == S_IFDIR, n->fh,
+				   flags);
 }
 
 static

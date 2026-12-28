@@ -9,6 +9,7 @@
 #ifndef __UK_VIRTIOFS_FUSE_H__
 #define __UK_VIRTIOFS_FUSE_H__
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/uio.h>
 
@@ -147,8 +148,9 @@ int virtiofs_fuse_link(struct virtiofs_fuse_dev *fdev, uint64_t node,
 		       union virtiofs_fuse_entry_outp out,
 		       struct fuse_attr *out_attr);
 
+/* Directories need their own requests to open, release, and sync them (dir) */
 int virtiofs_fuse_open(struct virtiofs_fuse_dev *fdev,
-		       uint64_t node, uint32_t flags,
+		       uint64_t node, bool dir, uint32_t flags,
 		       struct fuse_open_out *out);
 
 ssize_t virtiofs_fuse_read(struct virtiofs_fuse_dev *fdev, uint64_t node,
@@ -163,10 +165,11 @@ int virtiofs_fuse_statfs(struct virtiofs_fuse_dev *fdev,
 			 struct fuse_statfs_out *out);
 
 int virtiofs_fuse_release(struct virtiofs_fuse_dev *fdev,
-			  uint64_t node, uint64_t fh);
+			  uint64_t node, bool dir, uint64_t fh);
 
 int virtiofs_fuse_fsync(struct virtiofs_fuse_dev *fdev,
-			uint64_t node, uint64_t fh, uint32_t fsync_flags);
+			uint64_t node, bool dir, uint64_t fh,
+			uint32_t fsync_flags);
 
 /* No xattr support */
 
