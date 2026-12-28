@@ -23,29 +23,29 @@ extern "C" {
 /**
  * Read/Write memory barrier
  */
-void uk_arch_mb(void);
+static inline void uk_arch_mb(void);
 
 /**
  * Read memory barrier
  */
-void uk_arch_rmb(void);
+static inline void uk_arch_rmb(void);
 
 /**
  * Write memory barrier
  */
-void uk_arch_wmb(void);
+static inline void uk_arch_wmb(void);
 
 /**
  * Read stack pointer
  *
  * @return Current stack pointer value
  */
-__u64 uk_arch_read_sp(void);
+static inline __u64 uk_arch_read_sp(void);
 
 /**
  * Spin-wait hint
  */
-void uk_arch_spinwait(void);
+static inline void uk_arch_spinwait(void);
 
 /**
  * Switch stack pointer to given value and jump to address.
@@ -55,7 +55,7 @@ void uk_arch_spinwait(void);
  * @param sp Stack pointer to switch to before jumping
  * @param addr The address to jump to
  */
-void __noreturn uk_arch_jump_to(__u64 sp, __u64 addr);
+static inline void __noreturn uk_arch_jump_to(__u64 sp, __u64 addr);
 
 /**
  * Switch stack pointer to given value, jump to address,
@@ -67,6 +67,7 @@ void __noreturn uk_arch_jump_to(__u64 sp, __u64 addr);
  * @param ip  The address to jump to
  * @param arg The argument to pass to the target function
  */
+static inline
 void __noreturn uk_arch_jump_to_with_arg(__u64 sp, __u64 ip, __u64 arg);
 
 #endif /* !__ASSEMBLY__ */
