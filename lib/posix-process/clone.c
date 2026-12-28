@@ -214,11 +214,6 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	}
 #endif /* !CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 
-	if (unlikely(!(flags & CLONE_VM))) {
-		uk_pr_err("CLONE_VM not set: Multiple address spaces are not supported\n");
-		return -ENOTSUP;
-	}
-
 	if (unlikely(flags & CLONE_CHILD_SETTID && !cl_args->child_tid))
 		return -EINVAL;
 
@@ -229,24 +224,28 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		uk_pr_warn("Ignoring historical CLONE_DETACHED\n");
 
 	/* CLONE_VM requires that the child operates on the same memory
-	 * space as the parent.
+	 * space as the parent. Without CLONE_VM, the child finds a copy of
+	 * the parent's memory at the same addresses.
 	 *
 	 * Assign the parent's stack. We assign the user TLS to the
 	 * parent's in clone_setup_child_ctx(). We copy the registers
 	 * later below.
 	 */
-	if (flags & CLONE_VM) {
-		if (!stack && !stack_size) {
-			stack = uk_lcpu_regs_get(execenv->regs, SP);
-			uk_pr_debug("Using parent's sp @ 0x%lx\n",
-				    stack);
-		}
+	if (!stack && !stack_size) {
+		stack = uk_lcpu_regs_get(execenv->regs, SP);
+		uk_pr_debug("Using parent's sp @ 0x%lx\n", stack);
+	}
 
-		if (!tls) {
-			tls = uk_lcpu_sysctx_get(execenv->sysctx, TLSP);
-			uk_pr_debug("Using parent's tls @ 0x%lx\n",
-				    tls);
-		}
+	/* The argument is undefined without CLONE_SETTLS */
+	if (!(flags & CLONE_SETTLS) || !tls) {
+		tls = uk_lcpu_sysctx_get(execenv->sysctx, TLSP);
+		uk_pr_debug("Using parent's tls @ 0x%lx\n", tls);
+	}
+
+	if (!(flags & CLONE_VM)) {
+		ret = pprocess_fork_check(flags, stack, tls);
+		if (unlikely(ret))
+			return ret;
 	}
 
 	pprocess = uk_pprocess_current();
@@ -370,6 +369,15 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 			child_process->exit_signal = cl_args->exit_signal;
 		else
 			child_process->exit_signal = SIGCHLD;
+
+		if (!(flags & CLONE_VM)) {
+			ret = pprocess_fork_vas(child_process, pprocess);
+			if (unlikely(ret)) {
+				uk_pr_err("Could not copy the address space (%d)\n",
+					  ret);
+				goto err_free_child;
+			}
+		}
 #else /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 		ret = -ENOTSUP;
 		goto err_free_child;
@@ -408,6 +416,12 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		goto err_free_child;
 	}
 
+	if ((flags & CLONE_CHILD_SETTID) && !(flags & CLONE_VM)) {
+		ret = pprocess_fork_set_tid(child, (pid_t *)cl_args->child_tid);
+		if (unlikely(ret))
+			goto err_free_child;
+	}
+
 	target = s;
 #if CONFIG_HAVE_SMP && CONFIG_ARCH_X86_64
 	if ((flags & CLONE_THREAD) && !(flags & CLONE_VFORK)) {
@@ -429,7 +443,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		goto err_free_child;
 	}
 
-	if (flags & CLONE_CHILD_SETTID)
+	if ((flags & CLONE_CHILD_SETTID) && (flags & CLONE_VM))
 		__atomic_store_n((pid_t *)cl_args->child_tid, child_tid,
 				 __ATOMIC_RELEASE);
 

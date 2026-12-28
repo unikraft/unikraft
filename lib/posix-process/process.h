@@ -313,6 +313,57 @@ static inline int pprocess_bind_thread_vas(struct uk_thread *thread
 }
 #endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 
+#if CONFIG_LIBPOSIX_PROCESS_FORK
+/**
+ * INTERNAL. Check if the current process can be cloned without CLONE_VM
+ *
+ * @param flags clone flags
+ * @param stack stack pointer of the child
+ * @param tls   TLS pointer of the child
+ * @return zero if it can, negative value otherwise
+ */
+int pprocess_fork_check(__u64 flags, __uptr stack, __uptr tls);
+
+/**
+ * INTERNAL. Give a new process a copy of its parent's address space
+ *
+ * @param child  process that has no running thread yet
+ * @param parent process to copy the address space and the break from
+ * @return zero on success or negative value on failure
+ */
+int pprocess_fork_vas(struct posix_process *child,
+		      struct posix_process *parent);
+
+/**
+ * INTERNAL. Store the TID of a new thread in the memory of its own process
+ *
+ * @param child thread that did not start yet
+ * @param tid   address in the address space of the child
+ * @return zero on success or negative value on failure
+ */
+int pprocess_fork_set_tid(struct uk_thread *child, pid_t *tid);
+#else /* !CONFIG_LIBPOSIX_PROCESS_FORK */
+static inline int pprocess_fork_check(__u64 flags __unused,
+				      __uptr stack __unused,
+				      __uptr tls __unused)
+{
+	uk_pr_err("CLONE_VM not set: Multiple address spaces are not supported\n");
+	return -ENOTSUP;
+}
+
+static inline int pprocess_fork_vas(struct posix_process *child __unused,
+				    struct posix_process *parent __unused)
+{
+	return -ENOTSUP;
+}
+
+static inline int pprocess_fork_set_tid(struct uk_thread *child __unused,
+					pid_t *tid __unused)
+{
+	return -ENOTSUP;
+}
+#endif /* !CONFIG_LIBPOSIX_PROCESS_FORK */
+
 int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	     struct ukarch_execenv *execenv);
 
