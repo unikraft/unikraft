@@ -25,6 +25,7 @@ int uk_posix_clone_sighand(void *arg)
 	const struct clone_args *cl_args;
 	struct posix_process *pp; /* parent process */
 	struct posix_process *cp; /* child process */
+	struct posix_thread *pt; /* parent thread */
 	struct posix_thread *ct; /* child thread */
 	pid_t ppid; /* parent pid */
 	pid_t cpid; /* child pid */
@@ -43,8 +44,10 @@ int uk_posix_clone_sighand(void *arg)
 	if (event_data->parent) {
 		ppid = ukthread2pid(event_data->parent);
 		pp = pid2pprocess(ppid);
+		pt = tid2pthread(ukthread2tid(event_data->parent));
 	} else {
 		pp = __NULL;
+		pt = __NULL;
 	}
 
 	ct = tid2pthread(ukthread2tid(event_data->child));
@@ -69,6 +72,12 @@ int uk_posix_clone_sighand(void *arg)
 	 */
 	UK_ASSERT(ct->signal);
 	UK_ASSERT(cp->signal);
+
+	/* fork(2), pthread_create(3): The child inherits a copy of the signal
+	 * mask of the calling thread.
+	 */
+	if (pt)
+		uk_sigcopyset(&ct->signal->mask, &pt->signal->mask);
 
 	/* If CLONE_THREAD was passed, the child is assigned to the
 	 * calling process, so no further action is required.
