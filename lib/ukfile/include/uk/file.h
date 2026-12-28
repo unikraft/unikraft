@@ -315,7 +315,7 @@ typedef struct uk_file_finref uk_file_refcnt;
 #define uk_file_refcnt_acquire		uk_file_finref_acquire
 #define uk_file_refcnt_acquire_weak	uk_file_finref_acquire_weak
 #define uk_file_refcnt_try_acquire	uk_file_finref_try_acquire
-#define uk_file_refcnt_release		uk_file_finref_release
+#define uk_file_refcnt_downgrade	uk_file_finref_downgrade
 #define uk_file_refcnt_release_weak	uk_file_finref_release_weak
 
 #else /* !CONFIG_LIBUKFILE_FINALIZERS */
@@ -331,7 +331,7 @@ typedef struct uk_swrefcount uk_file_refcnt;
 #define uk_file_refcnt_acquire		uk_swrefcount_acquire
 #define uk_file_refcnt_acquire_weak	uk_swrefcount_acquire_weak
 #define uk_file_refcnt_try_acquire	uk_swrefcount_try_acquire
-#define uk_file_refcnt_release		uk_swrefcount_release
+#define uk_file_refcnt_downgrade	uk_swrefcount_downgrade
 #define uk_file_refcnt_release_weak	uk_swrefcount_release_weak
 
 #endif /* !CONFIG_LIBUKFILE_FINALIZERS */
@@ -434,23 +434,25 @@ int uk_file_try_acquire(const struct uk_file *f)
 }
 
 static inline
-void uk_file_release(const struct uk_file *f)
-{
-	int r = uk_file_refcnt_release(f->refcnt);
-
-	if (r)
-		f->_release(f, r);
-	if (r & UK_SWREFCOUNT_LAST_STRONG)
-		uk_file_refcnt_finalize(f->refcnt);
-}
-
-static inline
 void uk_file_release_weak(const struct uk_file *f)
 {
 	int r = uk_file_refcnt_release_weak(f->refcnt);
 
 	if (r)
 		f->_release(f, r);
+}
+
+static inline
+void uk_file_release(const struct uk_file *f)
+{
+	/* The list of finalizers is part of the file object. Keep a weak
+	 * reference until they have run.
+	 */
+	if (uk_file_refcnt_downgrade(f->refcnt)) {
+		f->_release(f, UK_FILE_RELEASE_RES);
+		uk_file_refcnt_finalize(f->refcnt);
+	}
+	uk_file_release_weak(f);
 }
 
 #if CONFIG_LIBUKFILE_FINALIZERS
