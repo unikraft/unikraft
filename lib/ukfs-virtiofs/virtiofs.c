@@ -1157,6 +1157,11 @@ out_noderr:
 	return r;
 }
 
+/* A dirent64 with its terminating NUL must not be larger than the FUSE dirent
+ * it is converted from, see virtiofs_live_fs_listdir().
+ */
+UK_CTASSERT(__offsetof(struct uk_fs_dirent, d_name) + 1 <= FUSE_NAME_OFFSET);
+
 static
 ssize_t virtiofs_live_fs_listdir(struct viofs_node *n, size_t *curp,
 				 void *buf, size_t len,
