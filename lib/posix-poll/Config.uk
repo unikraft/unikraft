@@ -21,4 +21,10 @@ if LIBPOSIX_POLL
 		bool "Enable unit tests"
 		select LIBUKTEST
 
+	config LIBPOSIX_POLL_EXCLUSIVE_TEST
+		bool "Test exclusive epoll wakeups"
+		select LIBPOSIX_EVENTFD
+		select LIBUKLOCK_SEMAPHORE
+		select LIBUKTEST
+
 endif
