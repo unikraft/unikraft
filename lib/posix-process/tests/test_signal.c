@@ -69,6 +69,7 @@ struct signal_waiter {
 	struct posix_thread *pthread;
 	uk_sigset_t set; /* rt_sigtimedwait(), or else pause() */
 	siginfo_t si;
+	struct timespec sleep; /* nanosleep(), gets the remaining time */
 	long rc;
 	unsigned int done;
 };
@@ -82,6 +83,11 @@ static void __noreturn signal_waiter_main(void *arg)
 		w->rc = uk_syscall_r_rt_sigtimedwait((long)&w->set,
 						     (long)&w->si, 0,
 						     sizeof(w->set));
+#if CONFIG_LIBPOSIX_TIME
+	} else if (w->sleep.tv_sec || w->sleep.tv_nsec) {
+		w->rc = uk_syscall_r_nanosleep((long)&w->sleep,
+					       (long)&w->sleep);
+#endif /* CONFIG_LIBPOSIX_TIME */
 	} else {
 #ifdef __NR_pause
 		w->rc = uk_syscall_r_pause();
@@ -139,7 +145,8 @@ static bool signal_waiter_start(struct signal_waiter *w, uk_sigset_t mask)
 		return false;
 	w->pthread->signal->mask = mask;
 	uk_sched_thread_add(uk_sched_current(), w->pthread->thread);
-	while (uk_load_n(&w->pthread->state) != POSIX_THREAD_BLOCKED_SIGNAL) {
+	while (uk_load_n(&w->pthread->state) != POSIX_THREAD_BLOCKED_SIGNAL &&
+	       !uk_thread_is_interruptible(w->pthread->thread)) {
 		if (uk_load_n(&w->done) || ukplat_monotonic_clock() > deadline)
 			return false;
 		uk_sched_yield();
@@ -316,6 +323,100 @@ UK_TESTCASE(posix_process_signal, pause_wakes_one_thread)
 	signal_waiter_finish(&w[0]);
 	signal_waiter_finish(&w[1]);
 	signal_set(SIGRTMIN, SIG_DFL);
+}
+
+#if CONFIG_LIBPOSIX_TIME
+UK_TESTCASE(posix_process_signal, signal_ends_sleep)
+{
+	pid_t self = uk_syscall_r_getpid();
+
+	signal_set(SIGUSR1, signal_handler);
+
+	/* A signal that is sent to the process or to the thread */
+	for (int i = 0; i < 2; i++) {
+		struct signal_waiter w = { .sleep.tv_sec = 2 };
+
+		UK_TEST_EXPECT(signal_waiter_start(&w, 0));
+		if (i)
+			UK_TEST_EXPECT_ZERO(uk_syscall_r_tkill(w.pthread->tid,
+							       SIGUSR1));
+		else
+			UK_TEST_EXPECT_ZERO(uk_syscall_r_kill(self, SIGUSR1));
+		UK_TEST_EXPECT(signal_waiter_returns(&w));
+		UK_TEST_EXPECT_SNUM_EQ(w.rc, -EINTR);
+		UK_TEST_EXPECT(w.sleep.tv_sec == 1 && w.sleep.tv_nsec);
+
+		/* The process did not give the signal to another thread */
+		UK_TEST_EXPECT(!uk_thread_is_interrupted(uk_thread_current()));
+		UK_TEST_EXPECT(!signal_take(NULL, SIGUSR1));
+		UK_TEST_EXPECT(signal_take(w.pthread, SIGUSR1));
+		signal_waiter_finish(&w);
+	}
+
+	signal_set(SIGUSR1, SIG_DFL);
+}
+
+UK_TESTCASE(posix_process_signal, signal_keeps_sleep)
+{
+	struct signal_waiter w = { .sleep.tv_nsec = 20 * SIGNAL_PAUSE_NSEC };
+	pid_t self = uk_syscall_r_getpid();
+	bool sleeps[2];
+	long rc;
+
+	signal_set(SIGUSR1, signal_handler);
+	signal_set(SIGUSR2, SIG_IGN);
+	UK_TEST_EXPECT(signal_waiter_start(&w, SIGNAL_SET(SIGUSR1)));
+
+	/* Test output can take longer than the sleep, check at the end */
+
+	/* Masked */
+	rc = uk_syscall_r_kill(self, SIGUSR1);
+	rc |= uk_syscall_r_tkill(w.pthread->tid, SIGUSR1);
+	sleeps[0] = signal_waiter_sleeps(&w);
+
+	/* Ignored, by the process or by default */
+	rc |= uk_syscall_r_tkill(w.pthread->tid, SIGUSR2);
+	rc |= uk_syscall_r_tkill(w.pthread->tid, SIGCHLD);
+	sleeps[1] = signal_waiter_sleeps(&w);
+
+	UK_TEST_EXPECT(signal_waiter_returns(&w));
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT(sleeps[0]);
+	UK_TEST_EXPECT(sleeps[1]);
+	UK_TEST_EXPECT_ZERO(w.rc);
+	UK_TEST_EXPECT(signal_take(NULL, SIGUSR1));
+	UK_TEST_EXPECT(signal_take(w.pthread, SIGUSR1));
+	signal_take(w.pthread, SIGCHLD);
+	signal_waiter_finish(&w);
+	signal_set(SIGUSR1, SIG_DFL);
+	signal_set(SIGUSR2, SIG_DFL);
+}
+#endif /* CONFIG_LIBPOSIX_TIME */
+
+UK_TESTCASE(posix_process_signal, signal_interrupts_until_taken)
+{
+	struct posix_thread *self = uk_pthread_current();
+
+	signal_set(SIGUSR1, signal_handler);
+	UK_TEST_EXPECT(!uk_thread_is_interrupted(self->thread));
+
+	UK_TEST_EXPECT_ZERO(uk_syscall_r_kill(self->process->pid, SIGUSR1));
+	UK_TEST_EXPECT(uk_thread_is_interrupted(self->thread));
+	UK_TEST_EXPECT(pprocess_signal_is_pending(self));
+	UK_TEST_EXPECT(signal_take(NULL, SIGUSR1));
+	UK_TEST_EXPECT(!uk_thread_is_interrupted(self->thread));
+	UK_TEST_EXPECT(!pprocess_signal_is_pending(self));
+
+	/* The thread masks the signal in the meantime */
+	UK_TEST_EXPECT_ZERO(uk_syscall_r_tkill(self->tid, SIGUSR1));
+	signal_mask(SIG_BLOCK, SIGNAL_SET(SIGUSR1));
+	UK_TEST_EXPECT(!pprocess_signal_is_pending(self));
+	UK_TEST_EXPECT(!uk_thread_is_interrupted(self->thread));
+	signal_mask(SIG_UNBLOCK, SIGNAL_SET(SIGUSR1));
+	UK_TEST_EXPECT(pprocess_signal_is_pending(self));
+	UK_TEST_EXPECT(signal_take(self, SIGUSR1));
+
+	signal_set(SIGUSR1, SIG_DFL);
 }
 
 UK_TESTCASE(posix_process_signal, sigsuspend_pending_signal)
