@@ -404,7 +404,43 @@ int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
 void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
 			      struct ukarch_execenv *execenv,
 			      __uptr ip, __uptr sp);
+
+#if CONFIG_HAVE_SMP
+/**
+ * INTERNAL. Allow new threads and an exit of the process after an execve()
+ *
+ * The execve() system call does this if it fails. A successful one has to call
+ * it before the calling thread continues with the new program.
+ *
+ * @param process process of the calling thread
+ */
+void pprocess_exec_end(struct posix_process *process);
+#endif /* CONFIG_HAVE_SMP */
+
+/**
+ * INTERNAL. Continue the parent of a vfork() child that runs a new program
+ *
+ * @param pthread the calling thread
+ */
+void pprocess_exec_wake_parent(struct posix_thread *pthread);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+/**
+ * INTERNAL. Run a new program in an address space of its own
+ *
+ * On success the calling thread continues with the new program. On failure the
+ * caller keeps its memory.
+ *
+ * @param execenv  saved context of the caller, outside of its private memory
+ * @param pathname program to run
+ * @param argv     arguments, NULL is an empty list
+ * @param envp     environment, NULL is an empty list
+ * @return negative value on failure
+ */
+int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
+		      char *const *argv, char *const *envp);
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 /**
@@ -416,6 +452,30 @@ void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
  * @return zero on success, negative value on error
  */
 int pprocess_brk_init_zone(struct posix_process *pprocess);
+
+#if CONFIG_LIBUKVMEM
+/**
+ * Map a brk zone that no process uses yet
+ *
+ * @param vas  address space to map the zone in
+ * @param base receives the start of the zone
+ * @return zero on success, negative value on error
+ */
+int pprocess_brk_map_zone(struct uk_vas *vas, void **base);
+#endif /* CONFIG_LIBUKVMEM */
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+/**
+ * Free the brk zone of a process and continue with an empty one
+ *
+ * Call it while the process still has the address space of its current zone
+ * and no other thread.
+ *
+ * @param pprocess process to replace the zone of
+ * @param base     start of the new zone
+ */
+void pprocess_brk_replace_zone(struct posix_process *pprocess, void *base);
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
 
 /**

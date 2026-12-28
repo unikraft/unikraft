@@ -89,6 +89,21 @@ config LIBPOSIX_PROCESS_FORK
 		that run in their own address space. The child gets a
 		copy-on-write copy of the parent's memory.
 
+config LIBPOSIX_PROCESS_EXECVE_VAS
+	bool "Run new programs in an address space of their own"
+	depends on LIBPOSIX_PROCESS_FORK
+	default y
+	imply LIBPOSIX_FDIO_VMA_FILE_COW
+	help
+		Let execve() create a new address space for the program instead
+		of loading it into the memory that all processes share. The
+		program can call fork() then, and its memory is released when
+		it ends.
+
+		The registered loader must map the program into the active
+		address space. Programs that need a fixed address in the range
+		of the kernel cannot be loaded.
+
 config LIBPOSIX_PROCESS_SIGNAL
 	bool "POSIX signals (EXPERIMENTAL)"
 	select LIBPOSIX_PROCESS_MULTITHREADING

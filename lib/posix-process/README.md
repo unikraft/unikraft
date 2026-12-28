@@ -61,6 +61,12 @@ Loading and execution is handled by [libukbinfmt](https://github.com/unikraft/un
 The binfmt handler for ELF is provided by [app-elfloader](https://github.com/unikraft/app-elfloader).
 Additionally, since Unikraft executes on a single address space, it is required that executables passed to `execve()` must be compiled as PIE.
 
+With `CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS`, `execve()` loads the program into a new address space with its own stack and program break.
+Such a program can call [fork()](#fork), and its memory is released when it ends.
+The option is enabled by default if `CONFIG_LIBPOSIX_PROCESS_FORK` is selected.
+The binfmt handler must map the program into the active address space.
+Executables must be compiled as PIE here as well, because the usual fixed addresses belong to the kernel.
+
 ## Notes on multiprocess
 
 Being a single-address-space operating system, instead of the traditional `fork()` that creates a new address space for the child, Unikraft implements multiprocess with `vfork()`.

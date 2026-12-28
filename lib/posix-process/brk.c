@@ -24,7 +24,7 @@
 	(UK_PAGING_PAGE_SIZE * HEAP_PAGES)
 
 #if CONFIG_LIBUKVMEM
-static int pprocess_brk_map_zone(struct uk_vas *vas, void **base)
+int pprocess_brk_map_zone(struct uk_vas *vas, void **base)
 {
 	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
 	__vaddr_t va = UK_PAGING_VADDR_ANY;
@@ -136,6 +136,20 @@ static void pprocess_brk_release_zone(struct posix_process *pprocess)
 	pprocess->brk_ctx.pos = 0;
 	pprocess->brk_ctx.base = __NULL;
 }
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+void pprocess_brk_replace_zone(struct posix_process *pprocess, void *base)
+{
+	if (pprocess->brk_ctx.base)
+		pprocess_brk_release_zone(pprocess);
+
+	/* A terminated thread may have left the mutex locked */
+	uk_mutex_init_config(&pprocess->brk_ctx.mtx,
+			     UK_MUTEX_CONFIG_RECURSE);
+	pprocess->brk_ctx.base = base;
+	pprocess->brk_ctx.pos = 0;
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
 static int pprocess_brk_free(void *arg)
 {

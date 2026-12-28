@@ -15,7 +15,7 @@
 
 #include "process.h"
 
-static void pprocess_exec_wake_parent(struct posix_thread *pthread)
+void pprocess_exec_wake_parent(struct posix_thread *pthread)
 {
 	struct posix_thread *parent = pthread->parent;
 
@@ -27,6 +27,7 @@ static void pprocess_exec_wake_parent(struct posix_thread *pthread)
 	}
 }
 
+#if !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
 /* arg0: execenv_new, arg1: stack_old */
 static void __noreturn execve_ctx_switch(long arg0, long arg1)
 {
@@ -75,6 +76,7 @@ static int pprocess_cleanup(struct posix_process *pprocess)
 				   POSIX_THREAD_EXITED);
 	return 0;
 }
+#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
 #if CONFIG_HAVE_SMP
 static int pprocess_exec_begin(struct posix_process *process)
@@ -93,7 +95,7 @@ static int pprocess_exec_begin(struct posix_process *process)
 	return rc;
 }
 
-static void pprocess_exec_end(struct posix_process *process)
+void pprocess_exec_end(struct posix_process *process)
 {
 	unsigned long flags;
 
@@ -103,6 +105,8 @@ static void pprocess_exec_end(struct posix_process *process)
 }
 #endif /* CONFIG_HAVE_SMP */
 
+#if !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+/* Load the program into memory that all processes share */
 static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 			 char *const *argv, char *const *envp)
 {
@@ -234,6 +238,7 @@ err_free_stack_new:
 
 	return rc;
 }
+#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
 UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		      char *const *, argv,
@@ -247,7 +252,11 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		return rc;
 #endif
 
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+	rc = pprocess_exec_vas(execenv, pathname, argv, envp);
+#else /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 	rc = pprocess_exec(execenv, pathname, argv, envp);
+#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
 #if CONFIG_HAVE_SMP
 	pprocess_exec_end(uk_pprocess_current());
