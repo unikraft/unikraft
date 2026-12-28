@@ -24,6 +24,10 @@
 #include <uk/pt.h>
 #include <uk/plat/memory.h>
 #include <uk/print.h>
+#if CONFIG_HAVE_SMP
+#include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
+#endif /* CONFIG_HAVE_SMP */
 
 /* Forward declarations */
 static inline int pg_pt_alloc(struct uk_pagetable *pt, __vaddr_t *pt_vaddr,
@@ -62,31 +66,40 @@ static inline __vaddr_t pg_pte_to_vaddr(__pte_t pte,
  */
 static unsigned int pg_page_largest_level = UK_PAL_PAGE_LEVEL;
 
-/*
- * Pointer to currently active page table.
- * TODO: With SMP support, this should move to a CPU-local variable or we
- * need a way to derive the struct pagetable pointer from the configured
- * HW page table base pointer.
- */
 static struct uk_pagetable kernel_pt;
+#if CONFIG_HAVE_SMP
+static __uk_pcpuvar struct uk_pagetable *pg_active_pt;
+#else /* !CONFIG_HAVE_SMP */
 static struct uk_pagetable *pg_active_pt;
+#endif /* !CONFIG_HAVE_SMP */
 
 struct uk_pagetable *uk_paging_pt_get_active(void)
 {
+#if CONFIG_HAVE_SMP
+	return uk_pcpuvar_current_get(pg_active_pt);
+#else /* !CONFIG_HAVE_SMP */
 	return pg_active_pt;
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 int uk_paging_pt_set_active(struct uk_pagetable *pt)
 {
+#if CONFIG_HAVE_SMP
+	unsigned long irqf = uk_lcpu_save_irqf();
+#endif /* CONFIG_HAVE_SMP */
 	int rc;
 
 	rc = uk_pt_activate(&pt->pt);
-	if (rc)
-		return rc;
+#if CONFIG_HAVE_SMP
+	if (!rc)
+		uk_pcpuvar_current_set(pg_active_pt, pt);
+	uk_lcpu_restore_irqf(irqf);
+#else /* !CONFIG_HAVE_SMP */
+	if (!rc)
+		pg_active_pt = pt;
+#endif /* !CONFIG_HAVE_SMP */
 
-	pg_active_pt = pt;
-
-	return 0;
+	return rc;
 }
 
 static int pg_pt_clone(struct uk_pagetable *pt_dst, struct uk_pagetable *pt_src,

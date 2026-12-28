@@ -18,12 +18,16 @@
 #include <uk/assert.h>
 #include <uk/list.h>
 #include <uk/config.h>
+#if CONFIG_HAVE_SMP
+#include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
+#endif /* CONFIG_HAVE_SMP */
 
-/*
- * Pointer to currently active virtual address space.
- * TODO: This should move to a CPU-local variable
- */
+#if CONFIG_HAVE_SMP
+static __uk_pcpuvar struct uk_vas *vmem_active_vas;
+#else /* !CONFIG_HAVE_SMP */
 static struct uk_vas *vmem_active_vas;
+#endif /* !CONFIG_HAVE_SMP */
 
 /* Forward declarations */
 static void vmem_vma_unmap(struct uk_vma *vma, __vaddr_t vaddr, __sz len);
@@ -31,21 +35,38 @@ static void vmem_vma_unlink_and_free(struct uk_vma *vma);
 
 struct uk_vas *uk_vas_get_active(void)
 {
+#if CONFIG_HAVE_SMP
+	return uk_pcpuvar_current_get(vmem_active_vas);
+#else /* !CONFIG_HAVE_SMP */
 	return vmem_active_vas;
+#endif /* !CONFIG_HAVE_SMP */
+}
+
+static inline void vmem_set_active(struct uk_vas *vas)
+{
+#if CONFIG_HAVE_SMP
+	uk_pcpuvar_current_set(vmem_active_vas, vas);
+#else /* !CONFIG_HAVE_SMP */
+	vmem_active_vas = vas;
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 int uk_vas_set_active(struct uk_vas *vas)
 {
+#if CONFIG_HAVE_SMP
+	unsigned long irqf = uk_lcpu_save_irqf();
+#endif /* CONFIG_HAVE_SMP */
+	int rc = 0;
+
 #ifdef CONFIG_LIBUKPAGING
-	int rc;
-
 	rc = uk_paging_pt_set_active(vas->pt);
-	if (unlikely(rc))
-		return rc;
 #endif /* CONFIG_LIBUKPAGING */
-
-	vmem_active_vas = vas;
-	return 0;
+	if (!rc)
+		vmem_set_active(vas);
+#if CONFIG_HAVE_SMP
+	uk_lcpu_restore_irqf(irqf);
+#endif /* CONFIG_HAVE_SMP */
+	return rc;
 }
 
 int uk_vas_init(struct uk_vas *vas, struct uk_pagetable *pt __maybe_unused,
@@ -82,8 +103,8 @@ void uk_vas_destroy(struct uk_vas *vas)
 
 	UK_ASSERT(uk_list_empty(&vas->vma_list));
 
-	if (vmem_active_vas == vas)
-		vmem_active_vas = __NULL;
+	if (uk_vas_get_active() == vas)
+		vmem_set_active(__NULL);
 }
 
 static void vmem_vma_destroy(struct uk_vma *vma)
