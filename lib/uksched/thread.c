@@ -395,6 +395,7 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 	void *stack = NULL;
 	void *auxstack = NULL;
 	void *tls = NULL;
+	uintptr_t auxsp = 0x0;
 	uintptr_t tlsp = 0x0;
 	int rc;
 
@@ -405,6 +406,7 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 			rc = -ENOMEM;
 			goto err_out;
 		}
+		auxsp = ukarch_gen_sp(auxstack, auxstack_len);
 	}
 
 	if (a_stack && stack_len) {
@@ -447,8 +449,7 @@ static int _uk_thread_struct_init_alloc(struct uk_thread *t,
 	}
 
 	_uk_thread_struct_init(t,
-			       ukarch_gen_sp(auxstack, auxstack_len),
-			       tlsp, !(!tlsp), ectx,
+			       auxsp, tlsp, !(!tlsp), ectx,
 			       name, priv,
 			       dtor);
 
