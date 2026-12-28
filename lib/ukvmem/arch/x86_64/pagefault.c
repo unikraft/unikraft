@@ -13,17 +13,23 @@
 #include <uk/print.h>
 #include <uk/config.h>
 #include <uk/lcpu.h>
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_EXCEPT
+#include <uk/lcpu/regs.h>
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_EXCEPT */
 #include <string.h>
 
 static int vmem_arch_pagefault(void *data)
 {
 	struct uk_lcpu_except_err_ctx *ctx = data;
+	struct uk_lcpu_regs *regs = (struct uk_lcpu_regs *)
+				   uk_lcpu_except_err_ctx_get_regs(ctx);
 	__vaddr_t vaddr = (__vaddr_t)uk_lcpu_except_err_ctx_get_fault_addr(ctx);
 	const char *faultstr[] __maybe_unused = {
 		"read", "write", "exec"
 	};
 	unsigned int faulttype;
 	struct uk_vas *vas;
+	bool fault_irqs = false;
 	__u64 error_code;
 	int rc;
 
@@ -40,12 +46,20 @@ static int vmem_arch_pagefault(void *data)
 	else if (error_code & UK_ARCH_X86_64_PF_EC_RSVD)
 		faulttype |= UK_VMA_FAULT_MISCONFIG;
 
-	rc = vmem_pagefault(vaddr, faulttype,
-			    (struct uk_lcpu_regs *)
-			    uk_lcpu_except_err_ctx_get_regs(ctx));
+#if CONFIG_HAVE_SMP
+	/* These faults persist although the translation permits the access */
+	if (error_code & (UK_ARCH_X86_64_PF_EC_PK | UK_ARCH_X86_64_PF_EC_SS |
+			  UK_ARCH_X86_64_PF_EC_SGX))
+		faulttype |= UK_VMA_FAULT_MISCONFIG;
+#endif /* CONFIG_HAVE_SMP */
+
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_EXCEPT
+	fault_irqs = uk_lcpu_regs_get(regs, RFLAGS) & UK_ARCH_X86_64_RFLAGS_IF;
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_EXCEPT */
+	rc = vmem_pagefault(vaddr, faulttype, regs, fault_irqs);
 	if (rc < 0) {
 		vas = uk_vas_get_active();
-		if (unlikely(vas && !(vas->flags & UK_VAS_FLAG_NO_PAGING)))
+		if (unlikely(uk_vas_paging_enabled(vas)))
 			uk_pr_debug("Cannot handle %s page fault at 0x%"
 				    __PRIvaddr " (ec: 0x%lx): %s (%d).\n",
 				    faultstr[faulttype &

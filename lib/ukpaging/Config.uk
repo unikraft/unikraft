@@ -4,6 +4,8 @@ menuconfig LIBUKPAGING
 	depends on HAVE_DYNAMIC_MAPPINGS
 	depends on !HAVE_FIXMAP
 	select LIBUKPAL
+	select LIBUKLCPU if HAVE_SMP
+	select LIBUKPCPUVAR if HAVE_SMP
 	select LIBUKPT
 	select LIBUKFALLOC
 	select LIBUKFALLOCBUDDY
@@ -18,6 +20,10 @@ if LIBUKPAGING
 config LIBUKPAGING_DIRECTMAP
 	bool
 	default y if ARCH_ARM_64 || ARCH_X86_64
+
+config LIBUKPAGING_SHARED
+	bool
+	depends on LIBUKPLAT_NATIVE_PAGING && LIBUKPAGING_DIRECTMAP
 
 config LIBUKPAGING_5LEVEL
 	bool "Enable 5-level paging (EXPERIMENTAL)"

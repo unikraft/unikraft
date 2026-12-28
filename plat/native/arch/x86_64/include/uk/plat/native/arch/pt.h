@@ -14,10 +14,6 @@
 #include <uk/arch/types.h>
 #include <uk/arch/x86_64.h>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 #if CONFIG_LIBUKPLAT_NATIVE_PT
 
 #if CONFIG_LIBUKPLAT_NATIVE_PT_5LEVEL
@@ -25,6 +21,14 @@ extern "C" {
 #else /* !CONFIG_LIBUKPLAT_NATIVE_PT_5LEVEL */
 #define UK_PLAT_NATIVE_PT_LEVELS	4
 #endif /* !CONFIG_LIBUKPLAT_NATIVE_PT_5LEVEL */
+
+/* The address helpers use the selected page-table level count. */
+#include <uk/plat/native/arch/addr.h>
+#include <uk/plat/native/arch/page.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 #define UK_PLAT_NATIVE_PT_LEVEL_SHIFT	9
 #define UK_PLAT_NATIVE_PTES_PER_LEVEL	(1UL << UK_PLAT_NATIVE_PT_LEVEL_SHIFT)
@@ -205,9 +209,9 @@ uk_plat_native_pt_pte_create(__paddr_t pt_paddr, unsigned int level __unused,
 
 #endif /* !__ASSEMBLY__ */
 
-#endif /* CONFIG_LIBUKPLAT_NATIVE_PT */
-
 #ifdef __cplusplus
 }
 #endif
+
+#endif /* CONFIG_LIBUKPLAT_NATIVE_PT */
 #endif /* __UK_PLAT_NATIVE_ARCH_PT_H__ */

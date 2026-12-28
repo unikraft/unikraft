@@ -96,6 +96,9 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
 	__paddr_t paddr;
 	size_t seglen;
 	int error;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *active, *owner;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	if (donep)
 		*donep = 0;
@@ -107,11 +110,26 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
 
 #ifdef CONFIG_LIBUKVMEM
 	/* Ensure the buffer is backed by physical memory */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (len > __VADDR_MAX - vaddr ||
+	    len > __SZ_MAX - offset - (UK_PAGING_PAGE_SIZE - 1))
+		return -EOVERFLOW;
+	active = uk_vas_get_active();
+	owner = uk_vas_get_owner(active, vaddr);
+	if (unlikely(!owner))
+		return -EINVAL;
+	if (uk_vas_get_owner(active, vaddr + len - 1) != owner)
+		return -EXDEV;
+	error = uk_vma_advise(owner, UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
+			      UK_PAGING_PAGE_ALIGN_UP(len + offset),
+			      UK_VMA_ADV_WILLNEED, UK_VMA_FLAG_UNINITIALIZED);
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 	error = uk_vma_advise(uk_vas_get_active(),
 			      UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
 			      UK_PAGING_PAGE_ALIGN_UP(len + offset),
 			      UK_VMA_ADV_WILLNEED,
 			      UK_VMA_FLAG_UNINITIALIZED);
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 	if (unlikely(error))
 		return error;
 #endif /* CONFIG_LIBUKVMEM */

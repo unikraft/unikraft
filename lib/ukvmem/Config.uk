@@ -13,6 +13,13 @@ menuconfig LIBUKVMEM
 
 if LIBUKVMEM
 
+config LIBUKVMEM_THREAD_VAS
+	bool "Select the address space on thread switches"
+	depends on HAVE_SCHED && LIBUKPLAT_NATIVE_PAGING
+	depends on LIBUKPLAT_NATIVE_EXCEPT && LIBUKPAGING_DIRECTMAP
+	depends on LIBUKBOOT_INITALLOC
+	select LIBUKPAGING_SHARED
+
 config LIBUKVMEM_DEMAND_PAGE_IN_SIZE
 	int "Page size in log2 for demand-paging"
 	default 12
@@ -89,5 +96,12 @@ config LIBUKVMEM_TEST
 	default n
 	select LIBUKTEST
 	select LIBUKNOFAULT
+
+config LIBUKVMEM_THREAD_VAS_TEST
+	bool "Test shared address spaces"
+	depends on LIBUKPLAT_NATIVE_PAGING && LIBUKPAGING_DIRECTMAP
+	select LIBUKPAGING_SHARED
+	select LIBUKTEST
+	select LIBUKNOFAULT if LIBUKVMEM_THREAD_VAS
 
 endif
