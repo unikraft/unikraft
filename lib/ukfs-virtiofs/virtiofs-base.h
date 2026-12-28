@@ -26,6 +26,7 @@ struct viofs_dev;
 
 struct viofs_node {
 	uint64_t inode;
+	uint64_t nlookup; /* Lookup references on the device; see dev->maplk */
 	uint64_t fh;
 	UK_RB_ENTRY(viofs_node) rb_entry; /* Link in inode mapping */
 	struct viofs_dev *dev;
@@ -33,23 +34,42 @@ struct viofs_node {
 	/* Internal state */
 	__atomic refcnt;
 	unsigned int flags;
+	uint32_t type; /* Immutable after node initialization */
 	struct uk_file_state fstate;
 	struct uk_mutex openlk;
-	/* attr cache */
+	/* attr cache; protected by attrlk */
+	struct uk_mutex attrlk;
+	uint64_t attr_seq; /* Ticket of the last update */
 	struct fuse_attr attr;
 };
 
 static inline
 void virtiofs_init_node(struct viofs_node *n, struct viofs_dev *dev,
-			uint64_t inode, struct viofs_node *parent)
+			uint64_t inode, uint32_t type,
+			struct viofs_node *parent)
 {
 	n->inode = inode;
+	n->nlookup = 1;
 	n->dev = dev;
 	n->parent = parent;
 	n->flags = 0;
+	n->type = type;
 	n->fstate = UK_FILE_STATE_INIT_VALUE(n->fstate);
 	uk_mutex_init(&n->openlk);
+	uk_mutex_init(&n->attrlk);
+	n->attr_seq = 0;
 	uk_refcount_init(&n->refcnt, 1);
+}
+
+static inline
+uint64_t virtiofs_attr_size(struct viofs_node *n)
+{
+	uint64_t size;
+
+	uk_mutex_lock(&n->attrlk);
+	size = n->attr.size;
+	uk_mutex_unlock(&n->attrlk);
+	return size;
 }
 
 static
@@ -73,6 +93,7 @@ struct viofs_dev {
 	/* inode mapping */
 	struct virtiofs_nodemap nodemap;
 	struct uk_mutex maplk;
+	uint64_t attr_clock; /* Last ticket for attribute updates */
 	/* Root node */
 	struct viofs_node rootnode;
 };
@@ -84,6 +105,7 @@ void virtiofs_init_dev(struct viofs_dev *d, struct uk_virtiofs_dev *vd)
 	d->fdev.unique = 0;
 	UK_RB_INIT(&d->nodemap);
 	uk_mutex_init(&d->maplk);
+	d->attr_clock = 0;
 }
 
 static
@@ -105,7 +127,7 @@ ssize_t virtiofs_file_read(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_read_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, UINT32_MAX),
 		.flags = flags
 	};
 
@@ -120,7 +142,7 @@ ssize_t virtiofs_file_write(struct viofs_node *n, size_t off, size_t len,
 	const struct fuse_write_in in = {
 		.fh = n->fh,
 		.offset = off,
-		.size = len,
+		.size = MIN(len, UINT32_MAX),
 		.flags = flags
 	};
 
