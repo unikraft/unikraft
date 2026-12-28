@@ -40,11 +40,14 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 
 #include <uk/socket.h>
 #include <uk/file.h>
 #include <uk/file/nops.h>
-#include <uk/posix-fd.h>
+#include <uk/arch/limits.h>
+#include <uk/arch/time.h>
+#include <uk/posix-fdio.h>
 #include <uk/errptr.h>
 #include <uk/print.h>
 #include <uk/trace.h>
@@ -164,10 +167,43 @@ socket_write(const struct uk_file *sock,
 	return ret;
 }
 
+static __nsec socket_io_timeout(const struct uk_file *file, bool output)
+{
+	struct timeval timeout = { 0 };
+	socklen_t length = sizeof(timeout);
+	const int option = output ? SO_SNDTIMEO : SO_RCVTIMEO;
+	__nsec sec, nsec;
+	int ret;
+
+	if (!posix_sock_get_driver(file)->ops->getsockopt)
+		return 0;
+	uk_file_rlock(file);
+	ret = posix_socket_getsockopt(file, SOL_SOCKET, option, &timeout,
+				      &length);
+	uk_file_runlock(file);
+	if (ret || length != sizeof(timeout) || timeout.tv_sec < 0 ||
+	    timeout.tv_usec < 0 || timeout.tv_usec >= 1000000)
+		return 0;
+
+	sec = timeout.tv_sec;
+	nsec = ukarch_time_usec_to_nsec(timeout.tv_usec);
+	if (sec > (__NSEC_MAX - nsec) / UKARCH_NSEC_PER_SEC)
+		return __NSEC_MAX;
+	return ukarch_time_sec_to_nsec(sec) + nsec;
+}
+
 static int
 socket_ctl(const struct uk_file *sock, int fam, int req,
-	   uintptr_t arg1, uintptr_t arg2 __unused, uintptr_t arg3 __unused)
+	   uintptr_t arg1, uintptr_t arg2, uintptr_t arg3 __unused)
 {
+	if (fam == UKFILE_CTL_FILE && req == UKFILE_CTL_FILE_IO_TIMEOUT) {
+		const __nsec duration = socket_io_timeout(sock, arg1);
+
+		if (arg2)
+			*(__nsec *)arg2 = duration;
+		return duration != 0;
+	}
+
 	switch (fam) {
 	case UKFILE_CTL_IOCTL:
 	{
@@ -335,10 +371,12 @@ const struct uk_file *uk_socket_accept(const struct uk_file *sock, int blocking,
 				       struct sockaddr *addr,
 				       socklen_t *addr_len, int flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	void *new_data;
 	struct socket_alloc *al;
 	struct socket_alloc *al_listener __maybe_unused;
 	struct posix_socket_node *n = (struct posix_socket_node *)sock->node;
+	int ret;
 
 	al = uk_malloc(n->driver->allocator, sizeof(*al));
 	if (unlikely(!al))
@@ -351,7 +389,11 @@ const struct uk_file *uk_socket_accept(const struct uk_file *sock, int blocking,
 		if (!blocking ||
 		    !PTRISERR(new_data) || !_ERR_BLOCK(PTR2ERR(new_data)))
 			break;
-		(void)uk_file_poll(sock, UKFD_POLLIN);
+		ret = uk_sys_wait_io_retry(sock, UKFD_POLLIN, &wait);
+		if (ret) {
+			new_data = ERR2PTR(ret);
+			break;
+		}
 	}
 	if (unlikely(PTRISERR(new_data))) {
 		uk_free(n->driver->allocator, al);
@@ -752,6 +794,7 @@ UK_TRACEPOINT(trace_posix_socket_recvfrom_err, "%d", int);
 UK_SYSCALL_R_DEFINE(ssize_t, recvfrom, int, sock, void *, buf, size_t, len,
 		    int, flags, struct sockaddr *, from, socklen_t *, fromlen)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -777,7 +820,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvfrom, int, sock, void *, buf, size_t, len,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLIN);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLIN, &wait);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
@@ -804,6 +849,7 @@ UK_TRACEPOINT(trace_posix_socket_recvmsg_err, "%d", int);
 UK_SYSCALL_R_DEFINE(ssize_t, recvmsg, int, sock, struct msghdr *, msg,
 		    int, flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -828,7 +874,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvmsg, int, sock, struct msghdr *, msg,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLIN);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLIN, &wait);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
@@ -848,6 +896,7 @@ UK_TRACEPOINT(trace_posix_socket_sendmsg_err, "%d", int);
 UK_SYSCALL_R_DEFINE(ssize_t, sendmsg, int, sock, const struct msghdr *, msg,
 		    int, flags)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -872,7 +921,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendmsg, int, sock, const struct msghdr *, msg,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLOUT);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLOUT, &wait);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
@@ -894,6 +945,7 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendto, int, sock, const void *, buf, size_t, len,
 		    int, flags, const struct sockaddr *, dest_addr,
 		    socklen_t, addrlen)
 {
+	struct uk_sys_io_wait wait = { 0 };
 	ssize_t ret;
 	unsigned int mode;
 	struct uk_ofile *of;
@@ -919,7 +971,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendto, int, sock, const void *, buf, size_t, len,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLOUT);
+		ret = uk_sys_wait_io_retry(of->file, UKFD_POLLOUT, &wait);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
