@@ -5,16 +5,17 @@
 #include <errno.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/wait.h>
 
 #include <uk/alloc.h>
 #include <uk/errptr.h>
+#include <uk/syscall.h>
 #include <uk/test.h>
 
 #include "../process.h"
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 #include <uk/alloc.h>
-#include <uk/syscall.h>
 
 #include "../signal/signal.h"
 #endif
@@ -150,6 +151,26 @@ UK_TESTCASE(posix_process, failed_clone_leaves_no_process)
 		after++;
 	UK_TEST_EXPECT_SNUM_EQ(after, before);
 	UK_TEST_EXPECT_ZERO(process->clones);
+}
+
+static void __noreturn wait_child_main(void *argc __unused, void *argv __unused)
+{
+	uk_syscall_r_exit_group(3);
+	UK_BUG(); /* noreturn */
+}
+
+UK_TESTCASE(posix_process, wait_for_running_child)
+{
+	int status = 0;
+	pid_t pid, rc;
+
+	/* The child runs after its parent started to wait */
+	pid = uk_posix_process_run(wait_child_main, 0, NULL);
+	UK_TEST_EXPECT(pid > 0);
+	rc = uk_syscall_r_wait4(pid, (long)&status, 0, 0);
+	UK_TEST_EXPECT_SNUM_EQ(rc, pid);
+	UK_TEST_EXPECT(WIFEXITED(status));
+	UK_TEST_EXPECT_SNUM_EQ(WEXITSTATUS(status), 3);
 }
 #endif /* MULTIPROCESS && !MAINTHREAD */
 

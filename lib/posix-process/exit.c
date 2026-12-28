@@ -283,14 +283,9 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 	if (parent_process && !nowait) {
 		unsigned long pflags = pprocess_lock_acquire();
 		bool wake_wait = false;
-#if CONFIG_HAVE_SMP
-		pid_t exit_pid = pprocess->pid;
-#else
-		pid_t exit_pid = uk_sys_getpid();
-#endif
 
 		uk_pprocess_foreach_pthread(parent_process, pt, ptn) {
-			if (PTHREAD_WAITING_FOR_PID(pt, exit_pid) ||
+			if (PTHREAD_WAITING_FOR_PID(pt, pprocess->pid) ||
 			    PTHREAD_BLOCKING_ON_SIGNAL(pt)) {
 				wake_wait = true;
 				break;
