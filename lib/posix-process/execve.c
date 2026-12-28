@@ -15,6 +15,15 @@
 
 #include "process.h"
 
+void pprocess_exec_commit(struct posix_process *process)
+{
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	process->execed = true;
+	pprocess_lock_release(flags);
+}
+
 void pprocess_exec_wake_parent(struct posix_thread *pthread)
 {
 	struct posix_thread *parent = pthread->parent;
@@ -72,6 +81,7 @@ switch_ctx:
  */
 static int pprocess_cleanup(struct posix_process *pprocess)
 {
+	pprocess_exec_commit(pprocess);
 	pprocess_terminate_threads(pprocess, uk_thread_current(),
 				   POSIX_THREAD_EXITED);
 	return 0;

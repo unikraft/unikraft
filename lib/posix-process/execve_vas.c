@@ -232,6 +232,7 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 	}
 
 	/* From here on, there is no caller to return to */
+	pprocess_exec_commit(process);
 	pprocess_terminate_threads(process, self, POSIX_THREAD_EXITED);
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 	pprocess_brk_replace_zone(process, brk);

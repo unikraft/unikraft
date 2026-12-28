@@ -65,6 +65,8 @@ enum posix_process_state {
 
 struct posix_process {
 	pid_t pid;
+	pid_t pgid; /* process group */
+	pid_t sid;  /* session */
 	struct posix_process *parent;
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;
@@ -81,6 +83,7 @@ struct posix_process {
 	unsigned int clones;
 	enum posix_process_state state;
 	bool exiting;
+	bool execed; /* runs another program than the one it was cloned with */
 #if CONFIG_HAVE_SMP
 	bool executing;
 #endif
@@ -162,6 +165,18 @@ static inline void pprocess_get(struct posix_process *process)
 {
 	uk_refcount_acquire(&process->refs);
 }
+
+/* Keep the number of a process group or session from being used for a new
+ * thread or process. The caller holds pprocess_lock.
+ */
+void pprocess_group_id_get_locked(pid_t id);
+void pprocess_group_id_put_locked(pid_t id);
+
+/* Let a new process join the group and session of its parent, or start both if
+ * it has no parent, and leave them again. The caller holds pprocess_lock.
+ */
+void pprocess_groups_join_locked(struct posix_process *process);
+void pprocess_groups_leave_locked(struct posix_process *process);
 
 void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);
@@ -416,6 +431,15 @@ void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
  */
 void pprocess_exec_end(struct posix_process *process);
 #endif /* CONFIG_HAVE_SMP */
+
+/**
+ * INTERNAL. Remember that a process runs a new program
+ *
+ * Call it as soon as execve() can no longer fail.
+ *
+ * @param process caller of execve()
+ */
+void pprocess_exec_commit(struct posix_process *process);
 
 /**
  * INTERNAL. Continue the parent of a vfork() child that runs a new program

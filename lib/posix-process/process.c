@@ -46,6 +46,9 @@ struct uk_thread *pprocess_thread_main;
 static struct posix_thread *tid_thread[TIDMAP_SIZE];
 static unsigned long tid_map[UK_BITS_TO_LONGS(TIDMAP_SIZE)] = { [0] = 0x01UL };
 
+/* How often processes use a number as the ID of their group or session */
+static unsigned int tid_groups[TIDMAP_SIZE];
+
 /* Process Table */
 struct posix_process *pid_process[TIDMAP_SIZE];
 __spinlock pprocess_lock = UKARCH_SPINLOCK_INITIALIZER();
@@ -93,15 +96,40 @@ static pid_t find_and_reserve_tid(void)
 	return tid;
 }
 
+/* A number stays reserved while it names a thread, a process, or a group or
+ * session that still has a member.
+ */
+static void release_tid_locked(pid_t tid)
+{
+	UK_ASSERT(tid > 0 && tid <= CONFIG_LIBPOSIX_PROCESS_MAX_PID);
+
+	if (!tid_thread[tid] && !pid_process[tid] && !tid_groups[tid])
+		uk_clear_bit(tid, tid_map);
+}
+
 static void release_tid(pid_t tid)
 {
 	unsigned long flags;
 
-	UK_ASSERT(tid > 0 && tid <= CONFIG_LIBPOSIX_PROCESS_MAX_PID);
-
 	flags = pprocess_lock_acquire();
-	uk_clear_bit(tid, tid_map);
+	release_tid_locked(tid);
 	pprocess_lock_release(flags);
+}
+
+void pprocess_group_id_get_locked(pid_t id)
+{
+	UK_ASSERT(id > 0 && id <= CONFIG_LIBPOSIX_PROCESS_MAX_PID);
+	UK_ASSERT(uk_test_bit(id, tid_map));
+
+	tid_groups[id]++;
+}
+
+void pprocess_group_id_put_locked(pid_t id)
+{
+	UK_ASSERT(tid_groups[id]);
+
+	tid_groups[id]--;
+	release_tid_locked(id);
 }
 
 static void pprocess_notify_threads_drained(struct posix_process *process)
@@ -295,9 +323,7 @@ void pprocess_release_pthread(struct posix_thread *pthread)
 	uk_thread_uktls_var(pthread->thread, pthread_self) = NULL;
 	UK_ASSERT(uk_list_empty(&pthread->thread_list_entry));
 	__atomic_store_n(&tid_thread[pthread->tid], NULL, __ATOMIC_RELEASE);
-	/* The number stays reserved while it is the PID of a process */
-	if (!pid_process[pthread->tid])
-		uk_clear_bit(pthread->tid, tid_map);
+	release_tid_locked(pthread->tid);
 	pprocess_lock_release(flags);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
@@ -477,6 +503,7 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 		unsigned long flags = pprocess_lock_acquire();
 
 		pprocess->parent = parent_pprocess;
+		pprocess_groups_join_locked(pprocess);
 		if (parent_pprocess) {
 			uk_list_add_tail(&pprocess->child_list_entry,
 					 &parent_pprocess->children);
@@ -656,8 +683,8 @@ void pprocess_release(struct posix_process *pprocess)
 			uk_list_del_init(&pprocess->child_list_entry);
 		pid = pprocess->pid;
 		__atomic_store_n(&pid_process[pid], NULL, __ATOMIC_RELEASE);
-		if (!tid_thread[pid])
-			uk_clear_bit(pid, tid_map);
+		pprocess_groups_leave_locked(pprocess);
+		release_tid_locked(pid);
 		pprocess_lock_release(flags);
 	}
 
