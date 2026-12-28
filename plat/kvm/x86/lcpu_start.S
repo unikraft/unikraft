@@ -273,15 +273,56 @@ END(lcpu_start32)
 .code64
 .section .text.boot.64
 ENTRY(lcpu_start64)
-	/* Request basic CPU features and APIC ID
-	 * TODO: This APIC ID is limited to 256. Better get from leaf 0x1f
+#if CONFIG_HAVE_SMP
+	/* Get the APIC ID of this CPU. Leaf 0xb returns all 32 bits. CPUs
+	 * without this leaf have an ID of 8 bits, see leaf 1.
 	 */
+	xorl	%eax, %eax
+	cpuid
+	cmpl	$0xb, %eax
+	jb	1f
+	movl	$0xb, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	movl	%edx, %r8d
+	testl	%ebx, %ebx
+	jnz	2f
+1:
 	movl	$1, %eax
 	cpuid
 	shrl	$24, %ebx
-
-	/* Use APIC_ID for indexing the cpu var array */
+	movl	%ebx, %r8d
+2:
+	/* APIC IDs can have gaps and any order. They are not an index into the
+	 * CPU variables. The boot CPU always has the index 0. It stores its ID,
+	 * because the list of the other CPUs is created with it.
+	 */
+	leaq	uk_pcpuvar_cpu_id(%rip), %r9
+	xorl	%ebx, %ebx
+	movl	$UK_ARCH_X86_64_APIC_MSR_BASE, %ecx
+	rdmsr
+	testl	$UK_ARCH_X86_64_APIC_BASE_BSP, %eax
+	jz	3f
 	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+	movq	%r8, (%rsp, %r9)
+	jmp	4f
+3:
+	/* The boot CPU has stored the IDs of the other CPUs */
+	incl	%ebx
+	cmpl	$CONFIG_UKPLAT_CPU_MAXCOUNT, %ebx
+	jae	fail_loop
+	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+	cmpq	%r8, (%rsp, %r9)
+	jne	3b
+4:
+#else /* !CONFIG_HAVE_SMP */
+	xorl	%ebx, %ebx
+	uk_pcpuvar_x86_64_gsval	%rsp, %rbx
+#endif /* !CONFIG_HAVE_SMP */
+
+	/* Request basic CPU features */
+	movl	$1, %eax
+	cpuid
 
 	/* Compute pointer into CPU variables array and store it in RBP
 	 * We do not use the frame pointer, yet
