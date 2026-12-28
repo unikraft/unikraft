@@ -19,10 +19,7 @@
 #include <uk/vmem/process.h>
 
 #include "../process.h"
-
-#if CONFIG_ARCH_X86_64
-#include <uk/arch/x86_64.h>
-#endif /* CONFIG_ARCH_X86_64 */
+#include "vas_process.h"
 
 #define FORK_STACK_SIZE		(4 * UK_PAGING_PAGE_SIZE)
 #define FORK_TLS_SIZE		256
@@ -80,7 +77,6 @@ static inline __uptr fork_stack_top(unsigned int i)
 	return (__uptr)fork_mem->stack[i] + FORK_STACK_SIZE;
 }
 
-/* Runs on the auxiliary stack because an exit leaves the address space */
 static void __noreturn fork_child_finish(long arg __unused)
 {
 	if (fork_test.child_fn)
@@ -92,11 +88,10 @@ static void __noreturn fork_child_finish(long arg __unused)
 /* Continues in place of a system call that returns to private memory */
 static void __noreturn fork_child_entry(void)
 {
-	struct uk_thread *self = uk_thread_current();
-	struct ukarch_ctx ctx;
+	__u32 local;
 
 	fork_test.tlsp = uk_lcpu_tlsp_get();
-	fork_test.sp = (__uptr)&ctx;
+	fork_test.sp = (__uptr)&local;
 	fork_test.child_word = uk_load_n(&fork_mem->word);
 	fork_test.child_parent_tid = uk_load_n(&fork_mem->parent_tid);
 	fork_test.child_child_tid = uk_load_n(&fork_mem->child_tid);
@@ -104,12 +99,7 @@ static void __noreturn fork_child_entry(void)
 	fork_test.child_shared = uk_load_n(fork_shared);
 	uk_store_n(fork_shared, 2);
 
-	uk_lcpu_tlsp_set(self->uktlsp);
-	ukarch_ctx_init_entry1(&ctx,
-			       ukarch_auxspcb_get_curr_fp(
-					ukarch_auxsp_get_cb(self->auxsp)),
-			       1, fork_child_finish, 0);
-	ukarch_ctx_jump(&ctx);
+	vas_process_enter_kernel(fork_child_finish);
 }
 
 /* Describe a caller of clone() with the given stack and TLS pointers */
@@ -119,24 +109,7 @@ static struct ukarch_execenv *fork_env(__uptr sp, __uptr tlsp)
 
 	env = (struct ukarch_execenv *)(fork_env_buf + sizeof(fork_env_buf) -
 					UKARCH_EXECENV_SIZE);
-	memset(env, 0, sizeof(*env));
-	uk_lcpu_ectx_sanitize((struct uk_lcpu_ectx *)env->ectx);
-	uk_lcpu_ectx_store((struct uk_lcpu_ectx *)env->ectx);
-	uk_lcpu_sysctx_store((struct uk_lcpu_sysctx *)env->sysctx);
-	uk_lcpu_sysctx_set(env->sysctx, TLSP, tlsp);
-	uk_lcpu_regs_set(env->regs, PC, (__uptr)fork_child_entry);
-#if CONFIG_ARCH_X86_64
-	/* A function expects the return address on an aligned stack */
-	sp -= sizeof(__uptr);
-	uk_lcpu_regs_set(env->regs, RFLAGS, UK_ARCH_X86_64_RFLAGS_IF);
-	uk_lcpu_regs_set(env->regs, CS,
-			 UK_ARCH_X86_64_GDT_DESC_OFFSET(UK_ARCH_X86_64_GDT_DESC_CODE));
-	uk_lcpu_regs_set(env->regs, SS,
-			 UK_ARCH_X86_64_GDT_DESC_OFFSET(UK_ARCH_X86_64_GDT_DESC_DATA));
-#elif CONFIG_ARCH_ARM_64
-	uk_lcpu_regs_set(env->regs, SPSR_EL1, 0x5); /* EL1 with SP_EL1 */
-#endif /* CONFIG_ARCH_ARM_64 */
-	uk_lcpu_regs_set(env->regs, SP, sp);
+	vas_process_env_init(env, fork_child_entry, sp, tlsp);
 	return env;
 }
 
@@ -178,80 +151,20 @@ static int fork_vas_create(struct uk_vas **out)
 	return rc;
 }
 
-/* Start a process that runs the function in an address space of its own */
-static pid_t fork_process_start(uk_thread_fn0_t fn)
-{
-	struct clone_args args = {
-		.flags = CLONE_VM | CLONE_VFORK,
-		.exit_signal = SIGCHLD,
-	};
-	struct uk_thread *parent = uk_thread_current();
-	struct posix_process_clone_event_data event;
-	struct uk_sched *sched = uk_sched_current();
-	struct posix_process *process;
-	struct uk_thread *thread;
-	struct uk_vas *vas;
-	pid_t pid;
-	int rc;
-
-	rc = fork_vas_create(&vas);
-	if (rc)
-		return rc;
-	thread = uk_thread_create_container(sched->a, sched->a_stack, 0,
-					    sched->a_auxstack, 0,
-					    sched->a_uktls, false, "fork-test",
-					    NULL, NULL);
-	if (!thread) {
-		rc = -ENOMEM;
-		goto put_vas;
-	}
-	process = pprocess_create(sched->a, thread, parent);
-	if (PTRISERR(process)) {
-		rc = PTR2ERR(process);
-		goto release;
-	}
-	process->exit_signal = SIGCHLD;
-	pprocess_set_vas(process, vas);
-	pid = process->pid;
-	event = (struct posix_process_clone_event_data) {
-		.cl_args = &args,
-		.cl_args_len = sizeof(args),
-		.child = thread,
-		.parent = parent,
-		.ppid = ukthread2pid(parent),
-		.pid = pid,
-		.tid = ukthread2tid(thread),
-	};
-	rc = pprocess_raise_clone_event(&event);
-	if (rc < 0)
-		goto abort;
-	uk_thread_container_init_fn0(thread, fn);
-	rc = pprocess_bind_thread_vas(thread);
-	if (!rc)
-		rc = uk_sched_thread_add(sched, thread);
-	if (rc)
-		goto abort;
-	uk_vas_put(vas);
-	return pid;
-
-abort:
-	uk_thread_uktls_var(thread, pthread_self)->clone_aborted = true;
-release:
-	uk_thread_release(thread);
-put_vas:
-	uk_vas_put(vas);
-	return rc;
-}
-
 /* Run the function in a new process and return its exit status */
 static int fork_process_run(uk_thread_fn0_t fn, void (*child_fn)(void))
 {
+	struct uk_vas *vas;
 	int status = 0;
 	pid_t pid, rc;
 
 	memset(&fork_test, 0, sizeof(fork_test));
 	fork_test.child_fn = child_fn;
-	pid = fork_process_start(fn);
+	rc = fork_vas_create(&vas);
+	if (rc)
+		return rc;
+	pid = vas_process_start(vas, fn);
+	uk_vas_put(vas);
 	if (pid < 0)
 		return pid;
 	rc = uk_syscall_r_wait4(pid, (long)&status, 0, 0);
