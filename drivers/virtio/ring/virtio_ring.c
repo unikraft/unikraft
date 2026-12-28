@@ -149,7 +149,7 @@ int virtqueue_intr_enable(struct virtqueue *vq)
 		 * interrupt. This is inline with the requirement from
 		 * virtio specification section 3.2.2
 		 */
-		uk_arch_io_mb();
+		uk_arch_smp_mb();
 		/* Check if there are further descriptors */
 		if (virtqueue_hasdata(vq)) {
 			virtqueue_intr_disable(vq);
@@ -236,7 +236,7 @@ void virtqueue_host_notify(struct virtqueue *vq)
 	 * that the virtqueue index update operation happened. Note that this
 	 * function is declared as inline.
 	 */
-	uk_arch_io_mb();
+	uk_arch_smp_mb();
 
 	if (vq->vq_notify_host && virtqueue_notify_enabled(vq)) {
 		uk_pr_debug_isr("notify queue %d\n", vq->queue_id);
