@@ -76,33 +76,46 @@
  * a single place in posix-tty. We keep this workaround until we have feature
  * in posix-tty that handles newline characters correctly.
  */
-static inline __ssz _console_out(const char *buf, __sz len)
+static __ssz console_out_line(const char *buf, __sz len)
 {
-	const char *next_nl = NULL;
-	__sz l = len;
-	__sz off = 0;
-	__ssz rc = 0;
+	const struct uk_console_iovec line[] = {
+		{ .buf = buf, .len = len },
+		{ .buf = "\r\n", .len = 2 },
+	};
 
-	if (unlikely(!len))
-		return 0;
-	if (unlikely(!buf))
+	return uk_console_outv(line, ARRAY_SIZE(line));
+}
+
+static __ssz _console_out(const char *buf, __sz len, __bool append_nl)
+{
+	__sz left = len;
+	__ssz rc;
+
+	if (unlikely(!buf && len))
 		return -EINVAL;
 
-	while (l > 0) {
-		next_nl = memchr(buf, '\n', l);
-		if (next_nl) {
-			off = next_nl - buf;
-			if ((rc = uk_console_out(buf, off)) < 0)
-				return rc;
-			if ((rc = uk_console_out("\r\n", 2)) < 0)
-				return rc;
-			buf = next_nl + 1;
-			l -= off + 1;
-		} else {
-			if ((rc = uk_console_out(buf, l)) < 0)
-				return rc;
+	while (left) {
+		const char *nl = memchr(buf, '\n', left);
+		__sz line_len;
+
+		if (!nl)
 			break;
-		}
+		line_len = nl - buf;
+		rc = console_out_line(buf, line_len);
+		if (rc < 0)
+			return rc;
+		buf = nl + 1;
+		left -= line_len + 1;
+	}
+
+	if (append_nl) {
+		rc = console_out_line(buf, left);
+		if (rc < 0)
+			return rc;
+	} else if (left) {
+		rc = uk_console_out(buf, left);
+		if (rc < 0)
+			return rc;
 	}
 
 	return len;
@@ -489,7 +502,7 @@ int vfprintf(FILE *fp __maybe_unused, const char *fmt __maybe_unused,
 	 */
 	if (fp == stdout || fp == stderr)
 #if CONFIG_LIBUKCONSOLE
-		ret = _console_out(buf, ret);
+		ret = _console_out(buf, ret, __false);
 #else /* !CONFIG_LIBUKCONSOLE */
 		ret = strlen(buf);
 #endif /* !CONFIG_LIBUKCONSOLE */
@@ -541,7 +554,7 @@ int fputc(int _c __maybe_unused, FILE *fp __maybe_unused)
 	unsigned char c = _c;
 
 	if (fp == stdout || fp == stderr)
-		ret = _console_out((char *)&c, 1);
+		ret = _console_out((char *)&c, 1, __false);
 
 	if (ret == 1)
 		return _c;
@@ -568,7 +581,7 @@ fputs_internal(const char *restrict s __maybe_unused,
 	len = strlen(s);
 
 	if (stream == stdout || stream == stderr)
-		ret = _console_out(s, len);
+		ret = _console_out(s, len, newline);
 	else
 		return EOF;
 
@@ -579,7 +592,7 @@ fputs_internal(const char *restrict s __maybe_unused,
 		return EOF;
 
 	if (newline)
-		return fputc('\n', stream);
+		return '\n';
 #endif /* !CONFIG_LIBUKCONSOLE */
 	return 1;
 }

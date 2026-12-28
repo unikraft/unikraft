@@ -114,12 +114,22 @@ static inline __ssz _console_out(struct uk_console *cons,
  * a single place in posix-tty. We keep this workaround until we have feature
  * in posix-tty that handles newline characters correctly.
  */
+static __ssz console_write_crlf(struct uk_console *cons, const char *buf,
+				__sz len)
+{
+	const struct uk_console_iovec line[] = {
+		{ .buf = buf, .len = len },
+		{ .buf = "\r\n", .len = 2 },
+	};
+
+	return uk_console_out_directv(cons, line, ARRAY_SIZE(line));
+}
+
 static inline __ssz _console_out(struct uk_console *cons,
 				 const char *buf, __sz len)
 {
 	const char *next_nl = NULL;
 	__sz l = len;
-	__sz off = 0;
 	__ssz rc = 0;
 
 	if (unlikely(!len))
@@ -130,11 +140,10 @@ static inline __ssz _console_out(struct uk_console *cons,
 	while (l > 0) {
 		next_nl = memchr(buf, '\n', l);
 		if (next_nl) {
-			off = next_nl - buf;
+			const __sz off = next_nl - buf;
 
-			if ((rc = uk_console_out_direct(cons, buf, off)) < 0)
-				return rc;
-			if ((rc = uk_console_out_direct(cons, "\r\n", 2)) < 0)
+			rc = console_write_crlf(cons, buf, off);
+			if (rc < 0)
 				return rc;
 			buf = next_nl + 1;
 			l -= off + 1;
@@ -185,28 +194,13 @@ static inline __ssz _console_out_nb(struct uk_console *cons,
 		if (next_nl) {
 			seg = (__sz)(next_nl - buf);
 
-			if (seg > 0) {
-				rc = uk_console_out_direct(cons, buf, seg);
-				if (rc == 0)
-					return (__ssz)consumed;
-				if (unlikely(rc < 0))
-					return rc;
-				consumed += (__sz)rc;
-				if ((__sz)rc < seg)
-					return (__ssz)consumed;
-			}
-
-			/* Inject \r\n; if the queue is full here the original
-			 * '\n' is treated as not yet consumed so the caller
-			 * retries from it on the next writable wakeup.
-			 */
-			rc = uk_console_out_direct(cons, "\r\n", 2);
-			if (rc == 0)
-				return (__ssz)consumed;
+			rc = console_write_crlf(cons, buf, seg);
 			if (unlikely(rc < 0))
 				return rc;
-
-			consumed++;   /* advance past the original '\n' */
+			/* Count the source newline once CR and LF are sent. */
+			if ((__sz)rc < seg + 2)
+				return (__ssz)(consumed + MIN((__sz)rc, seg));
+			consumed += seg + 1;
 			buf = next_nl + 1;
 			l -= seg + 1;
 		} else {
