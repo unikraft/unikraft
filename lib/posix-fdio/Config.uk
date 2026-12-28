@@ -17,11 +17,22 @@ choice LIBPOSIX_FDIO_VMA
 
 config LIBPOSIX_FDIO_VMA_COPY
 	bool "Private copies"
+	select LIBUKVMEM_FILE_RELOAD
 	help
 	  File mappings are created as private copies on allocation.
 	  This mimics the behavior of legacy vfscore file mappings.
 	  Shared mappings and writeback are not supported.
 
 endchoice
+
+config LIBPOSIX_FDIO_VMA_SHARED
+	bool "Shared mappings of pinned file pages"
+	depends on LIBPOSIX_FDIO_VMA_COPY
+	select LIBUKFILE_PINNED_MMAP
+	select LIBUKVMEM_FILE_BACKING
+	default n
+	help
+	  Share file pages with applications when the filesystem provides
+	  resident backing. Unsupported read-only mappings use a copy.
 
 endif

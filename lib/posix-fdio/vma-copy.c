@@ -9,7 +9,6 @@
 
 #include <uk/config.h>
 #include <uk/assert.h>
-#include <uk/falloc.h>
 #include <uk/posix-fdtab.h>
 #include <uk/posix-file-vma.h>
 #include <uk/vmem/vma_ops.h>
@@ -126,48 +125,50 @@ __ssz file_vma_readin(const struct uk_file *f, __vaddr_t buf, __sz len,
 	return r;
 }
 
-static
-int file_vma_op_fault(struct uk_vma *vma, struct uk_vm_fault *fault)
+static int file_vma_read_copy(const void *file, void *dst, __sz len,
+			      __off offset)
 {
-	struct file_vma *fvma = (struct file_vma *)vma;
-	struct uk_pagetable *const pt = vma->vas->pt;
-	unsigned long pages = fault->len / UK_PAGING_PAGE_SIZE;
-	__paddr_t paddr = UK_PAGING_PADDR_ANY;
-	__vaddr_t vaddr;
-	__off off;
-	__ssz nbytes;
-	int rc;
+	__ssz read;
 
-	UK_ASSERT(UK_PAGING_PAGE_ALIGNED(fault->len));
-	UK_ASSERT(fault->len == UK_PAGING_PAGE_Lx_SIZE(fault->level));
-	UK_ASSERT(fault->type & UK_VMA_FAULT_NONPRESENT);
+	if (len > (__sz)(__OFF_MAX - offset))
+		return -EOVERFLOW;
+	read = file_vma_readin(file, (__vaddr_t)dst, len, offset);
+	if (unlikely(read < 0))
+		return read;
+	memset((char *)dst + read, 0, len - read);
+	return 0;
+}
 
-	rc = pt->fa->falloc(pt->fa, &paddr, pages, FALLOC_FLAG_ALIGNED);
-	if (unlikely(rc))
-		return rc;
+static int file_vma_populate_read(struct uk_vma *vma, void *dst,
+				  __sz len, __sz off)
+{
+	struct file_vma *file = (struct file_vma *)vma;
 
-	vaddr = uk_paging_page_kmap(pt, paddr, pages, 0);
-	if (unlikely(vaddr == UK_PAGING_VADDR_INV)) {
-		pt->fa->ffree(pt->fa, paddr, pages);
-		return -ENOMEM;
-	}
+	if (off > (__sz)(__OFF_MAX - file->offset))
+		return -EOVERFLOW;
+	return file_vma_read_copy(file->of->file, dst, len,
+				   file->offset + (__off)off);
+}
 
-	off = (fault->vbase - vma->start) + fvma->offset;
+static void file_vma_read_release(const void *file)
+{
+	uk_file_release(file);
+}
 
-	nbytes = file_vma_readin(fvma->of->file, vaddr, fault->len, off);
-	if (unlikely(nbytes < 0)) {
-		uk_paging_page_kunmap(pt, vaddr, pages, 0);
-		pt->fa->ffree(pt->fa, paddr, pages);
-		return nbytes;
-	}
+static int file_vma_read_prepare(struct uk_vma *vma, __sz off,
+				 struct uk_vma_file_read *read)
+{
+	struct file_vma *file = (struct file_vma *)vma;
 
-	/* Fill the remaining space with zeros */
-	UK_ASSERT(fault->len >= (__sz)nbytes);
-
-	memset((void *)(vaddr + nbytes), 0, fault->len - nbytes);
-	uk_paging_page_kunmap(pt, vaddr, pages, 0);
-
-	fault->paddr = paddr;
+	if (off > (__sz)(__OFF_MAX - file->offset))
+		return -EOVERFLOW;
+	uk_file_acquire(file->of->file);
+	*read = (struct uk_vma_file_read) {
+		.file = file->of->file,
+		.offset = file->offset + (__off)off,
+		.read = file_vma_read_copy,
+		.release = file_vma_read_release,
+	};
 	return 0;
 }
 
@@ -216,20 +217,29 @@ int file_vma_op_merge(struct uk_vma *vma, struct uk_vma *next)
 	return 0;
 }
 
-static
-int file_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
+static int file_vma_check_attr(struct uk_vma *vma, unsigned long attr)
 {
 	struct file_vma *fvma = (struct file_vma *)vma;
 
-	/* Writable shared mappings are not supported. */
 	if ((vma->flags & UK_VMA_FILE_SHARED) &&
-	    (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE))
+	    (attr & UK_PAGING_PAGE_ATTR_PROT_WRITE)) {
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+		return _CAN_WRITE(fvma->of->mode) ? -ENOTSUP : -EACCES;
+#else
 		return -EACCES;
+#endif
+	}
 	if ((attr & UK_PAGING_PAGE_ATTR_PROT_READ) &&
 	    !_CAN_READ(fvma->of->mode))
 		return -EACCES;
-	/* Default handler */
-	return uk_vma_op_set_attr(vma, attr);
+	return 0;
+}
+
+static int file_vma_op_set_attr(struct uk_vma *vma, unsigned long attr)
+{
+	int rc = file_vma_check_attr(vma, attr);
+
+	return rc ? rc : uk_vma_op_set_attr(vma, attr);
 }
 
 /* We only support private mappings. Changes are not carried through to the
@@ -240,10 +250,13 @@ const struct uk_vma_ops uk_fdio_vma_ops = {
 	.get_base	= file_vma_op_get_base,
 	.new		= file_vma_op_new,
 	.destroy	= file_vma_op_destroy,
-	.fault		= file_vma_op_fault,
+	.populate_read	= file_vma_populate_read,
+	.read_prepare	= file_vma_read_prepare,
 	.unmap		= uk_vma_op_unmap,	/* default */
 	.split		= file_vma_op_split,
 	.merge		= file_vma_op_merge,
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	.check_attr	= file_vma_check_attr,
+#endif
 	.set_attr	= file_vma_op_set_attr,
-	.advise		= uk_vma_op_advise,	/* default */
 };

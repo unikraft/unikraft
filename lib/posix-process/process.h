@@ -240,6 +240,18 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *data);
 int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
 
+#if CONFIG_LIBPOSIX_PROCESS_BRK
+/**
+ * Set up the brk zone of a process
+ *
+ * With CONFIG_LIBUKVMEM the zone is mapped in the active address space.
+ *
+ * @param pprocess process to set up the zone for
+ * @return zero on success, negative value on error
+ */
+int pprocess_brk_init_zone(struct posix_process *pprocess);
+#endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
+
 /**
  * INTERNAL. Raises pthread exit event
  *

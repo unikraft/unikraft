@@ -1,6 +1,9 @@
 uk_sched_register
 uk_sched_create
 uk_sched_start
+uk_sched_get_cpu
+uk_sched_started_count
+uk_sched_kick_cpu
 uk_sched_thread_create_fn0
 uk_sched_thread_create_fn1
 uk_sched_thread_create_fn2
@@ -31,6 +34,7 @@ uk_thread_create_fn1
 uk_thread_create_fn2
 uk_thread_set_exited
 uk_thread_release
+uk_thread_set_vas
 uk_thread_block_until
 uk_thread_block_timeout
 uk_thread_block

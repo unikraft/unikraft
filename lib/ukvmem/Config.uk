@@ -13,6 +13,26 @@ menuconfig LIBUKVMEM
 
 if LIBUKVMEM
 
+config LIBUKVMEM_THREAD_VAS
+	bool "Select the address space on thread switches"
+	depends on HAVE_SCHED && LIBUKPLAT_NATIVE_PAGING
+	depends on LIBUKPLAT_NATIVE_EXCEPT && LIBUKPAGING_DIRECTMAP
+	depends on LIBUKBOOT_INITALLOC
+	select LIBUKPAGING_SHARED
+
+config LIBUKVMEM_ANON_COW
+	bool "Copy private anonymous memory on write after cloning"
+	depends on LIBUKVMEM_THREAD_VAS && LIBUKPAGING_DIRECTMAP
+	select LIBUKPAGING_MAPX_RESULT
+	select LIBUKPAGING_DEFERRED_RELEASE if HAVE_SMP
+	default n
+
+config LIBUKVMEM_FILE_BACKING
+	bool
+
+config LIBUKVMEM_FILE_RELOAD
+	bool
+
 config LIBUKVMEM_DEMAND_PAGE_IN_SIZE
 	int "Page size in log2 for demand-paging"
 	default 12
@@ -89,5 +109,19 @@ config LIBUKVMEM_TEST
 	default n
 	select LIBUKTEST
 	select LIBUKNOFAULT
+
+config LIBUKVMEM_ANON_COW_TEST
+	bool "Test copy-on-write anonymous memory"
+	depends on LIBUKVMEM_ANON_COW
+	select LIBUKNOFAULT
+	select LIBUKTEST
+	default n
+
+config LIBUKVMEM_THREAD_VAS_TEST
+	bool "Test shared address spaces"
+	depends on LIBUKPLAT_NATIVE_PAGING && LIBUKPAGING_DIRECTMAP
+	select LIBUKPAGING_SHARED
+	select LIBUKTEST
+	select LIBUKNOFAULT if LIBUKVMEM_THREAD_VAS
 
 endif

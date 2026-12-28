@@ -3,3 +3,27 @@
 This library implements the POSIX memory mapping related functions such as
 `mmap()`, `mprotect()`, and `madvise()`. The implementation is basically just
 a wrapper around `ukvmem`.
+
+With `LIBPOSIX_FDIO_VMA_SHARED`, native file descriptors can map the resident
+pages of eager RAMFS and of VirtioFS with I/O memory and eager backing. A
+read-only mapping uses a copy if the backend cannot pin the requested range
+or the range extends past the last file page. Writable shared mappings
+require a writable descriptor and pages within that limit.
+
+`MS_SYNC` flushes shared file backing. VirtioFS may write back all cached
+pages for a file that has been writable, so concurrent writes by the host
+can be overwritten. `MS_ASYNC` returns immediately. Any error from the last
+unmap's writeback is reported once by the next `msync()` or `fsync()`.
+
+Truncation preserves already mapped pages. It zeroes bytes beyond the new
+end and limits writeback to the current file size. Linux raises `SIGBUS`
+when accessing a mapped page entirely beyond the end of the file. Unikraft
+keeps that page accessible while the mapping holds it.
+
+On copied file mappings, `MADV_DONTNEED` reads replacement data in the
+calling thread before updating each affected page. Unikraft restores the
+contents from the time of the call. Linux may fetch them on the next access.
+Pages that have yet to be updated keep their contents if a file read fails.
+Allocating the temporary page can fail with `ENOMEM`. If another thread
+unmaps or replaces the page during the read, Unikraft checks the range again
+and repeats the read.
