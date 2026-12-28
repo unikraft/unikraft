@@ -212,6 +212,24 @@ __ssz uk_console_out_direct(struct uk_console *dev, const char *buf, __sz len)
 	return uk_console_out_directv(dev, &iov, 1);
 }
 
+__ssz uk_console_outv(const struct uk_console_iovec *iov, __sz count)
+{
+	struct uk_console *dev;
+	unsigned long flags;
+	__ssz total = console_iovlen(iov, count);
+
+	if (total <= 0)
+		return total;
+
+	uk_spin_lock_irqsave(&cons_dev_list_lock, flags);
+	uk_list_for_each_entry(dev, &cons_dev_list, _list) {
+		if ((dev->flags & UK_CONSOLE_FLAG_STDOUT) && dev->ops->out)
+			console_writev(dev, dev->ops->out, iov, count);
+	}
+	uk_spin_unlock_irqrestore(&cons_dev_list_lock, flags);
+	return total;
+}
+
 __ssz uk_console_in_direct(struct uk_console *dev, char *buf, __sz len)
 {
 	UK_ASSERT(dev && dev->ops);

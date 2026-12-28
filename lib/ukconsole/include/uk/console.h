@@ -119,6 +119,12 @@ struct uk_console_iovec {
 };
 
 /**
+ * Send a complete vector to each standard output console, best-effort.
+ * Returns the submitted length or a negative errno for an invalid vector.
+ */
+__ssz uk_console_outv(const struct uk_console_iovec *iov, __sz count);
+
+/**
  * Send one record in consecutive buffers to a console device.
  * Concurrent writes to this device cannot interleave with the buffers.
  * Stops at the first short write and reports the bytes accepted.

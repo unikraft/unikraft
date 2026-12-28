@@ -275,4 +275,46 @@ UK_TESTCASE(uk_console_testsuite, validates_vectors_and_handles_short_writes)
 	UK_TEST_EXPECT_SNUM_EQ(uk_console_out_direct(&test.dev, "!", 1), 1);
 }
 
+UK_TESTCASE(uk_console_testsuite, broadcasts_complete_vectors)
+{
+	struct vector_console failed = { 0 };
+	struct vector_console output = { 0 };
+	const struct uk_console_iovec record[] = {
+		{ .buf = "ab", .len = 2 },
+		{ .buf = "\r\n", .len = 2 },
+	};
+	const struct uk_console_iovec invalid[] = {
+		{ .buf = "a", .len = 1 },
+		{ .buf = NULL, .len = 1 },
+	};
+	__ssz invalid_result, result;
+	unsigned int invalid_calls;
+
+	uk_console_init(&failed.dev, "failed", &vector_ops,
+			UK_CONSOLE_FLAG_STDOUT, UK_CONSOLE_CLASS_NONE);
+	uk_console_init(&output.dev, "output", &vector_ops,
+			UK_CONSOLE_FLAG_STDOUT, UK_CONSOLE_CLASS_NONE);
+	uk_console_register(&failed.dev);
+	uk_console_register(&output.dev);
+	failed.calls = 0;
+	failed.fail_at = 1;
+	output.calls = 0;
+	output.masked_calls = 0;
+	output.room = sizeof(output.bytes);
+	invalid_result = uk_console_outv(invalid, ARRAY_SIZE(invalid));
+	invalid_calls = failed.calls + output.calls;
+	result = uk_console_outv(record, ARRAY_SIZE(record));
+	uk_console_unregister(&output.dev);
+	uk_console_unregister(&failed.dev);
+
+	UK_TEST_EXPECT_SNUM_EQ(invalid_result, -EINVAL);
+	UK_TEST_EXPECT_ZERO(invalid_calls);
+	UK_TEST_EXPECT_SNUM_EQ(result, 4);
+	UK_TEST_EXPECT_SNUM_EQ(failed.calls, 1);
+	UK_TEST_EXPECT_ZERO(failed.written);
+	UK_TEST_EXPECT_SNUM_EQ(output.calls, 2);
+	UK_TEST_EXPECT_SNUM_EQ(output.masked_calls, 2);
+	UK_TEST_EXPECT_BYTES_EQ(output.bytes, "ab\r\n", 4);
+}
+
 uk_testsuite_register(uk_console_testsuite, NULL);
