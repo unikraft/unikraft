@@ -11,6 +11,7 @@
 #include <uk/essentials.h>
 #include <uk/pt.h>
 
+#if !CONFIG_HAVE_SMP
 /* Physical address of the page table hierarchy that is configured in
  * hardware, as far as this library knows. We only perform TLB maintenance
  * for the active hierarchy. If the platform has not told us which hierarchy
@@ -18,6 +19,7 @@
  * TLB at all.
  */
 static __paddr_t pt_active_pbase = UK_PAL_PADDR_INV;
+#endif /* !CONFIG_HAVE_SMP */
 
 /* The attributes that can be changed on a live mapping without a
  * break-before-make.
@@ -66,7 +68,9 @@ int uk_pt_init_active(struct uk_pt *pt)
 	if (unlikely(rc))
 		return rc;
 
+#if !CONFIG_HAVE_SMP
 	pt_active_pbase = pt_pbase;
+#endif /* !CONFIG_HAVE_SMP */
 
 	return 0;
 }
@@ -82,7 +86,9 @@ int uk_pt_activate(struct uk_pt *pt)
 	if (unlikely(rc))
 		return rc;
 
+#if !CONFIG_HAVE_SMP
 	pt_active_pbase = pt->_pbase;
+#endif /* !CONFIG_HAVE_SMP */
 
 	return 0;
 }
@@ -91,7 +97,12 @@ int uk_pt_isactive(struct uk_pt *pt)
 {
 	UK_ASSERT(pt);
 
+#if CONFIG_HAVE_SMP
+	return pt->_pbase != UK_PAL_PADDR_INV &&
+	       pt->_pbase == uk_pal_pt_read_base();
+#else /* !CONFIG_HAVE_SMP */
 	return (pt->_pbase == pt_active_pbase);
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 void uk_pt_flush_entry(struct uk_pt *pt, __vaddr_t vaddr)
@@ -162,20 +173,30 @@ EXIT:
 /* Performs the "break" of a break-before-make sequence on a present entry
  * of an active hierarchy. See Arm ARM D8.17.1 and Intel SDM Vol. 3A 4.10.4.
  */
-static int pt_pte_break(struct uk_pt *pt, __vaddr_t tbl_vaddr,
+static int pt_pte_break(struct uk_pt *pt __maybe_unused, __vaddr_t tbl_vaddr,
 			unsigned int level, unsigned int idx, __vaddr_t vaddr)
 {
 	int rc;
 
+#if !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64
 	if (!uk_pt_isactive(pt))
 		return 0;
+#endif /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
 
 	rc = uk_pal_pte_write(tbl_vaddr, level, idx,
 			      UK_PAL_PT_Lx_PTE_INVALID(level));
 	if (unlikely(rc))
 		return rc;
 
+#if CONFIG_HAVE_SMP && CONFIG_ARCH_ARM_64
+	/* The hierarchy can be active on another CPU. TLBI is broadcast. */
+	if (vaddr == UK_PAL_VADDR_INV)
+		uk_pal_tlb_flush();
+	else
+		uk_pal_tlb_flush_entry(vaddr);
+#else /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
 	uk_pal_tlb_flush_entry(vaddr);
+#endif /* !CONFIG_HAVE_SMP || !CONFIG_ARCH_ARM_64 */
 
 	return 0;
 }

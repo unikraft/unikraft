@@ -34,7 +34,12 @@
  * are supported.                        └───────────────────────┘ 0xffffff...f
  */
 
+#include <stdbool.h>
+
 #include <uk/config.h>
+#if CONFIG_HAVE_SMP
+#include <uk/arch/spinlock.h>
+#endif /* CONFIG_HAVE_SMP */
 #include <uk/arch/types.h>
 #include <uk/list.h>
 #include <uk/alloc.h>
@@ -50,8 +55,17 @@ struct uk_pagetable;
 
 struct uk_vma;
 struct uk_vma_ops;
+#if CONFIG_HAVE_SMP
+struct vmem_update;
+#endif /* CONFIG_HAVE_SMP */
 
-/** Virtual address space (VAS) */
+/** Virtual address space (VAS)
+ *
+ * On SMP every function that maps, unmaps, or changes a VMA or destroys the
+ * VAS may wait until the other CPUs have invalidated their TLBs. Call these
+ * functions with IRQs enabled and without a lock held. Page faults on missing
+ * mappings do not wait and may happen in any context.
+ */
 struct uk_vas {
 	/** Allocator to use for VMAs */
 	struct uk_alloc *a;
@@ -66,6 +80,14 @@ struct uk_vas {
 
 	/** List of VMAs, sorted by address */
 	struct uk_list_head vma_list;
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+	struct vmem_update *update;
+	/* Changes that wait for other CPUs to confirm their TLB invalidation.
+	 * No further change may begin until all of them have finished.
+	 */
+	unsigned int completing;
+#endif /* CONFIG_HAVE_SMP */
 
 	/** VAS flags */
 #define UK_VAS_FLAG_NO_PAGING		0x1 /* On-demand paging disabled */
@@ -73,15 +95,22 @@ struct uk_vas {
 };
 
 /**
- * Returns the current paging flag and temporarily disables demand-paging for
- * the address space.
+ * Returns the current paging state and temporarily disables demand-paging.
+ * On SMP this applies to the calling CPU. Restore the state before yielding.
+ * Until then an access may also fail if another CPU changes mappings close to
+ * the accessed address at the same time.
  *
  * @param vas
  *   The address space to disable paging for
  *
  * @return
- *   The current paging flag
+ *   The state to pass to uk_vas_paging_restoref()
  */
+#if CONFIG_HAVE_SMP
+unsigned long uk_vas_paging_savef(struct uk_vas *vas);
+void uk_vas_paging_restoref(struct uk_vas *vas, unsigned long state);
+bool uk_vas_paging_enabled(struct uk_vas *vas);
+#else /* !CONFIG_HAVE_SMP */
 static inline unsigned long uk_vas_paging_savef(struct uk_vas *vas)
 {
 	unsigned long saved_flags = vas->flags;
@@ -103,6 +132,12 @@ static inline void uk_vas_paging_restoref(struct uk_vas *vas,
 {
 	vas->flags = (vas->flags & ~UK_VAS_FLAG_NO_PAGING) | flag;
 }
+
+static inline bool uk_vas_paging_enabled(struct uk_vas *vas)
+{
+	return vas && !(vas->flags & UK_VAS_FLAG_NO_PAGING);
+}
+#endif /* !CONFIG_HAVE_SMP */
 
 /** Virtual memory area (VMA) */
 struct uk_vma {
@@ -273,6 +308,12 @@ struct uk_vma_ops {
 	 * The handler may use a temporary mapping (see uk_paging_page_kmap())
 	 * to initialize the physical memory.
 	 *
+	 * On SMP the handler runs with the VAS lock held and local IRQs
+	 * disabled. It is not called if the access has become valid in the
+	 * meantime. The handler may only replace a present mapping if the
+	 * access that raised the fault happened with IRQs enabled and without
+	 * a lock held, because this waits for the other CPUs.
+	 *
 	 * Cannot be __NULL, if the VMA should map physical memory.
 	 *
 	 * @param vma
@@ -286,6 +327,14 @@ struct uk_vma_ops {
 	 *   0 on success, a negative errno error otherwise
 	 */
 	int (*fault)(struct uk_vma *vma, struct uk_vm_fault *fault);
+
+#if CONFIG_HAVE_SMP
+	/**
+	 * Read a range into unpublished memory in thread context before a
+	 * populated mapping is installed. The offset is relative to the VMA.
+	 */
+	int (*populate_read)(struct uk_vma *vma, void *dst, __sz len, __sz off);
+#endif /* CONFIG_HAVE_SMP */
 
 	/**
 	 * Unmaps a range of the VMA. It is the handler's responsibily to
@@ -391,7 +440,11 @@ struct uk_vma_ops {
 };
 
 /**
- * Returns the currently active virtual address space.
+ * Returns the virtual address space registered on the calling CPU, or NULL
+ * if no virtual address space is registered there.
+ *
+ * A secondary CPU started directly with uk_lcpu_start() must call
+ * uk_vas_set_active() before using operations that require an active VAS.
  */
 struct uk_vas *uk_vas_get_active(void);
 
@@ -414,7 +467,8 @@ int uk_vas_set_active(struct uk_vas *vas);
  * @param pt
  *   The page table to use for the address space
  * @param a
- *   Pointer to an allocator that should be used to allocate VMA metadata
+ *   Pointer to an allocator that should be used to allocate VMA metadata.
+ *   On SMP, allocating and freeing VMA metadata must not fault into this VAS.
  *
  * @return
  *   0 on success, a negative errno error otherwise
@@ -434,6 +488,9 @@ void uk_vas_destroy(struct uk_vas *vas);
 
 /**
  * Returns the virtual memory area at the given virtual address.
+ *
+ * On SMP the lookup releases the VAS lock before returning. The caller must
+ * own the VMA and keep it alive while using the returned pointer.
  *
  * @param vas
  *   The virtual address space to operate on
@@ -602,6 +659,11 @@ int uk_vma_map(struct uk_vas *vas, __vaddr_t *vaddr, __sz len,
  */
 int uk_vma_unmap(struct uk_vas *vas, __vaddr_t vaddr, __sz len,
 		 unsigned long flags);
+
+#if CONFIG_HAVE_SMP
+/** Unmap the whole VMA containing addr. */
+int uk_vma_unmap_at(struct uk_vas *vas, __vaddr_t addr);
+#endif /* CONFIG_HAVE_SMP */
 
 /**
  * Changes the paging attributes in the specified virtual address range.

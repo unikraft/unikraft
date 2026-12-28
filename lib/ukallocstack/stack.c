@@ -32,6 +32,25 @@ static struct uk_allocstack *to_allocstack(struct uk_alloc *a)
 	return __containerof(a, struct uk_allocstack, a);
 }
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+static int stack_map(struct uk_allocstack *sa, __vaddr_t *vaddr, __sz size)
+{
+	/* A scheduler can switch to this stack with local IRQs masked. */
+	return uk_vma_map_stack(sa->vas, vaddr, size,
+				UK_VMA_MAP_UNINITIALIZED | UK_VMA_MAP_POPULATE,
+				NULL, 0);
+}
+#elif CONFIG_HAVE_SMP && CONFIG_LIBUKVMEM
+static int stack_prefault(struct uk_allocstack *sa, __vaddr_t vaddr, __sz size)
+{
+	__vaddr_t start = UK_PAGING_PAGE_ALIGN_DOWN(vaddr);
+	__sz len = UK_PAGING_PAGE_ALIGN_UP(vaddr + size) - start;
+
+	return uk_vma_advise(sa->vas, start, len, UK_VMA_ADV_WILLNEED,
+			     UK_VMA_FLAG_UNINITIALIZED);
+}
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
+
 static void *stack_malloc(struct uk_alloc *a, __sz size)
 {
 	__sz alloc_size, premapped_len __maybe_unused;
@@ -50,12 +69,16 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
 	alloc_size = UK_PAGING_PAGE_ALIGN_UP(size);
 	vaddr = UK_PAGING_VADDR_ANY;
+#if CONFIG_HAVE_SMP
+	rc = stack_map(sa, &vaddr, alloc_size);
+#else /* !CONFIG_HAVE_SMP */
 	rc = uk_vma_map_stack(sa->vas,
 			      &vaddr,
 			      alloc_size,
 			      UK_VMA_MAP_UNINITIALIZED,
 			      NULL,
 			      sa->premapped_len);
+#endif /* !CONFIG_HAVE_SMP */
 	if (unlikely(rc)) {
 		uk_pr_err("Failed to create stack VMA of size 0x%lx\n",
 			  alloc_size);
@@ -72,16 +95,24 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 	}
 
 #if CONFIG_LIBUKVMEM
+#if CONFIG_HAVE_SMP
+	rc = stack_prefault(sa, vaddr, alloc_size);
+#else /* !CONFIG_HAVE_SMP */
 	premapped_len = sa->premapped_len > alloc_size ? alloc_size :
 						       sa->premapped_len;
 	sp = ukarch_gen_sp(vaddr, alloc_size);
 	rc = uk_vma_advise(sa->vas,
 			   UK_PAGING_PAGE_ALIGN_DOWN((__vaddr_t)
-					   (UK_PAGING_PAGE_ALIGN_UP(sp) - premapped_len)),
+					   (UK_PAGING_PAGE_ALIGN_UP(sp) -
+					    premapped_len)),
 			   premapped_len,
 			   UK_VMA_ADV_WILLNEED,
 			   UK_VMA_FLAG_UNINITIALIZED);
+#endif /* !CONFIG_HAVE_SMP */
 	if (unlikely(rc)) {
+#if CONFIG_HAVE_SMP
+		uk_free(sa->parent_a, (void *)vaddr);
+#endif /* CONFIG_HAVE_SMP */
 		uk_pr_err("Could not pre-map stack initial size\n");
 		return NULL;
 	}
@@ -93,9 +124,9 @@ static void *stack_malloc(struct uk_alloc *a, __sz size)
 
 static void stack_free(struct uk_alloc *a, void *ptr)
 {
-#if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS && !CONFIG_HAVE_SMP
 	const struct uk_vma *vma __maybe_unused;
-#endif /* CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
+#endif /* CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS && !CONFIG_HAVE_SMP */
 	__vaddr_t vaddr __maybe_unused;
 	struct uk_allocstack *sa;
 	int rc __maybe_unused;
@@ -108,6 +139,9 @@ static void stack_free(struct uk_alloc *a, void *ptr)
 	sa = to_allocstack(a);
 
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
+#if CONFIG_HAVE_SMP
+	rc = uk_vma_unmap_at(sa->vas, (__vaddr_t)ptr);
+#else /* !CONFIG_HAVE_SMP */
 	vma = uk_vma_find(sa->vas, (__vaddr_t)ptr);
 	vaddr = vma->start;
 	/* Crash if pointer given to free is not part of any VMA. This would
@@ -119,6 +153,7 @@ static void stack_free(struct uk_alloc *a, void *ptr)
 			  vaddr,
 			  vma->end - vma->start,
 			  0);
+#endif /* !CONFIG_HAVE_SMP */
 	UK_BUGON(rc);
 #else /* !CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS */
 	uk_free(sa->parent_a, ptr);
@@ -173,12 +208,16 @@ static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)
 #if CONFIG_LIBUKALLOCSTACK_PAGE_GUARDS
 	alloc_size = UK_PAGING_PAGE_ALIGN_UP(size);
 	vaddr = UK_PAGING_VADDR_ANY;
+#if CONFIG_HAVE_SMP
+	rc = stack_map(sa, &vaddr, alloc_size);
+#else /* !CONFIG_HAVE_SMP */
 	rc = uk_vma_map_stack(sa->vas,
 			      &vaddr,
 			      alloc_size,
 			      UK_VMA_MAP_UNINITIALIZED,
 			      NULL,
 			      sa->premapped_len);
+#endif /* !CONFIG_HAVE_SMP */
 	if (unlikely(rc)) {
 		uk_pr_err("Failed to create stack VMA of size 0x%lx\n",
 			  alloc_size);
@@ -193,16 +232,24 @@ static void *stack_memalign(struct uk_alloc *a, __sz align, __sz size)
 		return NULL;
 	}
 #if CONFIG_LIBUKVMEM
+#if CONFIG_HAVE_SMP
+	rc = stack_prefault(sa, vaddr, alloc_size);
+#else /* !CONFIG_HAVE_SMP */
 	premapped_len = sa->premapped_len > alloc_size ? alloc_size :
 						       sa->premapped_len;
 	sp = ukarch_gen_sp(vaddr, alloc_size);
 	rc = uk_vma_advise(sa->vas,
 			   UK_PAGING_PAGE_ALIGN_DOWN((__vaddr_t)
-					   (UK_PAGING_PAGE_ALIGN_UP(sp) - premapped_len)),
+					   (UK_PAGING_PAGE_ALIGN_UP(sp) -
+					    premapped_len)),
 			   premapped_len,
 			   UK_VMA_ADV_WILLNEED,
 			   UK_VMA_FLAG_UNINITIALIZED);
+#endif /* !CONFIG_HAVE_SMP */
 	if (unlikely(rc)) {
+#if CONFIG_HAVE_SMP
+		uk_free(sa->parent_a, (void *)vaddr);
+#endif /* CONFIG_HAVE_SMP */
 		uk_pr_err("Could not pre-map stack initial size\n");
 		return NULL;
 	}

@@ -46,6 +46,9 @@
 #include <uk/paging.h>
 #ifdef CONFIG_LIBUKVMEM
 #include <uk/vmem.h>
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP
+#include <uk/alloc_impl.h>
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP */
 #endif /* CONFIG_LIBUKVMEM */
 #endif /* CONFIG_LIBUKPAGING */
 /* FIXME: allocators are hard-coded for now */
@@ -54,7 +57,13 @@
 #define uk_alloc_init uk_allocbbuddy_init
 #elif CONFIG_LIBUKBOOT_INITREGION
 #include <uk/allocregion.h>
-#define uk_alloc_init uk_allocregion_init
+static inline struct uk_alloc *uk_alloc_init(void *base, size_t len)
+{
+	struct uk_allocregion *ar;
+
+	ar = uk_allocregion_init(base, len);
+	return ar ? uk_allocregion2ukalloc(ar) : NULL;
+}
 #elif CONFIG_LIBUKBOOT_INITMIMALLOC
 #include <uk/mimalloc.h>
 #define uk_alloc_init uk_mimalloc_init
@@ -79,6 +88,7 @@
 #include <uk/schedcoop.h>
 #endif /* CONFIG_LIBUKBOOT_INITSCHEDCOOP */
 #include <uk/lcpu.h>
+#include <uk/pcpuvar.h>
 #include <uk/pm.h>
 #include <uk/plat/memory.h>
 #include <uk/plat/time.h>
@@ -135,7 +145,176 @@ struct uk_semaphore main_sema;
 
 #if defined(CONFIG_LIBUKBOOT_HEAP_BASE) && defined(CONFIG_LIBUKVMEM)
 static struct uk_vas kernel_vas;
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP
+static struct uk_falloc *kernel_vas_frames;
+
+/*
+ * Keep VMA metadata resident while the VAS lock is held. Each allocation
+ * reserves at least one base frame and accesses it through the direct map.
+ */
+static void *kernel_vas_palloc(struct uk_alloc *a __unused, unsigned long pages)
+{
+	__paddr_t paddr = uk_falloc(kernel_vas_frames, pages);
+
+	if (unlikely(paddr == UK_PAGING_PADDR_INV))
+		return NULL;
+	return (void *)uk_pt_frame_vaddr(paddr);
+}
+
+static void kernel_vas_pfree(struct uk_alloc *a __unused, void *addr,
+			     unsigned long pages)
+{
+	uk_ffree(kernel_vas_frames, uk_pt_frame_paddr((__vaddr_t)addr), pages);
+}
+
+static struct uk_alloc kernel_vas_alloc = {
+	.malloc = uk_malloc_ifpages,
+	.calloc = uk_calloc_compat,
+	.realloc = uk_realloc_ifpages,
+	.posix_memalign = uk_posix_memalign_ifpages,
+	.memalign = uk_memalign_compat,
+	.free = uk_free_ifpages,
+	.palloc = kernel_vas_palloc,
+	.pfree = kernel_vas_pfree,
+};
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP */
 #endif /* CONFIG_LIBUKBOOT_HEAP_BASE && CONFIG_LIBUKVMEM */
+
+#if CONFIG_LIBUKBOOT_AP_SCHED
+#define AP_SCHED_TIMEOUT_NS ((__nsec)5000000000ULL)
+
+struct ukboot_ap {
+	struct uk_sched *sched;
+	__uptr tlsp;
+	__uptr auxsp;
+	int error;
+};
+
+static struct ukboot_ap boot_aps[CONFIG_UKPLAT_CPU_MAXCOUNT];
+#if CONFIG_LIBUKPAGING
+static struct uk_pagetable *boot_ap_pt;
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+static struct uk_vas *boot_ap_vas;
+#endif /* CONFIG_LIBUKVMEM */
+
+static int boot_ap_activate_memory(void)
+{
+#if CONFIG_LIBUKVMEM
+	if (boot_ap_vas)
+		return uk_vas_set_active(boot_ap_vas);
+#endif /* CONFIG_LIBUKVMEM */
+#if CONFIG_LIBUKPAGING
+	if (boot_ap_pt)
+		return uk_paging_pt_set_active(boot_ap_pt);
+#endif /* CONFIG_LIBUKPAGING */
+	return 0;
+}
+
+static __noinline __noreturn void boot_ap_schedule(struct ukboot_ap *ap)
+{
+	int rc;
+
+	rc = uk_sched_start(ap->sched);
+	if (unlikely(rc)) {
+		__atomic_store_n(&ap->error, rc, __ATOMIC_RELEASE);
+		uk_lcpu_halt();
+	}
+
+	uk_thread_block(uk_thread_current());
+	uk_sched_yield();
+	UK_CRASH("Unexpected return to the AP boot thread\n");
+}
+
+static __noreturn void boot_ap_entry(struct uk_lcpu *lcpu)
+{
+	__u64 idx = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	struct ukboot_ap *ap;
+	int rc;
+
+	if (unlikely(!idx || idx >= CONFIG_UKPLAT_CPU_MAXCOUNT))
+		uk_lcpu_halt();
+	ap = &boot_aps[idx];
+
+	rc = uk_lcpu_init(lcpu);
+	if (!rc)
+		rc = boot_ap_activate_memory();
+	if (unlikely(rc)) {
+		__atomic_store_n(&ap->error, rc, __ATOMIC_RELEASE);
+		uk_lcpu_halt();
+	}
+	uk_lcpu_tlsp_set(ap->tlsp);
+	uk_lcpu_init_auxsp(ap->auxsp, ap->tlsp);
+	boot_ap_schedule(ap);
+}
+
+static void boot_start_ap_schedulers(struct uk_alloc *a, struct uk_alloc *sa,
+				     struct uk_alloc *auxsa)
+{
+	static __u64 targets[CONFIG_UKPLAT_CPU_MAXCOUNT - 1];
+	static __uptr stacks[CONFIG_UKPLAT_CPU_MAXCOUNT - 1];
+	static __uptr entries[CONFIG_UKPLAT_CPU_MAXCOUNT - 1];
+	const unsigned int cpus = uk_lcpu_discovered_count();
+	unsigned int i, started;
+	__nsec deadline;
+	int rc;
+
+	if (cpus <= 1)
+		return;
+	if (unlikely(cpus > CONFIG_UKPLAT_CPU_MAXCOUNT))
+		UK_CRASH("Found %u CPUs beyond the configured limit\n", cpus);
+
+#if CONFIG_LIBUKPAGING
+	boot_ap_pt = uk_paging_pt_get_active();
+#endif /* CONFIG_LIBUKPAGING */
+#if CONFIG_LIBUKVMEM
+	boot_ap_vas = uk_vas_get_active();
+#endif /* CONFIG_LIBUKVMEM */
+
+	for (i = 1; i < cpus; i++) {
+		struct ukboot_ap *ap = &boot_aps[i];
+		void *tls, *stack, *auxstack;
+
+		tls = uk_memalign(a, ukarch_tls_area_align(),
+				  ukarch_tls_area_size());
+		stack = uk_memalign(sa, UKARCH_SP_ALIGN, STACK_SIZE);
+		auxstack = uk_memalign(auxsa, UKARCH_AUXSP_ALIGN,
+				       AUXSTACK_SIZE);
+		if (unlikely(!tls || !stack || !auxstack))
+			UK_CRASH("Failed to allocate contexts for CPU %u\n", i);
+		ukarch_tls_area_init(tls);
+		ap->tlsp = ukarch_tls_tlsp(tls);
+		ap->auxsp = ukarch_gen_sp(auxstack, AUXSTACK_SIZE);
+
+		ap->sched = uk_schedcoop_create(a, sa, auxsa, a);
+		if (unlikely(!ap->sched))
+			UK_CRASH("Failed to create scheduler for CPU %u\n", i);
+
+		targets[i - 1] = i;
+		stacks[i - 1] = ukarch_gen_sp(stack, STACK_SIZE);
+		entries[i - 1] = (__uptr)boot_ap_entry;
+	}
+
+	started = cpus - 1;
+	rc = uk_lcpu_start(targets, &started, stacks, entries, 0);
+	if (unlikely(rc || started != cpus - 1))
+		UK_CRASH("AP startup failed after %u CPUs (%d)\n", started, rc);
+
+	deadline = ukplat_monotonic_clock() + AP_SCHED_TIMEOUT_NS;
+	for (i = 1; i < cpus; i++) {
+		while (!uk_sched_get_cpu(i)) {
+			rc = __atomic_load_n(&boot_aps[i].error,
+					     __ATOMIC_ACQUIRE);
+			if (unlikely(rc))
+				UK_CRASH("CPU %u scheduler error %d\n", i, rc);
+			if (unlikely(ukplat_monotonic_clock() >= deadline))
+				UK_CRASH("CPU %u scheduler timed out\n", i);
+			uk_arch_spinwait();
+		}
+	}
+	uk_pr_info("Started schedulers on %u CPUs\n", cpus);
+}
+#endif /* CONFIG_LIBUKBOOT_AP_SCHED */
 
 static struct uk_alloc *heap_init()
 {
@@ -186,7 +365,12 @@ static struct uk_alloc *heap_init()
 	if (unlikely(!a))
 		return NULL;
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPAGING_DIRECTMAP
+	kernel_vas_frames = pt->fa;
+	rc = uk_vas_init(&kernel_vas, pt, &kernel_vas_alloc);
+#else /* !CONFIG_HAVE_SMP || !CONFIG_LIBUKPAGING_DIRECTMAP */
 	rc = uk_vas_init(&kernel_vas, pt, a);
+#endif /* !CONFIG_HAVE_SMP || !CONFIG_LIBUKPAGING_DIRECTMAP */
 	if (unlikely(rc))
 		return NULL;
 
@@ -269,7 +453,6 @@ void uk_boot_entry(void)
 	struct uk_alloc *a = NULL, *sa = NULL, *auxsa = NULL;
 #endif
 #if CONFIG_LIBUKBOOT_INITALLOC
-	struct ukarch_auxspcb *auxspcb;
 	__uptr auxsp, uktlsp;
 	void *tls = NULL;
 	void *auxstack;
@@ -356,11 +539,7 @@ void uk_boot_entry(void)
 
 	/* Activate auxiliary stack */
 	auxsp = ukarch_gen_sp(auxstack, AUXSTACK_SIZE);
-	ukarch_auxsp_init(auxsp);
-	auxspcb = ukarch_auxsp_get_cb(auxsp);
-	UK_ASSERT(auxspcb);
-	ukarch_auxspcb_set_uktlsp(auxspcb, uktlsp);
-	uk_lcpu_set_auxsp(auxsp);
+	uk_lcpu_init_auxsp(auxsp, uktlsp);
 #endif /* CONFIG_LIBUKBOOT_INITALLOC */
 
 #if CONFIG_LIBUKINTCTLR
@@ -428,6 +607,10 @@ void uk_boot_entry(void)
 
 #ifdef CONFIG_LIBUKSP
 	uk_stack_chk_guard_setup();
+#endif
+
+#if CONFIG_LIBUKBOOT_AP_SCHED
+	boot_start_ap_schedulers(a, sa, auxsa);
 #endif
 
 	print_banner(stdout);
