@@ -96,7 +96,7 @@ int pci_generic_config_read(__u8 bus, __u8 devfn,
 	uk_arch_io_rmb();
 	addr = pci_ecam_map_bus(bus, devfn, where);
 	if (!addr) {
-		*(int *)val = ~0;
+		memset(val, 0xff, size);
 		return -1;
 	}
 
