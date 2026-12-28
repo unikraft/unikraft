@@ -14,6 +14,7 @@ struct uk_mbox *uk_mbox_create(struct uk_alloc *a, size_t size)
 		return NULL;
 
 	m->len = size + 1;
+	uk_spin_init(&m->lock);
 
 	uk_semaphore_init(&m->readsem, 0);
 	m->readpos = 0;
@@ -42,10 +43,6 @@ void uk_mbox_free(struct uk_alloc *a, struct uk_mbox *m)
 
 void uk_mbox_post(struct uk_mbox *m, void *msg)
 {
-	/* The caller got a semaphore token, so we are now allowed to increment
-	 * writer, but we still need to prevent concurrency between writers
-	 * (interrupt handler vs main)
-	 */
 	UK_ASSERT(m);
 
 	uk_semaphore_down(&m->writesem);
