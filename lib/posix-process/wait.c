@@ -7,6 +7,8 @@
  */
 
 #include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -32,16 +34,25 @@ struct posix_process *pprocess_state_changed(struct posix_process *pproc,
 	return (PPROCESS_STATE_CHANGED(pproc, state)) ? pproc : NULL;
 }
 
+/* Look for a child with a changed state. If pgid is not zero, only the children
+ * in this group count. Without such a child, exists is set to false.
+ */
 static inline
 struct posix_process *pprocess_child_state_changed(struct posix_process *parent,
-						   int state)
+						   pid_t pgid, int state,
+						   bool *exists)
 {
 	struct posix_process *pchild, *pchildn;
 	struct posix_process *pproc;
 
-	uk_pprocess_foreach_child(parent, pchild, pchildn)
+	*exists = false;
+	uk_pprocess_foreach_child(parent, pchild, pchildn) {
+		if (pgid && pchild->pgid != pgid)
+			continue;
+		*exists = true;
 		if ((pproc = pprocess_state_changed(pchild, state)))
 			return pproc;
+	}
 	return NULL;
 }
 
@@ -55,19 +66,22 @@ static void pprocess_reap(struct posix_process *pprocess)
 
 /* Wait helper
  *
- * @param pid: child pid to wait for or -1 for any
+ * @param pid: child pid to wait for, -1 for any, or zero for any in the group
+ * @param pgid: process group if pid is zero, or zero for the one of the caller
  * @param opt: same as waitid()
  * @return child pid, zero if no waitable, negative value on error
  */
-static int pprocess_wait(pid_t pid, siginfo_t *si, int opt)
+static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 {
 	struct posix_process *waitable, *child, *reap = NULL;
 	struct posix_process *this_process;
 	struct posix_thread *this_thread;
 	unsigned long flags;
+	bool exists;
 	int ret;
 
-	UK_ASSERT(pid > 0 || pid == -1);
+	UK_ASSERT(pid >= -1);
+	UK_ASSERT(pgid >= 0 && (!pid || !pgid));
 	UK_ASSERT(si);
 
 	this_thread = uk_pthread_current();
@@ -81,13 +95,11 @@ static int pprocess_wait(pid_t pid, siginfo_t *si, int opt)
 		 * either is found here or finds this thread waiting.
 		 */
 		flags = pprocess_lock_acquire();
+		if (!pid && !pgid)
+			pgid = this_process->pgid;
 		this_thread->wait_pid = pid;
+		this_thread->wait_pgid = pgid;
 		this_thread->state = POSIX_THREAD_BLOCKED_WAIT;
-
-		if (uk_list_empty(&this_process->children)) {
-			ret = -ECHILD;
-			break;
-		}
 
 		/* Find process with changed state. No change means that
 		 * the state change happened to a different child, or that
@@ -105,9 +117,14 @@ static int pprocess_wait(pid_t pid, siginfo_t *si, int opt)
 				break;
 			}
 			waitable = pprocess_state_changed(child, opt);
-		} else { /* any */
+		} else { /* any, or any in the group */
 			waitable = pprocess_child_state_changed(this_process,
-								opt);
+								pgid, opt,
+								&exists);
+			if (!exists) {
+				ret = -ECHILD;
+				break;
+			}
 		}
 
 		if (waitable) {
@@ -150,10 +167,13 @@ UK_SYSCALL_R_DEFINE(pid_t, wait4, pid_t, pid,
 		if (unlikely(!(options & (WNOHANG | WUNTRACED | WCONTINUED))))
 			return -EINVAL;
 
-	if (pid < -1 || pid == 0) /* process groups */
-		return -ENOTSUP;
+	if (pid == INT_MIN) /* there is no such group */
+		return -ESRCH;
 
-	ret = pprocess_wait(pid, &si, options | WEXITED);
+	if (pid < -1)
+		ret = pprocess_wait(0, -pid, &si, options | WEXITED);
+	else
+		ret = pprocess_wait(pid, 0, &si, options | WEXITED);
 
 	if (ret > 0 && wstatus) {
 		if (si.si_code == CLD_KILLED)
@@ -182,13 +202,17 @@ UK_LLSYSCALL_R_DEFINE(int, waitid, idtype_t, idtype, id_t, id,
 	case P_PID:
 		if ((pid_t)id <= 0)
 			return -EINVAL;
-		ret = pprocess_wait(id, &si, options);
+		ret = pprocess_wait(id, 0, &si, options);
+		break;
+	case P_PGID:
+		if ((pid_t)id < 0)
+			return -EINVAL;
+		ret = pprocess_wait(0, id, &si, options);
 		break;
 	case P_PIDFD:
-	case P_PGID:
 		return -ENOTSUP;
 	case P_ALL:
-		ret = pprocess_wait(-1, &si, options);
+		ret = pprocess_wait(-1, 0, &si, options);
 		break;
 	default:
 		return -EINVAL;

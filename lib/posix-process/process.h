@@ -115,7 +115,9 @@ struct posix_thread {
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	struct uk_semaphore wait_semaphore;
+	/* Child to wait for or -1 for any. If zero, a child in the group */
 	pid_t wait_pid;
+	pid_t wait_pgid;
 	enum posix_thread_state exit_request;
 	bool vfork;
 	bool clone_aborted;
@@ -177,6 +179,11 @@ void pprocess_group_id_put_locked(pid_t id);
  */
 void pprocess_groups_join_locked(struct posix_process *process);
 void pprocess_groups_leave_locked(struct posix_process *process);
+
+/* Wake up the threads of the parent that wait for this child. The caller holds
+ * pprocess_lock.
+ */
+void pprocess_wake_waiters_locked(struct posix_process *child);
 
 void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);

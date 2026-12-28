@@ -23,10 +23,6 @@
 
 #include "process.h"
 
-#define PTHREAD_WAITING_FOR_PID(_pt, _pid)				\
-	((_pt)->state == POSIX_THREAD_BLOCKED_WAIT &&			\
-	 ((_pt)->wait_pid == (_pid) || (_pt)->wait_pid == -1))
-
 int pprocess_exit_status = PPROCESS_EXIT_STATUS_UNSET;
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
@@ -35,6 +31,28 @@ int pprocess_exit_status = PPROCESS_EXIT_STATUS_UNSET;
 #define PP2PT_EXIT_STATE(_pp_state)					\
 	((_pp_state) == POSIX_PROCESS_EXITED ? POSIX_THREAD_EXITED :	\
 					      POSIX_THREAD_KILLED)
+
+/* Check if the thread waits for this child, for its group, or for any child */
+static bool pthread_waits_for(struct posix_thread *pthread,
+			      struct posix_process *child)
+{
+	return pthread->state == POSIX_THREAD_BLOCKED_WAIT &&
+	       (pthread->wait_pid == -1 || pthread->wait_pid == child->pid ||
+		pthread->wait_pgid == child->pgid);
+}
+
+void pprocess_wake_waiters_locked(struct posix_process *child)
+{
+	struct posix_thread *pt, *ptn;
+
+	if (!child->parent)
+		return;
+
+	uk_pprocess_foreach_pthread(child->parent, pt, ptn) {
+		if (pthread_waits_for(pt, child))
+			uk_semaphore_up(&pt->wait_semaphore);
+	}
+}
 
 /* Notification of a parent about the exit of one of its children */
 struct pprocess_exit_notice {
@@ -57,7 +75,6 @@ static bool pprocess_notify_parent_locked(struct posix_process *pprocess,
 					  __maybe_unused)
 {
 	struct posix_process *parent = pprocess->parent;
-	struct posix_thread *pt, *ptn;
 	bool autoreap = false;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct kern_sigaction *ks;
@@ -92,10 +109,7 @@ static bool pprocess_notify_parent_locked(struct posix_process *pprocess,
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 	/* A waiter also has to see that the last child is gone */
-	uk_pprocess_foreach_pthread(parent, pt, ptn) {
-		if (PTHREAD_WAITING_FOR_PID(pt, pprocess->pid))
-			uk_semaphore_up(&pt->wait_semaphore);
-	}
+	pprocess_wake_waiters_locked(pprocess);
 
 	if (autoreap) {
 		uk_list_del_init(&pprocess->child_list_entry);

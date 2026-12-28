@@ -38,7 +38,11 @@ static void groups_set_pgid_locked(struct posix_process *process, pid_t pgid)
 {
 	pprocess_group_id_get_locked(pgid);
 	pprocess_group_id_put_locked(process->pgid);
+
+	/* A parent can wait for a child in either of the two groups */
+	pprocess_wake_waiters_locked(process);
 	process->pgid = pgid;
+	pprocess_wake_waiters_locked(process);
 }
 
 /* All members of a group are in the same session */
