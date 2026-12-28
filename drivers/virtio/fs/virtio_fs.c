@@ -8,11 +8,13 @@
 #include <errno.h>
 
 #include <uk/isr/thread.h>
+#include <uk/isr/wait.h>
 #include <uk/paging.h>
 #include <uk/plat/spinlock.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <uk/virtio_fs.h>
+#include <uk/wait.h>
 
 #include <virtio/virtio_bus.h>
 #include <virtio/virtio_fs.h>
@@ -36,6 +38,8 @@ struct uk_virtiofs_dev {
 	struct virtqueue *vq_req;
 	/* Protects both queues and the cookies of pending requests */
 	__spinlock lock;
+	/* Threads that wait for free descriptors */
+	struct uk_waitq desc_waitq;
 };
 
 static struct uk_virtiofs_dev *devlist;
@@ -91,6 +95,7 @@ static int virtio_fs_add_dev(struct virtio_dev *dev)
 
 	vfsdev->vdev = dev;
 	ukarch_spin_init(&vfsdev->lock);
+	uk_waitq_init(&vfsdev->desc_waitq);
 	/* Read in filesystem tag from device config space */
 	r = virtio_config_get(dev, __offsetof(struct virtio_fs_config, tag),
 			      vfsdev->tag, sizeof(vfsdev->tag), 1);
@@ -155,6 +160,8 @@ int virtiofs_recv(struct virtqueue *vq, void *priv)
 		uk_thread_wake_isr(cookie->thread);
 	}
 	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	/* Every reply returns descriptors to its queue */
+	uk_waitq_wake_up_isr(&dev->desc_waitq);
 	return 1;
 }
 
@@ -271,6 +278,23 @@ int virtiofs_prep_sglist(struct uk_sglist *sg,
 	return 0;
 }
 
+/* Enqueue a request; returns -ENOSPC if the queue has too few descriptors */
+static
+int virtiofs_enqueue(struct uk_virtiofs_dev *dev, struct virtqueue *vq,
+		     struct virtiofs_thread_cookie *cookie,
+		     struct uk_sglist *sg, __u16 in_segs, __u16 out_segs)
+{
+	unsigned long flags;
+	int r;
+
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	r = virtqueue_buffer_enqueue(vq, cookie, sg, in_segs, out_segs);
+	if (likely(r >= 0))
+		virtqueue_host_notify(vq);
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	return r;
+}
+
 /**
  * Send the request in `sg` on `vq` and wait for the reply.
  *
@@ -286,15 +310,15 @@ __ssz virtiofs_submit(struct uk_virtiofs_dev *dev, struct virtqueue *vq,
 	unsigned long flags;
 	int r;
 
-	ukplat_spin_lock_irqsave(&dev->lock, flags);
-	r = virtqueue_buffer_enqueue(vq, &cookie, sg, in_segs, out_segs);
-	if (unlikely(r < 0)) {
-		ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	/* A request never needs more descriptors than the queue has in total */
+	uk_waitq_wait_event(&dev->desc_waitq,
+			    (r = virtiofs_enqueue(dev, vq, &cookie, sg, in_segs,
+						  out_segs)) != -ENOSPC);
+	if (unlikely(r < 0))
 		return r;
-	}
-	virtqueue_host_notify(vq);
 
 	/* The cookie is in use until the reply has arrived */
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
 	while (!cookie.done) {
 		uk_thread_block(cookie.thread);
 		ukplat_spin_unlock_irqrestore(&dev->lock, flags);
