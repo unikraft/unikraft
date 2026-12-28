@@ -119,7 +119,7 @@ void *memmove_isr(void *dst, const void *src, __sz len)
 		d += len;
 
 		for (; len > 0; --len)
-			*(d--) = *(s--);
+			*(--d) = *(--s);
 	}
 
 	return dst;
