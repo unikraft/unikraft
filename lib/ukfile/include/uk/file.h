@@ -563,6 +563,15 @@ uk_pollevent uk_file_poll_until(const struct uk_file *f, uk_pollevent req,
 }
 
 static inline
+uk_pollevent uk_file_poll_interruptible_until(const struct uk_file *f,
+					      uk_pollevent req,
+					      __nsec deadline)
+{
+	return uk_pollq_poll_interruptible_until(&f->state->pollq, req,
+						 deadline, f);
+}
+
+static inline
 uk_pollevent uk_file_poll(const struct uk_file *f, uk_pollevent req)
 {
 	return uk_file_poll_until(f, req, 0);
