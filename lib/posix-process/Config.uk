@@ -13,7 +13,12 @@ if LIBPOSIX_PROCESS_MULTITHREADING
 config LIBPOSIX_PROCESS_MAX_PID
 	int "Largest TID"
 	range 1 32767
-	default 31
+	default 1023
+
+config LIBPOSIX_PROCESS_MAX_TID_TEST
+	bool "Test allocation of more than 31 thread IDs"
+	depends on LIBPOSIX_PROCESS_MAX_PID > 40
+	select LIBUKTEST
 
 menuconfig LIBPOSIX_PROCESS_BRK
 	bool "brk() system call and sbrk() libc function"
