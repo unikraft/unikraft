@@ -132,20 +132,19 @@ struct virtiofs_thread_cookie {
 	__u32 rlen;
 };
 
-/* Called when a reply is received; dequeue and wake the target thread */
+/* Called when replies are received; dequeue all and wake the target threads */
 static
 int virtiofs_recv(struct virtqueue *vq, void *priv __unused)
 {
 	struct virtiofs_thread_cookie *cookie;
 	__u32 len;
-	int r;
 
-	r = virtqueue_buffer_dequeue(vq, (void **)&cookie, &len);
-	if (unlikely(r < 0))
-		return r;
-	cookie->rlen = len;
-	uk_thread_wake(cookie->thread);
-	return 0;
+	/* The device may send one interrupt for several replies */
+	while (virtqueue_buffer_dequeue(vq, (void **)&cookie, &len) >= 0) {
+		cookie->rlen = len;
+		uk_thread_wake(cookie->thread);
+	}
+	return 1;
 }
 
 static
