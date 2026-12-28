@@ -44,6 +44,7 @@
 int fdrop(struct vfscore_file *fp)
 {
 	int prev;
+	int rc;
 
 	UK_ASSERT(fp);
 	UK_ASSERT(fp->f_count > 0);
@@ -60,11 +61,14 @@ int fdrop(struct vfscore_file *fp)
 		 * we free the file even in case of an error
 		 * so release the dentry too
 		 */
-		if (vfs_close(fp) != 0)
+		rc = vfs_close(fp);
+		if (unlikely(rc != 0))
 			drele(fp->f_dentry);
 
 		free(fp);
 
+		if (unlikely(rc != 0))
+			return rc > 0 ? -rc : rc;
 		return 1;
 	}
 

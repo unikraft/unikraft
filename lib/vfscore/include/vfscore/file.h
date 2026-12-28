@@ -70,7 +70,10 @@ struct vfscore_file *vfscore_get_file(int fd);
 void vfscore_put_file(struct vfscore_file *file);
 
 /*
- * File descriptors reference count
+ * File descriptors reference count.
+ * fdrop() returns 0 if references remain, 1 if the last reference was dropped
+ * and closed cleanly, or a negative errno if closing the file failed (the file
+ * is still freed).
  */
 void fhold(struct vfscore_file* fp);
 int fdrop(struct vfscore_file* fp);
