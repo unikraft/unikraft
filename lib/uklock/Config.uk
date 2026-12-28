@@ -40,6 +40,12 @@ if LIBUKLOCK
 			Disabling this can potentially improve the performance
 			of mutex if they are no used in an SMP environment.
 
+	config LIBUKLOCK_MUTEX_OWNER_TEST
+		bool "Test mutex owner snapshots"
+		depends on LIBUKLOCK_MUTEX
+		select LIBUKLOCK_SEMAPHORE
+		select LIBUKTEST
+
 	config LIBUKLOCK_MUTEX_METRICS
 		bool "Metrics for mutex objects"
 		default n

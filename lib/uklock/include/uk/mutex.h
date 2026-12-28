@@ -211,6 +211,20 @@ static inline int uk_mutex_trylock(struct uk_mutex *m)
 	return _uk_mutex_trylock_wait(m, tid, v);
 }
 
+/**
+ * Take a snapshot of the mutex owner. An unlocked mutex returns NULL.
+ *
+ * The result is only for identity comparisons. The owner may have changed
+ * or exited by the time the result is used. Do not dereference the pointer.
+ */
+static inline const struct uk_thread *
+uk_mutex_owner_snapshot(struct uk_mutex *m)
+{
+	__uptr owner = __atomic_load_n(&m->lock, __ATOMIC_RELAXED);
+
+	return (const struct uk_thread *)(owner & ~_UK_MUTEX_STATE_MASK);
+}
+
 static inline int uk_mutex_is_locked(struct uk_mutex *m)
 {
 	__uptr tid;
