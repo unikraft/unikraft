@@ -8,6 +8,11 @@ config LIBUKFILE
 
 if LIBUKFILE
 
+config LIBUKFILE_TEST
+	bool "Enable unit tests"
+	select LIBUKFILE_FINALIZERS
+	select LIBUKTEST
+
 # Hidden, selected by core components when required
 config LIBUKFILE_CHAINUPDATE
 	bool

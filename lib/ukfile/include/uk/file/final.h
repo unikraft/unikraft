@@ -58,9 +58,9 @@ int uk_file_finref_try_acquire(struct uk_file_finref *r)
 }
 
 static inline
-int uk_file_finref_release(struct uk_file_finref *r)
+int uk_file_finref_downgrade(struct uk_file_finref *r)
 {
-	return uk_swrefcount_release(&r->cnt);
+	return uk_swrefcount_downgrade(&r->cnt);
 }
 
 static inline

@@ -95,6 +95,21 @@ int uk_swrefcount_try_acquire(struct uk_swrefcount *sw)
 }
 
 /**
+ * Turn a strong reference on `sw` into a weak one.
+ *
+ * The caller has to release the remaining weak reference.
+ *
+ * @return
+ *   0 if there are more strong references left, or UK_SWREFCOUNT_LAST_STRONG
+ *   if not.
+ */
+static inline
+int uk_swrefcount_downgrade(struct uk_swrefcount *sw)
+{
+	return uk_refcount_release(&sw->strong) ? UK_SWREFCOUNT_LAST_STRONG : 0;
+}
+
+/**
  * Release a strong reference on `sw` and return whether it was the last.
  *
  * @return
