@@ -1068,16 +1068,38 @@ void uk_thread_block(struct uk_thread *thread)
 	uk_thread_block_until(thread, (__nsec) 0);
 }
 
-void uk_thread_wake(struct uk_thread *thread)
+static bool thread_wake(struct uk_thread *thread, bool only_waiting)
 {
 	unsigned long flags;
+	bool woken = false;
 
 	flags = uk_lcpu_save_irqf();
+	if (only_waiting &&
+	    (!thread->sched || uk_thread_is_exited(thread) ||
+	     uk_thread_is_runnable(thread) ||
+	     (thread->wakeup_time &&
+	      thread->wakeup_time <= (__snsec)ukplat_monotonic_clock())))
+		goto out;
+
 	if (!uk_thread_is_runnable(thread)) {
 		uk_thread_set_runnable(thread);
-		if (thread->sched)
+		if (thread->sched) {
 			uk_sched_thread_woken(thread);
+			woken = true;
+		}
 	}
 	thread->wakeup_time = 0LL;
+out:
 	uk_lcpu_restore_irqf(flags);
+	return woken;
+}
+
+void uk_thread_wake(struct uk_thread *thread)
+{
+	(void)thread_wake(thread, false);
+}
+
+bool uk_thread_wake_if_waiting(struct uk_thread *thread)
+{
+	return thread_wake(thread, true);
 }

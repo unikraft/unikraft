@@ -671,6 +671,9 @@ void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);
 void uk_thread_wake(struct uk_thread *thread);
 
+/* Return true if a blocked thread was woken before its deadline. */
+bool uk_thread_wake_if_waiting(struct uk_thread *thread);
+
 /**
  * Set the wakeup timer state for thread `t`.
  *

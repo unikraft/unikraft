@@ -65,7 +65,8 @@ typedef uk_pollevent (*uk_poll_func)(const struct uk_file *f,
 
 enum uk_poll_chain_type {
 	UK_POLL_CHAINTYPE_UPDATE,
-	UK_POLL_CHAINTYPE_CALLBACK
+	UK_POLL_CHAINTYPE_CALLBACK,
+	UK_POLL_CHAINTYPE_CALLBACK_EXCLUSIVE
 };
 
 enum uk_poll_chain_op {
@@ -86,13 +87,19 @@ typedef void (*uk_poll_chain_callback_fn)(uk_pollevent ev,
 					  enum uk_poll_chain_op op,
 					  struct uk_poll_chain *tick);
 
+/* Record a matching event and report whether it woke a blocked waiter. */
+typedef bool (*uk_poll_chain_exclusive_fn)(uk_pollevent ev,
+					   struct uk_poll_chain *tick);
+
 /**
  * Ticket for registering on the update chaining list.
  *
  * If newly modified events overlap with those in `mask`, perform a chain update
  * of these overlapping bits according to `type`:
  *   - UK_POLL_CHAINTYPE_UPDATE: propagate events to `queue`.
- *   - UK_POLL_CHAINTYPE_CALLBACK: call `callback`
+ *   - UK_POLL_CHAINTYPE_CALLBACK: call `callback`.
+ *   - UK_POLL_CHAINTYPE_CALLBACK_EXCLUSIVE: call matching callbacks on set
+ *     until one wakes a blocked waiter, then rotate it to the end.
  */
 struct uk_poll_chain {
 	UK_STAILQ_ENTRY(struct uk_poll_chain) list_entry;
@@ -101,7 +108,10 @@ struct uk_poll_chain {
 	union {
 		struct uk_pollq *queue; /* Where to propagate updates */
 		struct {
-			uk_poll_chain_callback_fn callback;
+			union {
+				uk_poll_chain_callback_fn callback;
+				uk_poll_chain_exclusive_fn exclusive;
+			};
 			void *arg;
 		};
 	};
@@ -481,6 +491,9 @@ out:
  *   The previous event set.
  */
 uk_pollevent uk_pollq_set_n(struct uk_pollq *q, uk_pollevent set, int one);
+
+/* Set events and report whether this woke a blocked direct waiter. */
+bool uk_pollq_set_wake(struct uk_pollq *q, uk_pollevent set, int one);
 
 /**
  * Update events, clearing those in `clr`.
