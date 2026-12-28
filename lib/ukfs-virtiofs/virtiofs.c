@@ -1348,11 +1348,39 @@ struct viofs_node *virtiofs_live_fs_create(struct viofs_node *n,
 	}
 }
 
+/* Requests that remove or rename a directory entry only contain its name, but
+ * the device may refuse them if it does not know the inode, which is the case
+ * if no node refers to it. Hold a lookup reference for the time of the request.
+ */
+static
+int virtiofs_name_acquire(struct viofs_node *dir, const char *name, size_t len,
+			  uint64_t *inode)
+{
+	struct fuse_entry_out out;
+	const union virtiofs_fuse_entry_outp op = { .full = &out };
+	int r;
+
+	r = virtiofs_fuse_lookup(&dir->dev->fdev, dir->inode, name, len,
+				 op, NULL);
+	UK_ASSERT(r <= 0);
+	if (unlikely(r))
+		return r;
+	*inode = out.nodeid;
+	return 0;
+}
+
+static
+void virtiofs_name_release(struct viofs_node *dir, uint64_t inode)
+{
+	virtiofs_fuse_forget(&dir->dev->fdev, inode, 1);
+}
+
 static
 int virtiofs_live_fs_unlink(struct viofs_node *n,
 			    const char *name, size_t len, unsigned int flags,
 			    unsigned long mntflags __unused)
 {
+	uint64_t inode;
 	int r;
 
 	/* Refuse to operate on '.' and '..' */
@@ -1360,16 +1388,23 @@ int virtiofs_live_fs_unlink(struct viofs_node *n,
 		     uk_fs_path_isdotdot(name, len)))
 		return -EINVAL;
 
+	r = virtiofs_name_acquire(n, name, len, &inode);
+	if (unlikely(r))
+		return r;
+
 	/* Mux between unlink & rmdir based on flags */
-	if (flags & UKFS_UNLINK_DIR)
-		return virtiofs_fuse_rmdir(&n->dev->fdev, n->inode, name, len);
-	else if (flags & UKFS_UNLINK_NODIR)
-		return virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
-	/* ... or try both */
-	r = virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
-	if (r == -EISDIR)
-		r = virtiofs_fuse_rmdir(&n->dev->fdev, n->inode,
-					name, len);
+	if (flags & UKFS_UNLINK_DIR) {
+		r = virtiofs_fuse_rmdir(&n->dev->fdev, n->inode, name, len);
+	} else if (flags & UKFS_UNLINK_NODIR) {
+		r = virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
+	} else {
+		/* ... or try both */
+		r = virtiofs_fuse_unlink(&n->dev->fdev, n->inode, name, len);
+		if (r == -EISDIR)
+			r = virtiofs_fuse_rmdir(&n->dev->fdev, n->inode,
+						name, len);
+	}
+	virtiofs_name_release(n, inode);
 	return r;
 }
 
@@ -1380,15 +1415,24 @@ int virtiofs_live_fs_rename(struct viofs_node *n,
 			    const char *dname, size_t dlen,
 			    unsigned int flags, unsigned long mntflags __unused)
 {
+	uint64_t inode;
+	int r;
+
+	r = virtiofs_name_acquire(n, name, nlen, &inode);
+	if (unlikely(r))
+		return r;
+
 	/* rename2 is not supported by all devices; use it only when required */
 	if (flags)
-		return virtiofs_fuse_rename2(&n->dev->fdev,
-					     n->inode, name, nlen,
-					     dest->inode, dname, dlen, flags);
+		r = virtiofs_fuse_rename2(&n->dev->fdev,
+					  n->inode, name, nlen,
+					  dest->inode, dname, dlen, flags);
 	else
-		return virtiofs_fuse_rename(&n->dev->fdev,
-					    n->inode, name, nlen,
-					    dest->inode, dname, dlen);
+		r = virtiofs_fuse_rename(&n->dev->fdev,
+					 n->inode, name, nlen,
+					 dest->inode, dname, dlen);
+	virtiofs_name_release(n, inode);
+	return r;
 }
 
 static
