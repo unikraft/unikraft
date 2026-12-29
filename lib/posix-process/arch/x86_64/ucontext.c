@@ -8,8 +8,17 @@
 #include <signal.h>
 
 #include <uk/arch/ctx.h>
+#include <uk/arch/x86_64.h>
 #include <uk/lcpu.h>
 #include <uk/syscall.h>
+
+#define SIGNAL_RFLAGS_MASK	(UK_ARCH_X86_64_RFLAGS_CF | \
+				 UK_ARCH_X86_64_RFLAGS_PF | \
+				 UK_ARCH_X86_64_RFLAGS_AF | \
+				 UK_ARCH_X86_64_RFLAGS_ZF | \
+				 UK_ARCH_X86_64_RFLAGS_SF | \
+				 UK_ARCH_X86_64_RFLAGS_DF | \
+				 UK_ARCH_X86_64_RFLAGS_OF)
 
 void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 				       ucontext_t *ucontext)
@@ -52,12 +61,17 @@ void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 	ucontext->uc_mcontext.gregs[REG_RIP] = uk_lcpu_regs_get(execenv->regs,
 								RIP);
 
+	ucontext->uc_mcontext.gregs[REG_EFL] =
+		uk_lcpu_regs_get(execenv->regs, RFLAGS);
+
 	/* TODO Populate the rest of the context */
 }
 
 void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 				       struct ukarch_execenv *execenv)
 {
+	__u64 rflags;
+
 	UK_ASSERT(ucontext);
 	UK_ASSERT(execenv);
 
@@ -95,6 +109,11 @@ void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 			 ucontext->uc_mcontext.gregs[REG_RSP]);
 	uk_lcpu_regs_set(execenv->regs, RIP,
 			 ucontext->uc_mcontext.gregs[REG_RIP]);
+
+	/* Preserve interrupt and other kernel-controlled state. */
+	rflags = uk_lcpu_regs_get(execenv->regs, RFLAGS) & ~SIGNAL_RFLAGS_MASK;
+	rflags |= ucontext->uc_mcontext.gregs[REG_EFL] & SIGNAL_RFLAGS_MASK;
+	uk_lcpu_regs_set(execenv->regs, RFLAGS, rflags);
 
 	/* TODO Populate the rest of the context */
 }

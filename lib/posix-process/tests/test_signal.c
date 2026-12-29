@@ -9,6 +9,11 @@
 #include <time.h>
 
 #include <uk/arch/ctx.h>
+#if CONFIG_ARCH_X86_64
+#include <uk/arch/x86_64.h>
+#elif CONFIG_ARCH_ARM_64
+#include <uk/arch/arm64.h>
+#endif
 #include <uk/errptr.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
@@ -289,6 +294,37 @@ UK_TESTCASE(posix_process_signal, altstack_is_thread_local)
 	UK_TEST_EXPECT_ZERO(signal_altstack_call(NULL, &actual, nested_sp));
 	UK_TEST_EXPECT((unsigned int)actual.ss_flags == SS_AUTODISARM);
 	UK_TEST_EXPECT_ZERO(signal_altstack_call(&previous, NULL, 0));
+}
+
+UK_TESTCASE(posix_process_signal, user_context_preserves_control_registers)
+{
+	struct ukarch_execenv interrupted = { 0 };
+	struct ukarch_execenv resumed = { 0 };
+	ucontext_t context = { 0 };
+
+	uk_lcpu_regs_set(interrupted.regs, SP, 0x1000);
+	uk_lcpu_regs_set(interrupted.regs, PC, 0x2000);
+#if CONFIG_ARCH_X86_64
+	uk_lcpu_regs_set(interrupted.regs, RFLAGS, UK_ARCH_X86_64_RFLAGS_CF);
+	uk_lcpu_regs_set(resumed.regs, RFLAGS, UK_ARCH_X86_64_RFLAGS_IF);
+#elif CONFIG_ARCH_ARM_64
+	uk_lcpu_regs_set(interrupted.regs, LR, 0x3000);
+	uk_lcpu_regs_set(interrupted.regs, SPSR_EL1, 1UL << 31);
+	uk_lcpu_regs_set(resumed.regs, SPSR_EL1, UK_ARCH_ARM64_SPSR_EL1_I);
+#endif
+	pprocess_signal_arch_set_ucontext(&interrupted, &context);
+	pprocess_signal_arch_get_ucontext(&context, &resumed);
+	UK_TEST_EXPECT_SNUM_EQ(uk_lcpu_regs_get(resumed.regs, SP), 0x1000);
+	UK_TEST_EXPECT_SNUM_EQ(uk_lcpu_regs_get(resumed.regs, PC), 0x2000);
+#if CONFIG_ARCH_X86_64
+	UK_TEST_EXPECT_SNUM_EQ(uk_lcpu_regs_get(resumed.regs, RFLAGS),
+			       UK_ARCH_X86_64_RFLAGS_IF |
+			       UK_ARCH_X86_64_RFLAGS_CF);
+#elif CONFIG_ARCH_ARM_64
+	UK_TEST_EXPECT_SNUM_EQ(uk_lcpu_regs_get(resumed.regs, LR), 0x3000);
+	UK_TEST_EXPECT_SNUM_EQ(uk_lcpu_regs_get(resumed.regs, SPSR_EL1),
+			       UK_ARCH_ARM64_SPSR_EL1_I | (1UL << 31));
+#endif
 }
 
 UK_TESTCASE(posix_process_signal, sigaction_mask)
