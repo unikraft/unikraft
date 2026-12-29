@@ -166,7 +166,8 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
  * default disposition.
  */
 static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
-		       struct ukarch_execenv *execenv)
+		       struct ukarch_execenv *execenv,
+		       struct uk_syscall_exit_ctx *exit_ctx)
 {
 	struct posix_process *pproc;
 	struct kern_sigaction ks;
@@ -217,7 +218,8 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 	if (!(ks.ks_flags & SA_NODEFER))
 		SET_MASKED(pthread, signum);
 
-	/* Execute handler */
+	/* Resolve restart before exposing the context to user code. */
+	uk_syscall_exit_resolve_restart(exit_ctx, ks.ks_flags & SA_RESTART);
 	handle_self(sig, &ks, execenv);
 
 	/* Restore original mask */
@@ -226,8 +228,9 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 /* Deliver unmasked signals pending for this process. */
 static int deliver_pending_proc(struct posix_process *proc,
-				struct ukarch_execenv *execenv)
+				struct uk_syscall_exit_ctx *exit_ctx)
 {
+	struct ukarch_execenv *execenv = exit_ctx->execenv;
 #if !CONFIG_HAVE_SMP
 	struct posix_thread *thread, *threadn;
 	bool handled;
@@ -251,7 +254,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 			continue;
 
 		while ((sig = pprocess_signal_dequeue(proc, NULL, signum))) {
-			do_deliver(this_thread, sig, execenv);
+			do_deliver(this_thread, sig, execenv, exit_ctx);
 			uk_signal_free(sig);
 			handled_cnt++;
 		}
@@ -279,7 +282,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
-				do_deliver(thread, sig, execenv);
+				do_deliver(thread, sig, execenv, exit_ctx);
 				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
@@ -294,7 +297,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
-				do_deliver(this_thread, sig, execenv);
+				do_deliver(this_thread, sig, execenv, exit_ctx);
 				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
@@ -307,8 +310,9 @@ static int deliver_pending_proc(struct posix_process *proc,
 }
 
 static int deliver_pending_thread(struct posix_thread *thread,
-				  struct ukarch_execenv *execenv)
+				  struct uk_syscall_exit_ctx *exit_ctx)
 {
+	struct ukarch_execenv *execenv = exit_ctx->execenv;
 	struct posix_process *proc;
 	struct uk_signal *sig;
 	int handled = 0;
@@ -332,7 +336,7 @@ static int deliver_pending_thread(struct posix_thread *thread,
 			continue;
 
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum))) {
-			do_deliver(thread, sig, execenv);
+			do_deliver(thread, sig, execenv, exit_ctx);
 			uk_signal_free(sig);
 			handled++;
 		}
@@ -396,8 +400,8 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	 * a handler was running are delivered as well.
 	 */
 	do {
-		deliver_pending_thread(pthread, execenv);
-		deliver_pending_proc(pproc, execenv);
+		deliver_pending_thread(pthread, exit_ctx);
+		deliver_pending_proc(pproc, exit_ctx);
 
 		if (restore_mask)
 			pthread->signal->mask = saved_mask;
@@ -457,7 +461,7 @@ void sys_error_handler(struct ukarch_execenv *ee __unused, long arg)
 	set_siginfo_kill(error->signum, &sig.siginfo);
 
 	/* Execute standard delivery path */
-	do_deliver(pthread, &sig, ee);
+	do_deliver(pthread, &sig, ee, NULL);
 
 	return;
 
