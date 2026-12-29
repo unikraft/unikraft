@@ -51,7 +51,7 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigtimedwait,
 			       uk_time_spec_positive(timeout))))
 			return -EINVAL;
 		uk_semaphore_down_to(&pthread->signal->pending_semaphore,
-				     uk_time_spec_to_nsec(timeout));
+				     uk_time_spec_to_nsec_sat(timeout));
 	} else {
 		uk_semaphore_down(&pthread->signal->pending_semaphore);
 	}
@@ -78,12 +78,12 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigtimedwait,
 	int rc;
 
 	if (timeout) {
+		const __nsec now = ukplat_monotonic_clock();
+
 		if (unlikely(!(uk_time_spec_canonical(timeout) &&
 			       uk_time_spec_positive(timeout))))
 			return -EINVAL;
-		timeout_ns = ukplat_monotonic_clock() +
-			ukarch_time_sec_to_nsec(timeout->tv_sec) +
-			timeout->tv_nsec;
+		timeout_ns = uk_time_spec_deadline_sat(timeout, now);
 		uk_thread_block_until(current, (__snsec)timeout_ns);
 		uk_sched_yield();
 		rc = -EAGAIN;
