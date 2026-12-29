@@ -4,8 +4,14 @@
  * You may not use this file except in compliance with the License.
  */
 
+#include <errno.h>
+#include <stdbool.h>
+
+#include <uk/arch.h>
 #include <uk/arch/time.h>
+#include <uk/atomic.h>
 #include <uk/essentials.h>
+#include <uk/plat/config.h>
 #include <uk/sched.h>
 #include <uk/test.h>
 #include <uk/thread.h>
@@ -105,5 +111,119 @@ UK_TESTCASE(uksched, test_exit_blocking)
 	UK_TEST_EXPECT_SNUM_EQ(term_finished, 1);
 	UK_TEST_EXPECT_SNUM_EQ(gc_calls, 1);
 }
+
+#if CONFIG_HAVE_SMP
+static unsigned int check_calls;
+
+static bool check_deny(struct uk_thread *thread __unused)
+{
+	check_calls++;
+	return false;
+}
+
+static bool check_allow(struct uk_thread *thread __unused)
+{
+	check_calls++;
+	return true;
+}
+
+struct spin_test {
+	bool spinning;
+	bool stop;
+};
+
+/* Runs without a scheduling point until it is told to sleep */
+static __noreturn void test_spin_fn(void *argp)
+{
+	struct spin_test *test = argp;
+
+	uk_store_n(&test->spinning, true);
+	while (!uk_load_n(&test->stop))
+		uk_arch_spinwait();
+	for (;;)
+		uk_sched_thread_sleep(TEST_BLOCK_TIME);
+}
+
+/* Only a thread that is not running can be terminated on a condition */
+UK_TESTCASE(uksched, test_terminate_if)
+{
+	struct uk_thread *thread;
+	unsigned int rounds;
+
+	check_calls = 0;
+	UK_TEST_EXPECT_SNUM_EQ(uk_sched_thread_terminate_if(uk_thread_current(),
+							    check_allow),
+			       -EBUSY);
+	UK_TEST_EXPECT_SNUM_EQ(check_calls, 0);
+
+	thread = test_thread_start(test_loop_fn);
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		return;
+
+	UK_TEST_EXPECT_SNUM_EQ(uk_sched_thread_terminate_if(thread, check_deny),
+			       -EPERM);
+	UK_TEST_EXPECT_SNUM_EQ(check_calls, 1);
+	UK_TEST_EXPECT_SNUM_EQ(term_started, 0);
+	uk_sched_yield();
+	rounds = loop_rounds;
+	UK_TEST_EXPECT_SNUM_GT(rounds, 0);
+
+	UK_TEST_EXPECT_SNUM_EQ(uk_sched_thread_terminate_if(thread,
+							    check_allow), 0);
+	test_thread = NULL;
+	UK_TEST_EXPECT_SNUM_EQ(check_calls, 2);
+	UK_TEST_EXPECT_SNUM_EQ(term_finished, 1);
+	uk_sched_yield();
+	UK_TEST_EXPECT_SNUM_EQ(loop_rounds, rounds);
+}
+
+UK_TESTCASE(uksched, test_terminate_if_remote)
+{
+	struct uk_sched *sched = NULL;
+	struct spin_test test = { 0 };
+	struct uk_thread *thread;
+	int rc, i;
+
+	for (__u64 cpu = 0; cpu < CONFIG_UKPLAT_CPU_MAXCOUNT; cpu++) {
+		sched = uk_sched_get_cpu(cpu);
+		if (sched && sched != uk_sched_current())
+			break;
+		sched = NULL;
+	}
+	if (!sched) {
+		UK_TEST_EXPECT_SNUM_EQ(uk_sched_started_count(), 1);
+		return;
+	}
+
+	term_started = 0;
+	term_finished = 0;
+	check_calls = 0;
+	thread = uk_sched_thread_create(sched, test_spin_fn, &test,
+					"uksched-test");
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		return;
+	test_thread = thread;
+
+	while (!uk_load_n(&test.spinning))
+		uk_sched_thread_sleep(TEST_BLOCK_TIME);
+	rc = uk_sched_thread_terminate_if(thread, check_allow);
+	UK_TEST_EXPECT_SNUM_EQ(rc, -EBUSY);
+	UK_TEST_EXPECT_SNUM_EQ(check_calls, 0);
+
+	uk_store_n(&test.stop, true);
+	for (i = 0; rc == -EBUSY && i < TEST_MAX_ROUNDS; i++) {
+		uk_sched_thread_sleep(TEST_BLOCK_TIME);
+		rc = uk_sched_thread_terminate_if(thread, check_allow);
+	}
+	UK_TEST_EXPECT_SNUM_EQ(rc, 0);
+	UK_TEST_EXPECT_SNUM_EQ(check_calls, 1);
+	for (i = 0; !uk_load_n(&term_finished) && i < TEST_MAX_ROUNDS; i++)
+		uk_sched_thread_sleep(TEST_BLOCK_TIME);
+	test_thread = NULL;
+	UK_TEST_EXPECT_SNUM_EQ(term_finished, 1);
+}
+#endif /* CONFIG_HAVE_SMP */
 
 uk_testsuite_register(uksched, NULL);

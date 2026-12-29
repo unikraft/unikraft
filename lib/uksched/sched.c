@@ -520,8 +520,10 @@ static void __noreturn sched_thread_leave_aux(__u64 arg)
 }
 #endif /* UK_THREAD_HAS_LEAVE_FN */
 
-static void sched_thread_terminate(struct uk_thread *thread,
-				   bool sync __maybe_unused)
+static int sched_thread_terminate(struct uk_thread *thread,
+				  bool sync __maybe_unused,
+				  uk_thread_check_t may_terminate
+				  __maybe_unused)
 {
 	struct uk_sched *sched;
 #if UK_SCHED_HAS_REAPER
@@ -534,7 +536,7 @@ static void sched_thread_terminate(struct uk_thread *thread,
 	sched = _uk_thread_lock_sched(thread);
 	if (unlikely(!sched)) {
 		uk_lcpu_restore_irqf(flags);
-		return;
+		return 0;
 	}
 	if (thread->flags & (UK_THREADF_EXITED | UK_THREADF_EXITING |
 			     UK_THREADF_KILL_PENDING)) {
@@ -547,7 +549,20 @@ static void sched_thread_terminate(struct uk_thread *thread,
 			sched->yield(sched);
 			UK_CRASH("Resumed a terminating thread %p\n", thread);
 		}
-		return;
+		return 0;
+	}
+	if (may_terminate) {
+		int rc = 0;
+
+		if (thread == sched->curr_thread)
+			rc = -EBUSY;
+		else if (!may_terminate(thread))
+			rc = -EPERM;
+		if (rc) {
+			ukarch_spin_unlock(&sched->lock);
+			uk_lcpu_restore_irqf(flags);
+			return rc;
+		}
 	}
 	if (sched != uk_sched_current()) {
 		struct uk_sched_exit_wait wait = { 0 };
@@ -570,7 +585,7 @@ static void sched_thread_terminate(struct uk_thread *thread,
 				uk_sched_yield();
 			_uk_sched_cancel_exit_wait(uk_thread_current());
 		}
-		return;
+		return 0;
 	}
 	thread->flags |= UK_THREADF_EXITING;
 	ukarch_spin_unlock(&sched->lock);
@@ -626,21 +641,32 @@ static void sched_thread_terminate(struct uk_thread *thread,
 				     thread_list);
 		uk_sched_unlock_irqrestore(sched, flags);
 		uk_waitq_wake_up(&sched->exit_waitq);
-		return;
+		return 0;
 	}
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	uk_thread_release(thread);
+	return 0;
 }
 
 void uk_sched_thread_terminate(struct uk_thread *thread)
 {
-	sched_thread_terminate(thread, false);
+	sched_thread_terminate(thread, false, NULL);
 }
 
 void uk_sched_thread_terminate_sync(struct uk_thread *thread)
 {
-	sched_thread_terminate(thread, true);
+	sched_thread_terminate(thread, true, NULL);
 }
+
+#if CONFIG_HAVE_SMP
+int uk_sched_thread_terminate_if(struct uk_thread *thread,
+				 uk_thread_check_t may_terminate)
+{
+	UK_ASSERT(may_terminate);
+
+	return sched_thread_terminate(thread, false, may_terminate);
+}
+#endif /* CONFIG_HAVE_SMP */
 
 /* This function has the __noreturn attribute set */
 void uk_sched_thread_exit2(uk_thread_gc_t gc_fn, void *gc_argp)

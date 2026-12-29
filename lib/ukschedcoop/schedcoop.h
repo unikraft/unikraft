@@ -15,9 +15,6 @@
 
 struct schedcoop {
 	struct uk_sched sched;
-#if CONFIG_HAVE_SMP
-	struct uk_thread *curr_thread;
-#endif
 	struct uk_thread_list run_queue;
 	struct uk_thread_list sleep_queue;
 
@@ -84,7 +81,8 @@ static inline void schedcoop_wake(struct schedcoop *c, struct uk_thread *t)
 {
 #if CONFIG_HAVE_SMP
 	schedcoop_sleepq_remove(c, t);
-	if (t != c->curr_thread && t != &c->idle && uk_thread_is_runnable(t))
+	if (t != c->sched.curr_thread && t != &c->idle &&
+	    uk_thread_is_runnable(t))
 		schedcoop_runq_add(c, t);
 #else /* !CONFIG_HAVE_SMP */
 	if (t->wakeup_time > 0)

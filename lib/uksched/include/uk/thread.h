@@ -53,6 +53,7 @@ struct uk_sched_exit_wait;
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
+typedef bool (*uk_thread_check_t)(struct uk_thread *);
 
 /* Exiting threads can run a function after their last use of the stack */
 #define UK_THREAD_HAS_LEAVE_FN						\

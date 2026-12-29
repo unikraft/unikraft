@@ -105,6 +105,7 @@ struct uk_sched {
 #if CONFIG_HAVE_SMP
 	__spinlock lock;
 	__u64 lcpu_idx;
+	struct uk_thread *curr_thread; /**< running thread, set under lock */
 #endif
 #if UK_SCHED_HAS_REAPER
 	struct uk_waitq exit_waitq;
@@ -311,6 +312,23 @@ void uk_sched_thread_terminate(struct uk_thread *thread);
  * it must have interrupts enabled and hold no locks needed by the callbacks.
  */
 void uk_sched_thread_terminate_sync(struct uk_thread *thread);
+
+#if CONFIG_HAVE_SMP
+/**
+ * Terminate a thread unless it is running or in use.
+ *
+ * The thread cannot start to run between the check and the termination.
+ *
+ * @param thread The thread to terminate
+ * @param may_terminate Called if the thread is not running, with interrupts
+ *   disabled and the scheduler of the thread locked. The thread is only
+ *   terminated if it returns true.
+ * @return 0 if the thread is terminated, also by somebody else, -EBUSY if it is
+ *   running, -EPERM if `may_terminate` returned false
+ */
+int uk_sched_thread_terminate_if(struct uk_thread *thread,
+				 uk_thread_check_t may_terminate);
+#endif /* CONFIG_HAVE_SMP */
 
 #ifdef __cplusplus
 }

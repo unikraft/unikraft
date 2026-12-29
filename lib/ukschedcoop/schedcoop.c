@@ -56,7 +56,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 	prev = uk_thread_current();
 	uk_sched_lock_irqsave(s, flags);
 #if CONFIG_HAVE_SMP
-	UK_ASSERT(c->curr_thread == prev);
+	UK_ASSERT(s->curr_thread == prev);
 #endif
 
 #if 0 //TODO
@@ -124,7 +124,7 @@ static void schedcoop_schedule(struct uk_sched *s)
 	}
 
 #if CONFIG_HAVE_SMP
-	c->curr_thread = next;
+	s->curr_thread = next;
 #else /* !CONFIG_HAVE_SMP */
 	if (next != prev) {
 		/*
@@ -324,7 +324,7 @@ static int schedcoop_start(struct uk_sched *s,
 	UK_ASSERT(uk_thread_current() == main_thread);
 
 #if CONFIG_HAVE_SMP
-	c->curr_thread = main_thread;
+	s->curr_thread = main_thread;
 #endif
 
 	/* Since we are now starting to schedule, we save the current timestamp
