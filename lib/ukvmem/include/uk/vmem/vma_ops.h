@@ -36,4 +36,10 @@ int uk_vma_op_set_attr(struct uk_vma *vma, unsigned long attr);
 int uk_vma_op_advise(struct uk_vma *vma, __vaddr_t vaddr, __sz len,
 		     unsigned long advice);
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+int uk_vma_op_cow_fault(struct uk_vma *vma, struct uk_vm_fault *fault);
+int uk_vma_op_cow_unmap(struct uk_vma *vma, __vaddr_t addr, __sz len);
+int uk_vma_op_cow_set_attr(struct uk_vma *vma, unsigned long attr);
+#endif
+
 #endif /* __UK_VMEM_VMA_OPS_H__ */

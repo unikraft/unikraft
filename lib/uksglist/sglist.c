@@ -36,6 +36,8 @@
  */
 
 #include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include <uk/arch/types.h>
 #include <uk/arch/limits.h>
@@ -56,8 +58,6 @@
 static inline int _sglist_append_range(struct uk_sglist *sg,
 			struct uk_sglist_seg **ssp, __paddr_t paddr,
 			size_t len);
-static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
-				size_t len, size_t *donep);
 /**
  * Append a single (paddr, len) to a sglist.  sg is the list and ss is
  * the current segment in the list.  If we run out of segments then
@@ -84,12 +84,45 @@ static inline int _sglist_append_range(struct uk_sglist *sg,
 	return 0;
 }
 
-/**
- * Worker routine to append a virtual address range (either kernel or
- * user) to a scatter/gather list.
- */
+#ifdef CONFIG_LIBUKVMEM
+static inline int sglist_prefault(__vaddr_t addr, size_t len)
+{
+	__vaddr_t offset = page_off(addr);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *active, *owner;
+
+	if (len > __VADDR_MAX - addr ||
+	    len > __SZ_MAX - offset - (UK_PAGING_PAGE_SIZE - 1))
+		return -EOVERFLOW;
+	active = uk_vas_get_active();
+	owner = uk_vas_get_owner(active, addr);
+	if (unlikely(!owner))
+		return -EINVAL;
+	if (uk_vas_get_owner(active, addr + len - 1) != owner)
+		return -EXDEV;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (owner->cow) {
+		addr = UK_PAGING_PAGE_ALIGN_DOWN(addr);
+		len = UK_PAGING_PAGE_ALIGN_UP(len + offset);
+		return uk_vas_prepare_dma(owner, addr, len);
+	}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	return uk_vma_advise(owner, UK_PAGING_PAGE_ALIGN_DOWN(addr),
+			      UK_PAGING_PAGE_ALIGN_UP(len + offset),
+			      UK_VMA_ADV_WILLNEED, UK_VMA_FLAG_UNINITIALIZED);
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+	return uk_vma_advise(uk_vas_get_active(),
+			      UK_PAGING_PAGE_ALIGN_DOWN(addr),
+			      UK_PAGING_PAGE_ALIGN_UP(len + offset),
+			      UK_VMA_ADV_WILLNEED,
+			      UK_VMA_FLAG_UNINITIALIZED);
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+}
+#endif /* CONFIG_LIBUKVMEM */
+
+/* Append a virtual address range in the active address space. */
 static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
-				size_t len, size_t *donep)
+				     size_t len, bool prepared __maybe_unused)
 {
 	struct uk_sglist_seg *ss;
 	__vaddr_t vaddr, offset;
@@ -97,23 +130,17 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
 	size_t seglen;
 	int error;
 
-	if (donep)
-		*donep = 0;
 	if (len == 0)
 		return 0;
 
 	vaddr = (__vaddr_t)buf;
 	offset = page_off(vaddr);
-
 #ifdef CONFIG_LIBUKVMEM
-	/* Ensure the buffer is backed by physical memory */
-	error = uk_vma_advise(uk_vas_get_active(),
-			      UK_PAGING_PAGE_ALIGN_DOWN(vaddr),
-			      UK_PAGING_PAGE_ALIGN_UP(len + offset),
-			      UK_VMA_ADV_WILLNEED,
-			      UK_VMA_FLAG_UNINITIALIZED);
-	if (unlikely(error))
-		return error;
+	if (!prepared) {
+		error = sglist_prefault(vaddr, len);
+		if (unlikely(error))
+			return error;
+	}
 #endif /* CONFIG_LIBUKVMEM */
 
 	/* Do the first page. It may have an offset. */
@@ -132,8 +159,6 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
 	}
 	vaddr += seglen;
 	len -= seglen;
-	if (donep)
-		*donep += seglen;
 
 	while (len > 0) {
 		seglen = MIN(len, __PAGE_SIZE);
@@ -143,8 +168,6 @@ static inline int _sglist_append_buf(struct uk_sglist *sg, void *buf,
 			return error;
 		vaddr += seglen;
 		len -= seglen;
-		if (donep)
-			*donep += seglen;
 	}
 
 	return 0;
@@ -185,7 +208,7 @@ int uk_sglist_append(struct uk_sglist *sg, void *buf, size_t len)
 		return -EINVAL;
 
 	UK_SGLIST_SAVE(sg, save);
-	error = _sglist_append_buf(sg, buf, len,  NULL);
+	error = _sglist_append_buf(sg, buf, len, false);
 	if (error)
 		UK_SGLIST_RESTORE(sg, save);
 
@@ -322,15 +345,28 @@ struct uk_sglist *uk_sglist_build(struct uk_alloc *a, void *buf,
 	if (len == 0)
 		return NULL;
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (sglist_prefault((__vaddr_t)buf, len))
+		return NULL;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	nsegs = uk_sglist_count(buf, len);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (nsegs <= 0 || nsegs > (int)UINT16_MAX)
+		return NULL;
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	UK_ASSERT(nsegs > 0);
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 
 	sg = uk_sglist_alloc(a, nsegs);
 	if (sg == NULL) {
 		uk_pr_err("Error in allocating the sg list\n");
 		return NULL;
 	}
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (_sglist_append_buf(sg, buf, len, true)) {
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	if (uk_sglist_append(sg, buf, len) != 0) {
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 		uk_pr_err("Error in adding segments to sg list\n");
 		uk_sglist_free(sg, a);
 		return NULL;
