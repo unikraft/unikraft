@@ -65,12 +65,80 @@ struct uk_syscall_ctx {
 	__uptr auxsp;
 };
 
+#define UK_SYSCALL_EXIT_RESTART_MASK					\
+	(UK_SYSCALL_EXIT_CTX_RESTART | UK_SYSCALL_EXIT_CTX_RESTART_ALWAYS)
+
+struct uk_syscall_binary_exit {
+	struct uk_syscall_exit_ctx ctx;
+	__uptr pc;
+	__uptr restart_value;
+};
+
+/* Installed only while running the binary syscall body. */
+static __thread struct uk_syscall_exit_ctx *binary_exit_ctx;
+
+int uk_syscall_mark_regs_restored(struct ukarch_execenv *execenv)
+{
+	struct uk_syscall_exit_ctx *ctx = binary_exit_ctx;
+
+	if (!ctx || ctx->execenv != execenv || ctx->nested_depth != 1)
+		return -EINVAL;
+	ctx->flags |= UK_SYSCALL_EXIT_CTX_REGS_RESTORED |
+		      UK_SYSCALL_EXIT_CTX_FULL_RETURN;
+	return 0;
+}
+
+int uk_syscall_request_restart(bool always)
+{
+	struct uk_syscall_exit_ctx *ctx = binary_exit_ctx;
+
+	if (ctx && ctx->nested_depth == uk_syscall_nested_depth)
+		ctx->flags |= always ? UK_SYSCALL_EXIT_CTX_RESTART_ALWAYS :
+				       UK_SYSCALL_EXIT_CTX_RESTART;
+
+	return -EINTR;
+}
+
+void uk_syscall_exit_resolve_restart(struct uk_syscall_exit_ctx *exit_ctx,
+				     bool restart)
+{
+	struct uk_syscall_binary_exit *binary_exit;
+	struct ukarch_execenv *execenv;
+	__u32 flags;
+	__uptr pc;
+
+	if (!exit_ctx)
+		return;
+	flags = exit_ctx->flags & UK_SYSCALL_EXIT_RESTART_MASK;
+	if (!flags)
+		return;
+
+	/* Only the first caught handler decides. */
+	exit_ctx->flags &= ~UK_SYSCALL_EXIT_RESTART_MASK;
+	if (!restart && !(flags & UK_SYSCALL_EXIT_CTX_RESTART_ALWAYS))
+		return;
+
+	binary_exit = __containerof(exit_ctx, struct uk_syscall_binary_exit,
+				    ctx);
+	execenv = exit_ctx->execenv;
+	pc = binary_exit->pc - __syscall_insn_len;
+	_UK_EXECENV_REGS_SET(execenv, __syscall_rret0,
+			     binary_exit->restart_value);
+	_UK_EXECENV_REGS_SET(execenv, __syscall_rip, pc);
+#if defined __X86_64__
+	/* The saved user PC is also exposed through ucontext. */
+	uk_lcpu_regs_set(execenv->regs, RIP, pc);
+#endif /* __X86_64__ */
+}
+
 void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 {
 	struct uk_syscall_enter_ctx enter_ctx;
-	struct uk_syscall_exit_ctx exit_ctx;
+	struct uk_syscall_binary_exit binary_exit;
+	struct uk_syscall_exit_ctx *outer_exit;
 	struct ukarch_auxspcb *auxspcb;
 	struct ukarch_execenv *execenv;
+	long ret;
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	struct uk_thread *t;
 #endif /* CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS */
@@ -103,18 +171,34 @@ void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 				  UK_SYSCALL_ENTER_CTX_BINARY_SYSCALL);
 	uk_syscall_entertab_run(&enter_ctx);
 
-	_UK_EXECENV_REGS_SET(execenv, __syscall_rret0,
-			     uk_syscall6_do_e(execenv));
-
-	uk_syscall_exit_ctx_init(&exit_ctx,
-				 execenv, uk_syscall_nested_depth,
+	uk_syscall_exit_ctx_init(&binary_exit.ctx, execenv,
+				 uk_syscall_nested_depth,
 				 UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL);
-	uk_syscall_exittab_run(&exit_ctx);
+	binary_exit.pc = _UK_EXECENV_REGS_GET(execenv, __syscall_rip);
+	binary_exit.restart_value =
+		_UK_EXECENV_REGS_GET(execenv, __syscall_rrestart);
+	/* A successful execve() does not return to the end of this function.
+	 * Without an outer system call, the pointer is stale then.
+	 */
+	outer_exit = uk_syscall_nested_depth > 1 ? binary_exit_ctx : NULL;
+	binary_exit_ctx = &binary_exit.ctx;
+	ret = uk_syscall6_do_e(execenv);
+	binary_exit_ctx = outer_exit;
+	if (ret != -EINTR)
+		binary_exit.ctx.flags &= ~UK_SYSCALL_EXIT_RESTART_MASK;
+	if (!(binary_exit.ctx.flags & UK_SYSCALL_EXIT_CTX_REGS_RESTORED))
+		_UK_EXECENV_REGS_SET(execenv, __syscall_rret0, ret);
+
+	uk_syscall_exittab_run(&binary_exit.ctx);
+	/* A signal taken by another thread did not execute a handler here. */
+	uk_syscall_exit_resolve_restart(&binary_exit.ctx, true);
 	uk_syscall_nested_depth--;
 
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	t->tlsp = uk_lcpu_sysctx_get(execenv->sysctx, TLSP);
 #endif /* CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS */
+	if (binary_exit.ctx.flags & UK_SYSCALL_EXIT_CTX_FULL_RETURN)
+		ukarch_execenv_load((long)execenv);
 }
 
 #if CONFIG_LIBSYSCALL_SHIM_DEBUG_HANDLER

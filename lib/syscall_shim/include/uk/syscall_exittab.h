@@ -14,6 +14,13 @@ struct uk_syscall_exit_ctx {
 	struct ukarch_execenv *execenv;
 	unsigned long nested_depth;
 #define UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL		(1 << 0)
+/* Set by uk_syscall_request_restart() */
+#define UK_SYSCALL_EXIT_CTX_RESTART			(1 << 1)
+#define UK_SYSCALL_EXIT_CTX_RESTART_ALWAYS		(1 << 2)
+/* The return needs the complete execution context, including PC and flags. */
+#define UK_SYSCALL_EXIT_CTX_FULL_RETURN			(1 << 3)
+/* The syscall itself supplied the return registers. */
+#define UK_SYSCALL_EXIT_CTX_REGS_RESTORED		(1 << 4)
 	__u32 flags;
 };
 

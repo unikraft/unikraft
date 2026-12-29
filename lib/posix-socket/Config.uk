@@ -37,4 +37,10 @@ config LIBPOSIX_SOCKET_POLLED
 	bool
 	select LIBUKFILE_POLLED
 
+config LIBPOSIX_SOCKET_TEST
+	bool "Enable unit tests"
+	select LIBPOSIX_FDTAB
+	select LIBSYSCALL_SHIM
+	select LIBUKTEST
+
 endif

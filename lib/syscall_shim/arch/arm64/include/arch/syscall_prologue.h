@@ -90,21 +90,8 @@
 		" * push lr (x30).\n\t"					\
 		" */\n\t"						\
 		"str	x30, [sp, #16 * 15 + 8]\n\t"			\
-		"/* Here we should push lr, however\n\t"		\
-		" * our lr has been overwritten with the return\n\t"	\
-		" * address back to the caller itself, so we will\n\t"	\
-		" * have to do a little bit of a level 1 stack\n\t"	\
-		" * stack unwinding. In the process we\n\t"		\
-		" * are dirtying lr but this is fine because we are\n\t"\
-		" * restoring it at the end anyway.\n\t"		\
-		" */\n\t"						\
-		"/* Get previous frame address */\n\t"			\
-		"ldr	x30, [x29]\n\t"					\
-		"/* lr is typically saved at offset 8 from new\n\t"	\
-		" * frame\n\t"						\
-		" */\n\t"						\
-		"ldr	x30, [x29, #8]\n\t"				\
-		"str	x30, [sp, #16 * 15]\n\t"			\
+		"/* Keep the C call's link register for a full return. */\n\t" \
+		"str\tx30, [sp, #16 * 15]\n\t"				\
 		"/* Just like above for elr_el1, spsr_el1 is also\n\t"	\
 		" * invalid. Therefore we use a sane default value\n\t"	\
 		" * which one would normally see in spsr_el1\n\t"	\
@@ -123,6 +110,10 @@
 		"/* ECTX at slot w.r.t. `struct ukarch_execenv` */\n\t"	\
 		"mov	x0, sp\n\t"					\
 		"add	x0, x0, #(" STRINGIFY(UK_LCPU_REGS_SIZE +	\
+				     UK_LCPU_SYSCTX_SIZE) ")\n\t"	\
+		"bl\t" STRINGIFY(UK_LCPU_ECTX_SANITIZE_FNSYM) "\n\t"	\
+		"mov\tx0, sp\n\t"					\
+		"add\tx0, x0, #(" STRINGIFY(UK_LCPU_REGS_SIZE +	\
 				     UK_LCPU_SYSCTX_SIZE) ")\n\t"	\
 		"bl	" STRINGIFY(UK_LCPU_ECTX_STORE_FNSYM) "\n\t"	\
 		"/* SYSCTX at slot w.r.t. `struct ukarch_execenv` */\n\t"\

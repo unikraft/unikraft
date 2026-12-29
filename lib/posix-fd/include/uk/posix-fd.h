@@ -19,7 +19,18 @@
 #if CONFIG_LIBPOSIX_FD_HEAPOFD
 #include <uk/alloc.h>
 #include <uk/refcount.h>
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+#include <uk/process/sigowner.h>
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 #endif /* CONFIG_LIBPOSIX_FD_HEAPOFD */
+
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+struct uk_ofile;
+struct uk_ofile_sigio;
+
+/* Stop to send SIGIO for the file. Called before its last reference is gone. */
+void uk_ofile_sigio_release(struct uk_ofile *of);
+#endif /* CONFIG_LIBPOSIX_FDIO_SIGIO */
 
 /* Open file description */
 struct uk_ofile {
@@ -29,6 +40,13 @@ struct uk_ofile {
 	unsigned int mode;
 #if CONFIG_LIBPOSIX_FD_HEAPOFD
 	__atomic refcnt;
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	struct uk_sigowner signal_owner;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+	/* Set while the file has O_ASYNC */
+	struct uk_ofile_sigio *sigio;
+#endif /* CONFIG_LIBPOSIX_FDIO_SIGIO */
 #endif /* CONFIG_LIBPOSIX_FD_HEAPOFD */
 	char name[]; /* Name of open file description; driver dependent */
 	/* Filesystem-backed files should be named after the path they were
@@ -52,6 +70,12 @@ void uk_ofile_init(struct uk_ofile *of,
 {
 #if CONFIG_LIBPOSIX_FD_HEAPOFD
 	uk_refcount_init(&of->refcnt, 1);
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	of->signal_owner = (struct uk_sigowner){ 0 };
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+	of->sigio = NULL;
+#endif /* CONFIG_LIBPOSIX_FDIO_SIGIO */
 #endif /* CONFIG_LIBPOSIX_FD_HEAPOFD */
 	uk_mutex_init(&of->lock);
 	of->file = f;
@@ -155,6 +179,12 @@ void uk_ofile_release(struct uk_ofile *of)
 	const int last_ref = uk_refcount_release(&of->refcnt);
 
 	if (unlikely(last_ref)) {
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+		uk_ofile_sigio_release(of);
+#endif /* CONFIG_LIBPOSIX_FDIO_SIGIO */
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+		uk_sigowner_release(of->signal_owner);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 		uk_file_release(of->file);
 		uk_ofile_free(of);
 	}

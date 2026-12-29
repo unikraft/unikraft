@@ -58,3 +58,9 @@ tgkill
 signalfd
 uk_posix_process_create_pthread
 uk_posix_process_run
+uk_process_getitimer
+uk_process_setitimer
+uk_sigowner_acquire
+uk_sigowner_getid
+uk_sigowner_release
+uk_sigowner_signal

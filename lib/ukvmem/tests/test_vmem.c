@@ -482,6 +482,70 @@ UK_TESTCASE(ukvmem, test_vma_anon_large)
 
 	uk_vmem_test_vas_clean(vas);
 }
+
+/**
+ * Tests if operations on a sparsely populated VMA reach every page. The VMA
+ * starts in the middle of a large page for which there is no page table yet.
+ * The only page in use is the first one of the next large page. Changing
+ * protections and unmapping must not miss it.
+ */
+UK_TESTCASE(ukvmem, test_vma_sparse)
+{
+	const __vaddr_t base = UK_PAGING_PAGE_LARGE_ALIGN_UP(MAPPING_BASE);
+	const __vaddr_t page = base + UK_PAGING_PAGE_LARGE_SIZE;
+	const __sz half = UK_PAGING_PAGE_LARGE_SIZE / 2;
+	const __sz lens[] = {
+		2 * half,	/* ends in the middle of the next large page */
+		3 * half,	/* ends with the next large page */
+	};
+	struct uk_vas *vas = uk_vmem_test_vas_init();
+	__vaddr_t va = base + half;
+	unsigned int i;
+	__sz len;
+	int rc;
+
+	for (i = 0; i < ARRAY_SIZE(lens); i++) {
+		rc = uk_vma_map_anon(vas, &va, lens[i], PROT_RW, 0, NULL);
+		UK_TEST_EXPECT_ZERO(rc);
+
+		len = uk_vmem_test_probe_rw(page, UK_PAGING_PAGE_SIZE);
+		UK_TEST_EXPECT_SNUM_EQ(len, UK_PAGING_PAGE_SIZE);
+		if (len != UK_PAGING_PAGE_SIZE)
+			break;
+
+		*(unsigned long *)page = 0xdeadbeef;
+
+		/* The new protections must apply to the page */
+		rc = uk_vma_set_attr(vas, va, lens[i], PROT_R, 0);
+		UK_TEST_EXPECT_ZERO(rc);
+
+		len = uk_vmem_test_probe_r_nopage(page, UK_PAGING_PAGE_SIZE);
+		UK_TEST_EXPECT_SNUM_EQ(len, UK_PAGING_PAGE_SIZE);
+
+		len = uk_vmem_test_probe_rw_nopage(page, UK_PAGING_PAGE_SIZE);
+		UK_TEST_EXPECT_ZERO(len);
+
+		/* The page must be gone after unmapping the VMA */
+		rc = uk_vma_unmap(vas, va, lens[i], 0);
+		UK_TEST_EXPECT_ZERO(rc);
+
+		len = uk_vmem_test_probe_r_nopage(page, UK_PAGING_PAGE_SIZE);
+		UK_TEST_EXPECT_ZERO(len);
+
+		/* A new VMA at the same address must start with zeroes */
+		rc = uk_vma_map_anon(vas, &va, lens[i], PROT_R, 0, NULL);
+		UK_TEST_EXPECT_ZERO(rc);
+
+		len = uk_vmem_test_probe_r(page, UK_PAGING_PAGE_SIZE);
+		UK_TEST_EXPECT_SNUM_EQ(len, UK_PAGING_PAGE_SIZE);
+		if (len == UK_PAGING_PAGE_SIZE)
+			UK_TEST_EXPECT_ZERO(*(unsigned long *)page);
+
+		uk_vmem_test_vas_clean(vas);
+	}
+
+	uk_vmem_test_vas_clean(vas);
+}
 #endif /* UK_PAGING_PAGE_LARGE_SHIFT */
 
 /**

@@ -16,9 +16,19 @@
 
 #include "fuse.h"
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER && \
+	CONFIG_LIBUKFS_VIRTIOFS_IOMEM
+#define VIRTIOFS_IOMEM_PINNED 1
+#else
+#define VIRTIOFS_IOMEM_PINNED 0
+#endif
+
 struct virtiofs_fuse_dev {
 	struct uk_virtiofs_dev *dev;
 	uint64_t unique;
+#if VIRTIOFS_IOMEM_PINNED
+	unsigned int iomem_max_write;
+#endif
 };
 
 /* Lifecycle messages */

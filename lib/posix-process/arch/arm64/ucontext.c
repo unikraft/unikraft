@@ -5,10 +5,11 @@
  */
 
 #include <signal.h>
-#include <string.h>
 
 #include <uk/essentials.h>
 #include <uk/syscall.h>
+
+#define SIGNAL_PSTATE_NZCV	(0xfUL << 28)
 
 void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 				       ucontext_t *ucontext)
@@ -46,6 +47,11 @@ void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 	ucontext->uc_mcontext.regs[27] = uk_lcpu_regs_get(execenv->regs, X27);
 	ucontext->uc_mcontext.regs[28] = uk_lcpu_regs_get(execenv->regs, X28);
 	ucontext->uc_mcontext.regs[29] = uk_lcpu_regs_get(execenv->regs, X29);
+	ucontext->uc_mcontext.regs[30] = uk_lcpu_regs_get(execenv->regs, LR);
+	ucontext->uc_mcontext.sp = uk_lcpu_regs_get(execenv->regs, SP);
+	ucontext->uc_mcontext.pc = uk_lcpu_regs_get(execenv->regs, ELR_EL1);
+	ucontext->uc_mcontext.pstate =
+		uk_lcpu_regs_get(execenv->regs, SPSR_EL1) & SIGNAL_PSTATE_NZCV;
 
 	/* TODO Populate the rest of the context */
 }
@@ -53,6 +59,8 @@ void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 				       struct ukarch_execenv *execenv)
 {
+	__u64 pstate;
+
 	UK_ASSERT(ucontext);
 	UK_ASSERT(execenv);
 
@@ -86,6 +94,21 @@ void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 	uk_lcpu_regs_set(execenv->regs, X27, ucontext->uc_mcontext.regs[27]);
 	uk_lcpu_regs_set(execenv->regs, X28, ucontext->uc_mcontext.regs[28]);
 	uk_lcpu_regs_set(execenv->regs, X29, ucontext->uc_mcontext.regs[29]);
+	uk_lcpu_regs_set(execenv->regs, LR, ucontext->uc_mcontext.regs[30]);
+	uk_lcpu_regs_set(execenv->regs, SP, ucontext->uc_mcontext.sp);
+	uk_lcpu_regs_set(execenv->regs, ELR_EL1, ucontext->uc_mcontext.pc);
+
+	/* Preserve exception level and interrupt masks from the kernel. */
+	pstate = uk_lcpu_regs_get(execenv->regs, SPSR_EL1);
+	pstate &= ~SIGNAL_PSTATE_NZCV;
+	pstate |= ucontext->uc_mcontext.pstate & SIGNAL_PSTATE_NZCV;
+	uk_lcpu_regs_set(execenv->regs, SPSR_EL1, pstate);
 
 	/* TODO Populate the rest of the context */
+}
+
+bool pprocess_signal_arch_valid_ectx(const __u8 *saved __unused)
+{
+	/* AArch64 has a fixed FP/SIMD layout with no format header. */
+	return true;
 }

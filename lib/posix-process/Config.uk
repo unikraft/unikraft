@@ -15,6 +15,11 @@ config LIBPOSIX_PROCESS_MAX_PID
 	range 1 32767
 	default 31
 
+config LIBPOSIX_PROCESS_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
 menuconfig LIBPOSIX_PROCESS_BRK
 	bool "brk() system call and sbrk() libc function"
 	select LIBUKALLOC
@@ -75,12 +80,48 @@ config LIBPOSIX_PROCESS_MULTIPROCESS
 	select LIBUKLOCK
 	select LIBUKLOCK_SEMAPHORE
 
+config LIBPOSIX_PROCESS_FORK
+	bool "fork() system call"
+	depends on LIBPOSIX_PROCESS_MULTIPROCESS && LIBUKVMEM_ANON_COW
+	default y
+	help
+		Provide fork() and allow clone() without CLONE_VM for processes
+		that run in their own address space. The child gets a
+		copy-on-write copy of the parent's memory.
+
+config LIBPOSIX_PROCESS_EXECVE_VAS
+	bool "Run new programs in an address space of their own"
+	depends on LIBPOSIX_PROCESS_FORK
+	default y
+	imply LIBPOSIX_FDIO_VMA_FILE_COW
+	help
+		Let execve() create a new address space for the program instead
+		of loading it into the memory that all processes share. The
+		program can call fork() then, and its memory is released when
+		it ends.
+
+		The registered loader must map the program into the active
+		address space. Programs that need a fixed address in the range
+		of the kernel cannot be loaded.
+
 config LIBPOSIX_PROCESS_SIGNAL
 	bool "POSIX signals (EXPERIMENTAL)"
 	select LIBPOSIX_PROCESS_MULTITHREADING
 	select LIBPOSIX_PROCESS_EXECVE
+	select LIBSYSCALL_SHIM
 	select LIBUKLOCK
 	select LIBUKLOCK_SEMAPHORE
+	select LIBUKNOFAULT
+
+config LIBPOSIX_PROCESS_ITIMER
+	bool "Process real-time interval timers"
+	depends on LIBPOSIX_PROCESS_SIGNAL && HAVE_SCHED
+	select LIBPOSIX_TIME
+	help
+		Deliver SIGALRM for alarm() and for setitimer() with
+		ITIMER_REAL. One kernel thread serves the timers of all
+		processes. Without this option alarm() and setitimer()
+		have no effect.
 
 config LIBPOSIX_PROCESS_ARCH_PRCTL
 	bool "arch_prctl() system call"

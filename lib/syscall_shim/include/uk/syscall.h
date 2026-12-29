@@ -58,6 +58,7 @@
 #include <uk/errptr.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <uk/print.h>
 #include <uk/legacy_syscall.h>
@@ -78,12 +79,36 @@ void _uk_syscall_wrapper_do_entertab(struct ukarch_execenv *execenv __unused)
 #endif /* !CONFIG_LIBSYSCALL_SHIM */
 
 #if CONFIG_LIBSYSCALL_SHIM
-void _uk_syscall_wrapper_do_exittab(struct ukarch_execenv *execenv);
+void _uk_syscall_wrapper_do_exittab(struct ukarch_execenv *execenv,
+				    long result);
 #else /* !CONFIG_LIBSYSCALL_SHIM */
 static inline
-void _uk_syscall_wrapper_do_exittab(struct ukarch_execenv *execenv __unused)
+void _uk_syscall_wrapper_do_exittab(struct ukarch_execenv *execenv __unused,
+				    long result __unused)
 { }
 #endif /* !CONFIG_LIBSYSCALL_SHIM */
+
+/*
+ * Return -EINTR and request a restart of the current binary syscall if
+ * the first user handler allows it. With always set, restart even if that
+ * handler does not use SA_RESTART. Other callers only receive -EINTR.
+ */
+#if CONFIG_LIBSYSCALL_SHIM_HANDLER
+int uk_syscall_mark_regs_restored(struct ukarch_execenv *execenv);
+int uk_syscall_request_restart(bool always);
+void uk_syscall_exit_resolve_restart(struct uk_syscall_exit_ctx *exit_ctx,
+				     bool restart);
+#else /* !CONFIG_LIBSYSCALL_SHIM_HANDLER */
+static inline int uk_syscall_request_restart(bool always __unused)
+{
+	return -EINTR;
+}
+
+static inline void
+uk_syscall_exit_resolve_restart(struct uk_syscall_exit_ctx *exit_ctx __unused,
+				bool restart __unused)
+{ }
+#endif /* !CONFIG_LIBSYSCALL_SHIM_HANDLER */
 
 #define __uk_scc(X) ((long) (X))
 typedef long uk_syscall_arg_t;
@@ -339,7 +364,7 @@ typedef long uk_syscall_arg_t;
 		ret = (long) __##ename(					\
 			UK_ARG_MAPx(x, UK_S_ARG_CAST_ACTUAL, __VA_ARGS__)); \
 									\
-		_uk_syscall_wrapper_do_exittab(NULL);			\
+		_uk_syscall_wrapper_do_exittab(NULL, ret);		\
 									\
 		return ret;						\
 	}								\
@@ -445,7 +470,7 @@ typedef long uk_syscall_arg_t;
 		ret = (long) __##rname(					\
 			UK_ARG_MAPx(x, UK_S_ARG_CAST_ACTUAL, __VA_ARGS__)); \
 									\
-		_uk_syscall_wrapper_do_exittab(NULL);			\
+		_uk_syscall_wrapper_do_exittab(NULL, ret);		\
 									\
 		return ret;						\
 	}								\
@@ -504,7 +529,7 @@ typedef long uk_syscall_arg_t;
 						   UK_S_ARG_ACTUAL,	\
 						   __VA_ARGS__));	\
 									\
-		_uk_syscall_wrapper_do_exittab(execenv);		\
+		_uk_syscall_wrapper_do_exittab(execenv, ret);		\
 									\
 		return ret;						\
 	}								\
