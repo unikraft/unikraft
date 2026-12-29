@@ -71,6 +71,7 @@
  */
 struct uk_futex {
 	uint32_t *uaddr; /** The futex address. */
+	__u32 bitset; /** Accepted wake bits. */
 	struct uk_thread *thread; /** The thread waiting on the futex. */
 	struct uk_list_head list_node; /** The list containing all the futexes
 					 * on which the threads are waiting.
@@ -93,18 +94,25 @@ static uk_spinlock futex_list_lock = UK_SPINLOCK_INITIALIZER();
  * @param timeout	The deadline until the function will block at most.
  * 			If it is NULL, the thread will wait indefinitely.
  *
+ * @param bitset	The accepted wake bits
+ *
  * @return
  *	0: uaddr contains val and the thread finished waiting;
  *	<1: -EAGAIN (uaddr does not contain val) or -ETIMEDOUT (the futex timed
  *       out)
  */
-static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
+static int futex_wait(__u32 *uaddr, __u32 val, const __nsec *timeout,
+		      __u32 bitset)
 {
 	unsigned long irqf;
 	struct uk_list_head *itr, *tmp;
 	struct uk_futex *f_tmp;
 	struct uk_thread *current = uk_thread_current();
-	struct uk_futex f = {.uaddr = uaddr, .thread = current};
+	struct uk_futex f = {
+		.uaddr = uaddr,
+		.bitset = bitset,
+		.thread = current,
+	};
 
 	if (uk_load_n(uaddr) != val) {
 		uk_pr_debug("FUTEX_WAIT: Condition not met (*uaddr != %"PRIu32", uaddr: %p)\n",
@@ -171,12 +179,13 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
  *
  * @param uaddr	The futex userspace address
  * @param val	The number of threads waiting on the futex to be woken up
+ * @param bitset	The bits to match against the waiters' masks
  *
  * @return
  *	0: no threads were woken up;
  *	>0: the number of threads woken up
  */
-static int futex_wake(uint32_t *uaddr, uint32_t val)
+static int futex_wake_bitset(__u32 *uaddr, __u32 val, __u32 bitset)
 {
 	unsigned long irqf;
 	struct uk_list_head *itr, *tmp;
@@ -189,7 +198,7 @@ static int futex_wake(uint32_t *uaddr, uint32_t val)
 	uk_list_for_each_safe(itr, tmp, &futex_list) {
 		f = uk_list_entry(itr, struct uk_futex, list_node);
 
-		if (f->uaddr == uaddr) {
+		if (f->uaddr == uaddr && (f->bitset & bitset)) {
 			/* Remove the thread from the futex list */
 			uk_list_del(&f->list_node);
 
@@ -208,6 +217,11 @@ static int futex_wake(uint32_t *uaddr, uint32_t val)
 	uk_lcpu_restore_irqf(irqf);
 
 	return (int) count;
+}
+
+static int futex_wake(__u32 *uaddr, __u32 val)
+{
+	return futex_wake_bitset(uaddr, val, FUTEX_BITSET_MATCH_ANY);
 }
 
 /**
@@ -339,9 +353,10 @@ UK_LLSYSCALL_R_DEFINE(int, futex, uint32_t *, uaddr, int, futex_op,
 	switch (cmd) {
 	case FUTEX_WAIT:
 	case FUTEX_WAIT_BITSET:
-		/* Only a mask with all bits set is supported so far. */
-		if (cmd == FUTEX_WAIT_BITSET && val3 != UINT32_MAX)
-			return -ENOSYS;
+		if (cmd == FUTEX_WAIT)
+			val3 = FUTEX_BITSET_MATCH_ANY;
+		else if (!val3)
+			return -EINVAL;
 
 		if (timeout) {
 			int rc = futex_deadline(timeout, futex_op, &timeout_ns);
@@ -349,10 +364,16 @@ UK_LLSYSCALL_R_DEFINE(int, futex, uint32_t *, uaddr, int, futex_op,
 			if (rc)
 				return rc;
 		}
-		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL);
+		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL,
+				  val3);
 
 	case FUTEX_WAKE:
 		return futex_wake(uaddr, val);
+
+	case FUTEX_WAKE_BITSET:
+		if (!val3)
+			return -EINVAL;
+		return futex_wake_bitset(uaddr, val, val3);
 
 	case FUTEX_FD:
 	case FUTEX_REQUEUE:
