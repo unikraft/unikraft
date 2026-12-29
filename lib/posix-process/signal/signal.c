@@ -643,6 +643,8 @@ int pprocess_signal_group_do(pid_t pgid, int signum, siginfo_t *siginfo)
 		} else if (signal_is_queued_for(proc, signum)) {
 			err = pprocess_signal_send_locked(proc, NULL,
 							  recipient->sig);
+			if (proc->clones)
+				proc->group_signal_seq++;
 			recipient->proc = proc;
 			recipient->rc = err;
 			recipient++;

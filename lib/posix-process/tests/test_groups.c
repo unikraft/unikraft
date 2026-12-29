@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 
+#define _GNU_SOURCE /* struct clone_args */
+
 #include <errno.h>
 #include <limits.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
 
 #include <uk/arch/time.h>
+#include <uk/prio.h>
 #include <uk/process.h>
 #include <uk/sched.h>
 #include <uk/syscall.h>
@@ -280,6 +284,56 @@ UK_TESTCASE(posix_process_groups, signal_exited_group)
 	UK_TEST_EXPECT(!groups_take_signal(pid, SIGUSR1));
 	UK_TEST_EXPECT_SNUM_EQ(uk_syscall_r_wait4(pid, 0, 0, 0), pid);
 	UK_TEST_EXPECT_SNUM_EQ(uk_syscall_r_kill(-pid, SIGUSR1), -ESRCH);
+}
+
+static bool groups_signal_clone;
+
+/* Signal the group while the caller creates a child */
+static int groups_clone_event(void *data __unused)
+{
+	int rc;
+
+	if (!groups_signal_clone)
+		return UK_EVENT_NOT_HANDLED;
+	rc = uk_syscall_r_kill(0, SIGUSR1);
+	return rc < 0 ? rc : UK_EVENT_HANDLED_CONT;
+}
+
+POSIX_PROCESS_CLONE_HANDLER_PRIO(0, groups_clone_event, UK_PRIO_EARLIEST);
+
+static unsigned int groups_count_children(void)
+{
+	struct posix_process *process = uk_pprocess_current(), *child, *next;
+	unsigned int children = 0;
+
+	uk_pprocess_foreach_child(process, child, next)
+		children++;
+	return children;
+}
+
+UK_TESTCASE(posix_process_groups, signal_during_clone)
+{
+	static __u8 stack[256] __align(16);
+	struct clone_args args = {
+		.flags = CLONE_VM,
+		.stack = (__u64)stack,
+		.stack_size = sizeof(stack),
+		.exit_signal = SIGCHLD,
+	};
+	struct ukarch_execenv execenv = { 0 };
+	unsigned int children;
+	int rc;
+
+	/* The caller has to take the signal before it creates the child */
+	children = groups_count_children();
+	groups_signal_clone = true;
+	rc = uk_clone(&args, sizeof(args), &execenv);
+	groups_signal_clone = false;
+	UK_TEST_EXPECT_SNUM_EQ(rc, -EINTR);
+	UK_TEST_EXPECT_SNUM_EQ(groups_count_children(), children);
+	UK_TEST_EXPECT_ZERO(uk_pprocess_current()->clones);
+	UK_TEST_EXPECT(groups_take_signal(UK_PID_INIT, SIGUSR1));
+	uk_thread_clear_interrupted(uk_thread_current());
 }
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 

@@ -86,6 +86,7 @@ struct posix_process {
 	__atomic refs;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
+	__u64 group_signal_seq; /* Protected by pprocess_lock. */
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 #if CONFIG_LIBPOSIX_PROCESS_ITIMER
 	struct posix_itimer real_timer;
@@ -216,7 +217,7 @@ pid_t ukthread2pid(struct uk_thread *thread);
 
 struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 						 bool *became_empty);
-int pprocess_clone_begin(struct posix_process *process);
+int pprocess_clone_begin(struct posix_process *process, __u64 *group_seq);
 void pprocess_clone_end(struct posix_process *process);
 void pprocess_claim_pthread_locked(struct posix_thread *pthread);
 void pprocess_terminate_threads(struct posix_process *process,

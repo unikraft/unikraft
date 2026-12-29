@@ -135,6 +135,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	struct uk_sched *s, *target;
 	pid_t child_tid;
 	pid_t child_pid;
+	__u64 group_seq;
 	__u64 stack_size;
 	__u64 stack;
 	__u64 flags;
@@ -254,7 +255,7 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	pprocess = uk_pprocess_current();
 	UK_ASSERT(pprocess);
-	ret = pprocess_clone_begin(pprocess);
+	ret = pprocess_clone_begin(pprocess, &group_seq);
 	if (ret < 0)
 		goto err_out;
 	clone_started = true;
@@ -435,6 +436,20 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 			target = uk_sched_select_round_robin(s);
 	}
 #endif
+
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	if (!(flags & CLONE_THREAD)) {
+		unsigned long irqf = pprocess_lock_acquire();
+		bool interrupted = group_seq != pprocess->group_signal_seq;
+
+		/* Once fully prepared, the child can receive group signals. */
+		pprocess_lock_release(irqf);
+		if (unlikely(interrupted)) {
+			ret = uk_syscall_request_restart(true);
+			goto err_free_child;
+		}
+	}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 	/* Keep the remote child blocked until its TID stores commit. */
 	if (target == s)

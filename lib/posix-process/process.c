@@ -140,12 +140,16 @@ static void pprocess_notify_threads_drained(struct posix_process *process)
 	}
 }
 
-int pprocess_clone_begin(struct posix_process *process)
+int pprocess_clone_begin(struct posix_process *process,
+			 __u64 *group_seq __maybe_unused)
 {
 	unsigned long flags;
 	int rc = 0;
 
 	flags = pprocess_lock_acquire();
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	*group_seq = process->group_signal_seq;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	if (process->exiting)
 		rc = -ESRCH;
 #if CONFIG_HAVE_SMP
