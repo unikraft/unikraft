@@ -56,13 +56,11 @@ __nsec ukplat_wall_clock(void)
 	return tscclock_monotonic() + tscclock_epochoffset();
 }
 
-/* NB: If this ever does more than an immediate return, it will need to be
- * compiled with NO_X86_EXTREGS_FLAGS to prevent potential clobbering of
- * registers that are not saved on interrupt handling.
- */
-static int timer_handler(void *arg __unused)
+static __isr int timer_handler(void *arg __unused)
 {
-	/* Yes, we handled the irq. */
+#if CONFIG_HAVE_SMP
+	tscclock_timer_irq();
+#endif
 	return 1;
 }
 
@@ -71,13 +69,21 @@ void ukplat_time_init(void)
 {
 	int rc;
 
+#if !CONFIG_HAVE_SMP
 	rc = uk_intctlr_irq_register(0, timer_handler, NULL);
 	if (rc < 0)
 		UK_CRASH("Failed to register timer interrupt handler\n");
+#endif
 
 	rc = tscclock_init();
 	if (rc < 0)
 		UK_CRASH("Failed to initialize TSCCLOCK\n");
+
+#if CONFIG_HAVE_SMP
+	rc = uk_intctlr_irq_register(tscclock_irq(), timer_handler, NULL);
+	if (rc < 0)
+		UK_CRASH("Failed to register timer interrupt handler\n");
+#endif
 }
 
 void ukplat_time_fini(void)
@@ -86,5 +92,9 @@ void ukplat_time_fini(void)
 
 __u32 ukplat_time_get_irq(void)
 {
+#if CONFIG_HAVE_SMP
+	return tscclock_irq();
+#else
 	return 0;
+#endif
 }

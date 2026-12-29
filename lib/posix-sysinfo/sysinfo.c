@@ -42,6 +42,16 @@
 #include <sys/sysinfo.h>
 #include <uk/syscall.h>
 
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKLCPU
+#include <uk/lcpu.h>
+#endif
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPCPUVAR
+#include <uk/pcpuvar.h>
+#endif
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKSCHED
+#include <uk/sched.h>
+#endif
+
 #ifdef CONFIG_LIBUKPAGING
 #include <uk/paging.h>
 #include <uk/falloc.h>
@@ -121,8 +131,23 @@ long pathconf(const char *path __unused, int name __unused)
 
 long sysconf(int name)
 {
-	if (name == _SC_NPROCESSORS_ONLN)
+	if (name == _SC_NPROCESSORS_ONLN) {
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKSCHED
+		unsigned int count = uk_sched_started_count();
+
+		if (count)
+			return count;
+#endif
 		return 1;
+	}
+
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKLCPU
+	if (name == _SC_NPROCESSORS_CONF) {
+		unsigned int count = uk_lcpu_discovered_count();
+
+		return count ? count : 1;
+	}
+#endif
 
 	if (name == _SC_PAGESIZE)
 		return __PAGE_SIZE;
@@ -218,8 +243,13 @@ UK_SYSCALL_R_DEFINE(int, getcpu, unsigned int *, cpu, unsigned int *, node,
 {
 	/* tcache is ignored since Linux 2.6.24 */
 
-	if (cpu)
+	if (cpu) {
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPCPUVAR
+		*cpu = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+#else
 		*cpu = 0;
+#endif
+	}
 
 	if (node)
 		*node = 0;

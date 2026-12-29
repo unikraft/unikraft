@@ -19,6 +19,16 @@
 extern "C" {
 #endif
 
+/**
+ * Initializes an auxiliary stack and activates it on the current CPU. The
+ * caller keeps the stack allocated while it is in use.
+ *
+ * @param auxsp stack pointer of the new auxiliary stack
+ * @param uktlsp Unikraft TLS pointer that belongs to this stack. The current
+ *   TLS pointer does not change
+ */
+void uk_lcpu_init_auxsp(__uptr auxsp, __uptr uktlsp);
+
 static inline void uk_lcpu_set_auxsp(__uptr auxsp)
 {
 	uk_pal_set_auxsp(auxsp);

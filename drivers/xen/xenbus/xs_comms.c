@@ -628,9 +628,8 @@ void xs_comms_fini(void)
 	mask_evtchn(xsh.evtchn);
 	unbind_evtchn(xsh.evtchn);
 
-	xsh.buf = NULL;
-
 	/* TODO: self-terminate thread, instead of killing it */
-	uk_sched_thread_terminate(xsh.thread);
+	uk_sched_thread_terminate_sync(xsh.thread);
 	xsh.thread = NULL;
+	xsh.buf = NULL;
 }
