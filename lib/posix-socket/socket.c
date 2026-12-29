@@ -45,6 +45,7 @@
 #include <uk/file.h>
 #include <uk/file/nops.h>
 #include <uk/posix-fd.h>
+#include <uk/posix-fdio.h>
 #include <uk/errptr.h>
 #include <uk/print.h>
 #include <uk/trace.h>
@@ -80,6 +81,10 @@ struct socket_alloc {
 	uk_file_refcnt fref;
 	struct uk_file_state fstate;
 	struct posix_socket_node node;
+	/* connect() was interrupted before it returned the result. Protected by
+	 * the file lock.
+	 */
+	bool connect_pending;
 #if CONFIG_LIBPOSIX_SOCKET_EVENTS
 	struct uk_socket_event_data evd;
 #endif /* CONFIG_LIBPOSIX_SOCKET_EVENTS */
@@ -238,6 +243,7 @@ static void socket_release(const struct uk_file *sock, int what)
 static void _socket_init(struct socket_alloc *al,
 			 struct posix_socket_driver *d, void *sock_data)
 {
+	al->connect_pending = false;
 	al->node = (struct posix_socket_node){
 		.sock_data = sock_data,
 		.driver = d
@@ -339,6 +345,7 @@ const struct uk_file *uk_socket_accept(const struct uk_file *sock, int blocking,
 	struct socket_alloc *al;
 	struct socket_alloc *al_listener __maybe_unused;
 	struct posix_socket_node *n = (struct posix_socket_node *)sock->node;
+	int rc;
 
 	al = uk_malloc(n->driver->allocator, sizeof(*al));
 	if (unlikely(!al))
@@ -351,7 +358,11 @@ const struct uk_file *uk_socket_accept(const struct uk_file *sock, int blocking,
 		if (!blocking ||
 		    !PTRISERR(new_data) || !_ERR_BLOCK(PTR2ERR(new_data)))
 			break;
-		(void)uk_file_poll(sock, UKFD_POLLIN);
+		rc = uk_sys_wait_io(sock, UKFD_POLLIN);
+		if (rc) {
+			new_data = ERR2PTR(rc);
+			break;
+		}
 	}
 	if (unlikely(PTRISERR(new_data))) {
 		uk_free(n->driver->allocator, al);
@@ -676,8 +687,9 @@ UK_SYSCALL_R_DEFINE(int, connect, int, sock, const struct sockaddr *, addr,
 		    socklen_t, addr_len)
 {
 	int ret;
-	unsigned int mode;
+	bool blocking, again;
 	struct uk_ofile *of;
+	struct socket_alloc *al;
 
 	trace_posix_socket_connect(sock, addr, addr_len);
 
@@ -690,20 +702,35 @@ UK_SYSCALL_R_DEFINE(int, connect, int, sock, const struct sockaddr *, addr,
 		goto out;
 	}
 
-	mode = of->mode;
+	blocking = _SHOULD_BLOCK(of->mode);
+	al = __containerof(of->file, struct socket_alloc, f);
 	uk_file_wlock(of->file);
-	ret = posix_socket_connect(of->file, addr, addr_len);
-	uk_file_wunlock(of->file);
-	if (ret == -EINPROGRESS && _SHOULD_BLOCK(mode)) {
-		(void)uk_file_poll(of->file, UKFD_POLLOUT | UKFD_POLL_ALWAYS);
-		uk_file_wlock(of->file);
-		ret = socket_take_error(of->file);
+	if (blocking && al->connect_pending)
+		ret = -EALREADY;
+	else
+		ret = posix_socket_connect(of->file, addr, addr_len);
+	again = ret == -EALREADY;
+	while (blocking && (ret == -EINPROGRESS || ret == -EALREADY)) {
+		al->connect_pending = true;
 		uk_file_wunlock(of->file);
+		ret = uk_sys_wait_io(of->file, UKFD_POLLOUT | UKFD_POLL_ALWAYS);
+		uk_file_wlock(of->file);
+		if (ret)
+			break;
+		al->connect_pending = false;
+		ret = socket_take_error(of->file);
+		if (ret || !again)
+			break;
+		/* Somebody else can have read the error of an attempt that this
+		 * call did not start. Only the driver knows the outcome.
+		 */
+		ret = posix_socket_connect(of->file, addr, addr_len);
+		if (ret == -EISCONN)
+			ret = 0;
+		again = false;
 	}
+	uk_file_wunlock(of->file);
 	if (!ret || ret == -EINPROGRESS) {
-		struct socket_alloc *al __maybe_unused;
-
-		al = __containerof(of->file, struct socket_alloc, f);
 		uk_socket_evd_raddr_set(&al->evd, addr, addr_len);
 		uk_socket_event_raise(&al->evd, CONNECT);
 	}
@@ -786,7 +813,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvfrom, int, sock, void *, buf, size_t, len,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLIN);
+		ret = uk_sys_wait_io(of->file, UKFD_POLLIN);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
@@ -837,7 +866,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, recvmsg, int, sock, struct msghdr *, msg,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLIN);
+		ret = uk_sys_wait_io(of->file, UKFD_POLLIN);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
@@ -881,7 +912,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendmsg, int, sock, const struct msghdr *, msg,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLOUT);
+		ret = uk_sys_wait_io(of->file, UKFD_POLLOUT);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
@@ -928,7 +961,9 @@ UK_SYSCALL_R_DEFINE(ssize_t, sendto, int, sock, const void *, buf, size_t, len,
 		    (flags & MSG_DONTWAIT) ||
 		    !_ERR_BLOCK(ret))
 			break;
-		(void)uk_file_poll(of->file, UKFD_POLLOUT);
+		ret = uk_sys_wait_io(of->file, UKFD_POLLOUT);
+		if (ret)
+			break;
 	}
 	uk_ofile_release(of);
 
