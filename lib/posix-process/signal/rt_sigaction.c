@@ -37,9 +37,6 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 	UK_ASSERT(proc);
 
 	if (act) {
-		if (act->ks_flags & SA_RESTART)
-			uk_pr_warn("ks_flags: SA_RESTART not supported, ignoring\n");
-
 		/* It is not possible to block SIGKILL & SIGSTOP */
 		ks = *act;
 		uk_sigdelset(&ks.ks_mask, SIGKILL);
