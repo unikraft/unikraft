@@ -30,6 +30,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <stdbool.h>
 #include <uk/config.h>
 #include <uk/arch/types.h>
 #include <errno.h>
@@ -76,6 +77,7 @@ struct virtio_mmio_device {
 	void *base;
 	struct pf_device *pfdev;
 	__spinlock vqs_lock;
+	bool irq_registered;
 };
 
 #define to_virtio_mmio_device(_dev) \
@@ -403,9 +405,12 @@ static int vm_find_vqs(struct virtio_dev *vdev, __u16 num_vqs, __u16 *qdesc_size
 	int i, err;
 	int vq_cnt = 0;
 
-	err = uk_intctlr_irq_register(irq, vm_interrupt, vm_dev);
-	if (err)
-		return err;
+	if (!vm_dev->irq_registered) {
+		err = uk_intctlr_irq_register(irq, vm_interrupt, vm_dev);
+		if (err)
+			return err;
+		vm_dev->irq_registered = true;
+	}
 
 	for (i = 0; i < num_vqs; ++i) {
 		/* Select the queue we're interested in */
@@ -525,6 +530,7 @@ int virtio_mmio_add_dev(struct pf_device *pfdev)
 	/* Fetch Pf Device information */
 	vm_dev->pfdev = pfdev;
 	ukarch_spin_init(&vm_dev->vqs_lock);
+	vm_dev->irq_registered = false;
 	vm_dev->base = (void *)pfdev->base;
 	vm_dev->vdev.cops = &virtio_mmio_config_ops;
 	vm_dev->name = "virtio_mmio";
