@@ -45,4 +45,13 @@ config LIBPOSIX_FDIO_VMA_FILE_COW
 	  Share pinned mappings across process clones and manage private
 	  file pages with the address space's copy-on-write ownership.
 
+config LIBPOSIX_FDIO_SIGIO
+	bool "Signal-driven I/O"
+	depends on LIBPOSIX_PROCESS_SIGNAL && LIBPOSIX_FD_HEAPOFD
+	select LIBUKFILE_CHAINUPDATE
+	help
+	  Send SIGIO to the owner of an open file with O_ASYNC when the file
+	  becomes readable or writable. One kernel thread sends the signals
+	  for all files. Without this option O_ASYNC has no effect.
+
 endif

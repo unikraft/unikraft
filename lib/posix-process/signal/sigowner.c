@@ -9,7 +9,7 @@
 #include <fcntl.h>
 #include <uk/process/sigowner.h>
 
-#include "process.h"
+#include "signal.h"
 
 static bool sigowner_exists_locked(struct uk_sigowner owner)
 {
@@ -67,4 +67,46 @@ pid_t uk_sigowner_getid(struct uk_sigowner owner)
 		owner.id = 0;
 	pprocess_lock_release(flags);
 	return owner.id;
+}
+
+static void sigowner_signal_thread(pid_t tid, int signum)
+{
+	struct uk_signal *sig = uk_signal_alloc(uk_alloc_get_default());
+	struct posix_process *process = NULL;
+	struct posix_thread *thread;
+	unsigned long flags;
+	int rc = 0;
+
+	if (sig) {
+		sig->siginfo.si_signo = signum;
+		sig->siginfo.si_code = SI_KERNEL;
+	}
+	flags = pprocess_lock_acquire();
+	thread = tid2pthread(tid);
+	if (thread && !uk_list_empty(&thread->thread_list_entry)) {
+		process = thread->process;
+		rc = pprocess_signal_send_locked(process, thread, sig);
+	}
+	pprocess_lock_release(flags);
+	pprocess_signal_send_finish(process, sig, signum, rc);
+}
+
+void uk_sigowner_signal(struct uk_sigowner owner, int signum)
+{
+	siginfo_t info = { .si_code = SI_KERNEL };
+
+	if (!owner.id)
+		return;
+
+	switch (owner.type) {
+	case F_OWNER_TID:
+		sigowner_signal_thread(owner.id, signum);
+		break;
+	case F_OWNER_PID:
+		pprocess_signal_process_do(owner.id, signum, &info);
+		break;
+	default:
+		pprocess_signal_group_do(owner.id, signum, &info);
+		break;
+	}
 }

@@ -33,4 +33,10 @@ void uk_sigowner_release(struct uk_sigowner owner);
  */
 pid_t uk_sigowner_getid(struct uk_sigowner owner);
 
+/**
+ * Send a signal of the kernel to an acquired owner. This has no effect if
+ * the owner has ended.
+ */
+void uk_sigowner_signal(struct uk_sigowner owner, int signum);
+
 #endif /* __UK_PROCESS_SIGOWNER_H__ */

@@ -63,3 +63,4 @@ uk_process_setitimer
 uk_sigowner_acquire
 uk_sigowner_getid
 uk_sigowner_release
+uk_sigowner_signal

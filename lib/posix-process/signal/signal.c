@@ -550,7 +550,8 @@ static void signal_recipients_free(struct signal_recipient *recipients,
 }
 
 static struct signal_recipient *signal_recipients_alloc(unsigned int count,
-							int signum)
+							int signum,
+							siginfo_t *siginfo)
 {
 	struct uk_alloc *a = uk_alloc_get_default();
 	struct signal_recipient *recipients;
@@ -560,7 +561,7 @@ static struct signal_recipient *signal_recipients_alloc(unsigned int count,
 		return NULL;
 
 	for (unsigned int i = 0; i < count; i++) {
-		recipients[i].sig = signal_prepare(a, signum, NULL);
+		recipients[i].sig = signal_prepare(a, signum, siginfo);
 		if (unlikely(!recipients[i].sig)) {
 			signal_recipients_free(recipients, i);
 			return NULL;
@@ -586,7 +587,7 @@ static bool signal_is_queued_for(struct posix_process *proc, int signum)
 	       !pprocess_signal_should_drop(proc, signum);
 }
 
-int pprocess_signal_group_do(pid_t pgid, int signum)
+int pprocess_signal_group_do(pid_t pgid, int signum, siginfo_t *siginfo)
 {
 	struct posix_process *caller = pthread_self ? pthread_self->process
 						    : NULL;
@@ -623,7 +624,7 @@ int pprocess_signal_group_do(pid_t pgid, int signum)
 		/* Allocate outside the lock, then count again */
 		signal_recipients_free(recipients, max);
 		max = count;
-		recipients = signal_recipients_alloc(max, signum);
+		recipients = signal_recipients_alloc(max, signum, siginfo);
 		if (unlikely(!recipients))
 			return -EAGAIN;
 	}

@@ -17,7 +17,6 @@
 #include <uk/atomic.h>
 #include <uk/posix-fdio.h>
 #include <uk/print.h>
-#include <uk/spinlock.h>
 
 #include "fdio-impl.h"
 
@@ -39,6 +38,13 @@ int uk_sys_ioctl(struct uk_ofile *of, int cmd, void *arg)
 			uk_and(&of->mode, ~O_NONBLOCK);
 		return 0;
 	}
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+	if (cmd == FIOASYNC) {
+		if (unlikely(!arg))
+			return -EFAULT;
+		return fdio_sigio_set(of, *(int *)arg);
+	}
+#endif /* CONFIG_LIBPOSIX_FDIO_SIGIO */
 
 	iolock = _SHOULD_LOCK(of->mode);
 	f = of->file;
@@ -60,7 +66,7 @@ int uk_sys_ioctl(struct uk_ofile *of, int cmd, void *arg)
 #define _SETFL_MASK (_FCNTL_MASK & UKFD_MODE_MASK)
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD
-static uk_spinlock fdio_owner_lock = UK_SPINLOCK_INITIALIZER();
+uk_spinlock fdio_owner_lock = UK_SPINLOCK_INITIALIZER();
 
 static int ofile_set_owner(struct uk_ofile *of, struct uk_sigowner owner)
 {
@@ -98,11 +104,16 @@ int uk_sys_fcntl(struct uk_ofile *of, int cmd, unsigned long arg)
 {
 	switch (cmd) {
 	case F_GETFL:
-		return of->mode & UKFD_MODE_MASK;
+		return (of->mode & UKFD_MODE_MASK) | fdio_sigio_flag(of);
 	case F_SETFL:
 	{
 		unsigned int mode = of->mode;
 		unsigned int newmode;
+		int r;
+
+		r = fdio_sigio_set(of, arg & O_ASYNC);
+		if (unlikely(r))
+			return r;
 
 		do {
 			newmode = mode & ~_SETFL_MASK;

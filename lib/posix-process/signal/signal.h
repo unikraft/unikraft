@@ -321,7 +321,7 @@ int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo);
 /* Signal a process group, or the group of the caller if pgid is zero. With
  * pgid -1, signal all processes except for init and the caller.
  */
-int pprocess_signal_group_do(pid_t pgid, int signum);
+int pprocess_signal_group_do(pid_t pgid, int signum, siginfo_t *siginfo);
 
 /* Signal a thread (abstraction for kill / sigqueueinfo) */
 int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
