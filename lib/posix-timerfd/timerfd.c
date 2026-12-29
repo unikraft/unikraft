@@ -57,11 +57,11 @@ struct timerfd_status _timerfd_valnext(const struct itimerspec *set,
 				       const struct timespec *now)
 {
 	struct timerfd_status ret;
-	__snsec passed = uk_time_spec_nsecdiff(&set->it_value, now);
+	__snsec passed = uk_time_spec_nsecdiff_sat(&set->it_value, now);
 
 	if (passed >= 0) {
 		/* Now is after set */
-		__nsec period = uk_time_spec_to_nsec(&set->it_interval);
+		__nsec period = uk_time_spec_to_nsec_sat(&set->it_interval);
 
 		ret.exp = 1;
 		if (period) {
@@ -100,7 +100,7 @@ static __nsec _timerfd_update(const struct uk_file *f)
 	uk_sys_clock_gettime(d->clkid, &t);
 	now = ukplat_monotonic_clock();
 	st = _timerfd_valnext(&set, &t);
-	deadline = now + st.next;
+	deadline = ukarch_time_nsec_add_sat(now, st.next);
 
 	/* Update val & events */
 	UK_ASSERT(st.exp >= d->total);
@@ -350,8 +350,12 @@ int uk_sys_timerfd_settime(const struct uk_file *f, int flags,
 	if (disarm || abstime) {
 		set = new_value;
 	} else {
+		const struct timespec *value = &new_value->it_value;
+		const __nsec nsec = uk_time_spec_to_nsec_sat(value);
+		const struct timespec duration = uk_time_spec_from_nsec(nsec);
+
 		absset.it_interval = new_value->it_interval;
-		absset.it_value = uk_time_spec_sum(&new_value->it_value, &t);
+		absset.it_value = uk_time_spec_sum(&duration, &t);
 		set = &absset;
 	}
 	if (old_value) {
