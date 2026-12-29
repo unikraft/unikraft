@@ -182,11 +182,14 @@ static inline void pprocess_get(struct posix_process *process)
 	uk_refcount_acquire(&process->refs);
 }
 
-/* Keep the number of a process group or session from being used for a new
- * thread or process. The caller holds pprocess_lock.
+/* Keep the number of a process group, a session or the owner of a file from
+ * being used for a new thread or process. The caller holds pprocess_lock.
  */
-void pprocess_group_id_get_locked(pid_t id);
-void pprocess_group_id_put_locked(pid_t id);
+void pprocess_id_get_locked(pid_t id);
+void pprocess_id_put_locked(pid_t id);
+
+/* Find a member of the process group. The caller holds pprocess_lock. */
+struct posix_process *pprocess_group_member_locked(pid_t pgid);
 
 /* Let a new process join the group and session of its parent, or start both if
  * it has no parent, and leave them again. The caller holds pprocess_lock.

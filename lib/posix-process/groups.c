@@ -24,20 +24,20 @@ void pprocess_groups_join_locked(struct posix_process *process)
 
 	process->pgid = parent ? parent->pgid : process->pid;
 	process->sid = parent ? parent->sid : process->pid;
-	pprocess_group_id_get_locked(process->pgid);
-	pprocess_group_id_get_locked(process->sid);
+	pprocess_id_get_locked(process->pgid);
+	pprocess_id_get_locked(process->sid);
 }
 
 void pprocess_groups_leave_locked(struct posix_process *process)
 {
-	pprocess_group_id_put_locked(process->pgid);
-	pprocess_group_id_put_locked(process->sid);
+	pprocess_id_put_locked(process->pgid);
+	pprocess_id_put_locked(process->sid);
 }
 
 static void groups_set_pgid_locked(struct posix_process *process, pid_t pgid)
 {
-	pprocess_group_id_get_locked(pgid);
-	pprocess_group_id_put_locked(process->pgid);
+	pprocess_id_get_locked(pgid);
+	pprocess_id_put_locked(process->pgid);
 
 	/* A parent can wait for a child in either of the two groups */
 	pprocess_wake_waiters_locked(process);
@@ -46,7 +46,7 @@ static void groups_set_pgid_locked(struct posix_process *process, pid_t pgid)
 }
 
 /* All members of a group are in the same session */
-static struct posix_process *groups_find_member_locked(pid_t pgid)
+struct posix_process *pprocess_group_member_locked(pid_t pgid)
 {
 	struct posix_process *process;
 
@@ -130,7 +130,7 @@ static int groups_setpgid_locked(struct posix_process *this_process,
 
 	/* Start a new group or join one of the session */
 	if (pgid != pid) {
-		member = groups_find_member_locked(pgid);
+		member = pprocess_group_member_locked(pgid);
 		if (!member || member->sid != this_process->sid)
 			return -EPERM;
 	}
@@ -168,14 +168,14 @@ UK_SYSCALL_R_DEFINE(pid_t, setsid)
 
 	flags = pprocess_lock_acquire();
 	/* The group of a leader must not be in two sessions */
-	if (groups_find_member_locked(pid)) {
+	if (pprocess_group_member_locked(pid)) {
 		pprocess_lock_release(flags);
 		return -EPERM;
 	}
 
 	groups_set_pgid_locked(this_process, pid);
-	pprocess_group_id_get_locked(pid);
-	pprocess_group_id_put_locked(this_process->sid);
+	pprocess_id_get_locked(pid);
+	pprocess_id_put_locked(this_process->sid);
 	this_process->sid = pid;
 	pprocess_lock_release(flags);
 

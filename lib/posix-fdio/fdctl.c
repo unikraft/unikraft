@@ -10,12 +10,14 @@
 #define _GNU_SOURCE
 #endif
 
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 
 #include <uk/atomic.h>
 #include <uk/posix-fdio.h>
 #include <uk/print.h>
+#include <uk/spinlock.h>
 
 #include "fdio-impl.h"
 
@@ -57,6 +59,41 @@ int uk_sys_ioctl(struct uk_ofile *of, int cmd, void *arg)
 /* File flags we actually support & care about changing */
 #define _SETFL_MASK (_FCNTL_MASK & UKFD_MODE_MASK)
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD
+static uk_spinlock fdio_owner_lock = UK_SPINLOCK_INITIALIZER();
+
+static int ofile_set_owner(struct uk_ofile *of, struct uk_sigowner owner)
+{
+	struct uk_sigowner prev;
+	unsigned long flags;
+	int rc;
+
+	rc = uk_sigowner_acquire(owner);
+	if (unlikely(rc))
+		return rc;
+
+	uk_spin_lock_irqsave(&fdio_owner_lock, flags);
+	prev = of->signal_owner;
+	of->signal_owner = owner;
+	uk_spin_unlock_irqrestore(&fdio_owner_lock, flags);
+
+	uk_sigowner_release(prev);
+	return 0;
+}
+
+static struct f_owner_ex ofile_get_owner(struct uk_ofile *of)
+{
+	struct f_owner_ex owner;
+	unsigned long flags;
+
+	uk_spin_lock_irqsave(&fdio_owner_lock, flags);
+	owner.type = of->signal_owner.type;
+	owner.pid = uk_sigowner_getid(of->signal_owner);
+	uk_spin_unlock_irqrestore(&fdio_owner_lock, flags);
+	return owner;
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD */
+
 int uk_sys_fcntl(struct uk_ofile *of, int cmd, unsigned long arg)
 {
 	switch (cmd) {
@@ -73,6 +110,46 @@ int uk_sys_fcntl(struct uk_ofile *of, int cmd, unsigned long arg)
 		} while (!uk_compare_exchange_n(&of->mode, &mode, newmode));
 		return 0;
 	}
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD
+	case F_SETOWN:
+	{
+		const int id = (int)arg;
+
+		/* A negative number names a process group */
+		if (unlikely(id == INT_MIN))
+			return -EINVAL;
+		return ofile_set_owner(of, (struct uk_sigowner){
+			.id = id < 0 ? -id : id,
+			.type = id < 0 ? F_OWNER_PGRP : F_OWNER_PID
+		});
+	}
+	case F_GETOWN:
+	{
+		const struct f_owner_ex owner = ofile_get_owner(of);
+
+		return owner.type == F_OWNER_PGRP ? -owner.pid : owner.pid;
+	}
+	case F_SETOWN_EX:
+	{
+		const struct f_owner_ex *owner = (const void *)arg;
+
+		if (unlikely(!owner))
+			return -EFAULT;
+		return ofile_set_owner(of, (struct uk_sigowner){
+			.id = owner->pid,
+			.type = owner->type
+		});
+	}
+	case F_GETOWN_EX:
+	{
+		struct f_owner_ex *owner = (void *)arg;
+
+		if (unlikely(!owner))
+			return -EFAULT;
+		*owner = ofile_get_owner(of);
+		return 0;
+	}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD */
 	case F_SETLK:
 	case F_SETLKW:
 		/* We currently stub file locking; revisit if needed */

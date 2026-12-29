@@ -46,8 +46,8 @@ struct uk_thread *pprocess_thread_main;
 static struct posix_thread *tid_thread[TIDMAP_SIZE];
 static unsigned long tid_map[UK_BITS_TO_LONGS(TIDMAP_SIZE)] = { [0] = 0x01UL };
 
-/* How often processes use a number as the ID of their group or session */
-static unsigned int tid_groups[TIDMAP_SIZE];
+/* How often groups, sessions and owners of files use a number as their ID */
+static unsigned int tid_users[TIDMAP_SIZE];
 
 /* Process Table */
 struct posix_process *pid_process[TIDMAP_SIZE];
@@ -96,14 +96,14 @@ static pid_t find_and_reserve_tid(void)
 	return tid;
 }
 
-/* A number stays reserved while it names a thread, a process, or a group or
- * session that still has a member.
+/* A number stays reserved while it names a thread, a process, a group or
+ * session that still has a member, or the owner of a file.
  */
 static void release_tid_locked(pid_t tid)
 {
 	UK_ASSERT(tid > 0 && tid <= CONFIG_LIBPOSIX_PROCESS_MAX_PID);
 
-	if (!tid_thread[tid] && !pid_process[tid] && !tid_groups[tid])
+	if (!tid_thread[tid] && !pid_process[tid] && !tid_users[tid])
 		uk_clear_bit(tid, tid_map);
 }
 
@@ -116,19 +116,19 @@ static void release_tid(pid_t tid)
 	pprocess_lock_release(flags);
 }
 
-void pprocess_group_id_get_locked(pid_t id)
+void pprocess_id_get_locked(pid_t id)
 {
 	UK_ASSERT(id > 0 && id <= CONFIG_LIBPOSIX_PROCESS_MAX_PID);
 	UK_ASSERT(uk_test_bit(id, tid_map));
 
-	tid_groups[id]++;
+	tid_users[id]++;
 }
 
-void pprocess_group_id_put_locked(pid_t id)
+void pprocess_id_put_locked(pid_t id)
 {
-	UK_ASSERT(tid_groups[id]);
+	UK_ASSERT(tid_users[id]);
 
-	tid_groups[id]--;
+	tid_users[id]--;
 	release_tid_locked(id);
 }
 
