@@ -45,9 +45,13 @@ extern "C" {
 
 struct uk_sched;
 struct uk_thread;
+struct uk_sched_exit_wait;
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
+#if CONFIG_HAVE_SMP
+typedef void (*uk_thread_leave_t)(void *);
+#endif
 
 typedef void (*uk_thread_fn0_t)(void) __noreturn;
 typedef void (*uk_thread_fn1_t)(void *) __noreturn;
@@ -77,6 +81,12 @@ struct uk_thread {
 	} _mem;				/**< Associated allocs (internal!) */
 	uk_thread_gc_t _gc_fn;		/**< Extra gc function (internal!) */
 	void *_gc_argp;			/**< Argument for gc fn (internal!) */
+#if CONFIG_HAVE_SMP
+	uk_thread_leave_t _leave_fn;
+	void *_leave_arg;
+	__u64 _exit_wait_id;
+	struct uk_sched_exit_wait *_waiting_for_exit;
+#endif
 
 	uk_thread_dtor_t dtor;		/**< User provided destructor */
 	void *priv;			/**< Private field, free for use */
@@ -101,6 +111,23 @@ struct uk_thread *uk_thread_current(void)
 {
 	return uk_pcpuvar_current_get(__uk_sched_thread_current);
 }
+
+#if CONFIG_HAVE_SMP
+/**
+ * Call a nonblocking function after the target's stack and TLS are idle.
+ * A self-exit runs it on the auxiliary stack. An external exit runs it
+ * during release after the termination functions have finished.
+ */
+static inline void uk_thread_set_leave_fn(struct uk_thread *thread,
+					  uk_thread_leave_t fn, void *arg)
+{
+	UK_ASSERT(thread != uk_thread_current() || thread->auxsp);
+	UK_ASSERT(!thread->_leave_fn);
+
+	thread->_leave_arg = arg;
+	thread->_leave_fn = fn;
+}
+#endif /* CONFIG_HAVE_SMP */
 
 /**
  * Return thread containing the waitqueue ticket `ticket`.
@@ -174,12 +201,16 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
  */
 #define UK_THREADF_QUEUEABLE  (0x020)
 
+#if CONFIG_HAVE_SMP
+#define UK_THREADF_EXITING     (0x040)
+#define UK_THREADF_KILL_PENDING (0x080)
+#endif
+
 #define uk_thread_is_exited(t)   ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t) (!uk_thread_is_exited(t) \
 				  && ((t)->flags & UK_THREADF_RUNNABLE))
-#define uk_thread_is_blocked(t)  ((t)->flags &				\
-				  (UK_THREADF_EXITED | UK_THREADF_RUNNABLE) == \
-				  0x0)
+#define uk_thread_is_blocked(t) \
+	(((t)->flags & (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) == 0x0)
 #define uk_thread_is_queueable(t) ((t)->flags & UK_THREADF_QUEUEABLE)
 
 #define uk_thread_set_runnable(t) \

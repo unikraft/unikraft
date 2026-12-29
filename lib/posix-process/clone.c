@@ -42,6 +42,7 @@
 #include <uk/arch/ctx.h>
 #include <uk/lcpu.h>
 #include <uk/plat/config.h>
+#include <uk/plat/common/sections.h>
 #include <uk/process.h>
 #include <uk/print.h>
 #include <uk/syscall.h>
@@ -126,11 +127,12 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 {
 	struct posix_process_clone_event_data clone_event;
 	struct posix_process *child_process __maybe_unused;
-	struct posix_process *pprocess;
+	struct posix_process *pprocess = NULL;
 	struct posix_thread *pthread;
+	bool clone_started = false;
 	struct uk_thread *child = NULL;
 	struct uk_thread *t;
-	struct uk_sched *s;
+	struct uk_sched *s, *target;
 	pid_t child_tid;
 	pid_t child_pid;
 	__u64 stack_size;
@@ -247,6 +249,13 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		}
 	}
 
+	pprocess = uk_pprocess_current();
+	UK_ASSERT(pprocess);
+	ret = pprocess_clone_begin(pprocess);
+	if (ret < 0)
+		goto err_out;
+	clone_started = true;
+
 	if ((flags & CLONE_SETTLS)
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	    && (uk_lcpu_sysctx_get(execenv->sysctx, TLSP) == 0x0)
@@ -313,13 +322,11 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		 */
 		child->tlsp = child->uktlsp;
 
-		/* Since we didn't specify a stack to
-		 * uk_thread_create_container2() above,
-		 * we need to assign the stack manually.
+		/* The child borrows its stack from the caller. Do not assign
+		 * it to the child, otherwise it is freed with the child. Only
+		 * inherit the parent's stack allocator because execve() needs
+		 * it to allocate a new stack.
 		 */
-		child->_mem.stack = (void *)stack;
-
-		/* Also inherit the parent's stack allocator */
 		child->_mem.stack_a = t->_mem.stack_a;
 #else /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 		ret = -ENOTSUP;
@@ -341,9 +348,6 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	uk_pr_debug("Child is going to wake up with TLS pointer set to: %p (%s TLS)\n",
 		    (void *) child->tlsp,
 		    (child->tlsp != child->uktlsp) ? "custom" : "Unikraft");
-
-	pprocess = uk_pprocess_current();
-	UK_ASSERT(pprocess);
 
 	if (cl_args->flags & CLONE_THREAD) {
 		pthread = pprocess_create_pthread(pprocess, child);
@@ -371,6 +375,9 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 		goto err_free_child;
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS */
 	}
+	pthread = uk_thread_uktls_var(child, pthread_self);
+	pthread->vfork = !!(flags & CLONE_VFORK);
+
 	child_tid = ukthread2tid(child);
 	child_pid = ukthread2pid(child);
 
@@ -394,22 +401,38 @@ int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 
 	clone_setup_child_ctx(execenv, child, (__uptr)stack);
 
-	uk_thread_set_runnable(child);
+	target = s;
+#if CONFIG_HAVE_SMP && CONFIG_ARCH_X86_64
+	if ((flags & CLONE_THREAD) && !(flags & CLONE_VFORK)) {
+		__uptr pc = uk_lcpu_regs_get(execenv->regs, PC);
 
-	/* Assign the child to the scheduler */
-	ret = uk_sched_thread_add(s, child);
+		if (pc >= __TEXT && pc < __ETEXT)
+			target = uk_sched_select_round_robin(s);
+	}
+#endif
+
+	/* Keep the remote child blocked until its TID stores commit. */
+	if (target == s)
+		uk_thread_set_runnable(child);
+
+	ret = uk_sched_thread_add(target, child);
 	if (unlikely(ret)) {
 		uk_pr_err("Unable to add tid %d to scheduler (%d)\n",
 			  child_tid, ret);
 		goto err_free_child;
 	}
 
-	/* Can't fail past this point, update user parameters */
 	if (flags & CLONE_CHILD_SETTID)
-		*((pid_t *)cl_args->child_tid) = child_tid;
+		__atomic_store_n((pid_t *)cl_args->child_tid, child_tid,
+				 __ATOMIC_RELEASE);
 
 	if (flags & CLONE_PARENT_SETTID)
-		*((pid_t *)cl_args->parent_tid) = child_tid;
+		__atomic_store_n((pid_t *)cl_args->parent_tid, child_tid,
+				 __ATOMIC_RELEASE);
+
+	if (target != s)
+		uk_thread_wake(child);
+	pprocess_clone_end(pprocess);
 
 	/* Set the return value depending on whether
 	 * a thread or a process is created.
@@ -437,9 +460,14 @@ out:
 	return ret;
 
 err_free_child:
-	/* also issues exit events */
+	/* Exit handlers must distinguish rollback from a published TID. */
+	pthread = uk_thread_uktls_var(child, pthread_self);
+	if (pthread)
+		pthread->clone_aborted = true;
 	uk_thread_release(child);
 err_out:
+	if (clone_started)
+		pprocess_clone_end(pprocess);
 	return ret;
 }
 

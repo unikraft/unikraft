@@ -43,6 +43,9 @@
 #include <uk/arch/types.h>
 #include <uk/essentials.h>
 #include <errno.h>
+#if CONFIG_HAVE_SMP
+#include <uk/plat/spinlock.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -98,6 +101,12 @@ struct uk_sched {
 	uk_sched_start_t sched_start;
 
 	/* internal */
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+	__u64 lcpu_idx;
+	struct uk_waitq exit_waitq;
+	struct uk_thread *reaper;
+#endif
 	bool is_started;
 	struct uk_thread_list thread_list;
 	struct uk_thread_list exited_threads;
@@ -128,6 +137,14 @@ static inline void uk_sched_yield(void)
 int uk_sched_thread_add(struct uk_sched *s, struct uk_thread *t);
 
 int uk_sched_thread_remove(struct uk_thread *t);
+
+#if CONFIG_HAVE_SMP
+/* Return the scheduler after it has started on the specified logical CPU. */
+__isr struct uk_sched *uk_sched_get_cpu(__u64 idx);
+unsigned int uk_sched_started_count(void);
+struct uk_sched *uk_sched_select_round_robin(struct uk_sched *fallback);
+__isr void uk_sched_kick_cpu(struct uk_sched *s);
+#endif /* CONFIG_HAVE_SMP */
 
 static inline void uk_sched_thread_blocked(struct uk_thread *t)
 {
@@ -275,8 +292,22 @@ void uk_sched_thread_exit(void) __noreturn;
  */
 void uk_sched_thread_exit2(uk_thread_gc_t gc_fn, void *gc_argp) __noreturn;
 
-/* Terminates another thread */
+/**
+ * Terminate a thread.
+ *
+ * On SMP a remote request returns after removing the thread from the run
+ * and sleep queues. The owning scheduler stops and releases it later.
+ * Callers that need to wait for release must synchronize with a callback.
+ */
 void uk_sched_thread_terminate(struct uk_thread *thread);
+
+/**
+ * Terminate a thread before returning to a caller that owns its resources.
+ * A remote request waits on its caller CPU until the owner releases the thread.
+ * The caller must own termination of a live thread. For a remote thread
+ * it must have interrupts enabled and hold no locks needed by the callbacks.
+ */
+void uk_sched_thread_terminate_sync(struct uk_thread *thread);
 
 #ifdef __cplusplus
 }

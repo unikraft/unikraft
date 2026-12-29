@@ -44,6 +44,7 @@
 #include <uk/assert.h>
 #include <uk/arch/tls.h>
 #include <uk/plat/memory.h>
+#include "thread_state.h"
 
 #if CONFIG_LIBUKSCHED_TCB_INIT && !CONFIG_UKARCH_TLS_HAVE_TCB
 #error CONFIG_LIBUKSCHED_TCB_INIT requires that a TLS contains reserved space for a TCB
@@ -220,11 +221,25 @@ static int _uk_thread_call_termtab(struct uk_thread *child)
 /* Handles to exit state transition and calls termtab */
 void uk_thread_set_exited(struct uk_thread *t)
 {
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s;
+	unsigned long flags;
+#endif
+
 	if (uk_thread_is_exited(t))
 		return;
 
 	_uk_thread_call_termtab(t);
+#if CONFIG_HAVE_SMP
+	flags = uk_lcpu_save_irqf();
+	s = _uk_thread_lock_sched(t);
+#endif
 	t->flags |= UK_THREADF_EXITED;
+#if CONFIG_HAVE_SMP
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+	uk_lcpu_restore_irqf(flags);
+#endif
 }
 
 static void _uk_thread_struct_init(struct uk_thread *t,
@@ -999,11 +1014,18 @@ void uk_thread_release(struct uk_thread *t)
 	void *stack;
 	void *auxstack;
 	void *tls;
+#if CONFIG_HAVE_SMP
+	uk_thread_leave_t leave_fn;
+	void *leave_arg;
+#endif
 
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
+#if CONFIG_HAVE_SMP
+	_uk_sched_cancel_exit_wait(t);
+#endif
 	uk_thread_set_exited(t);
 
 	/* Take copies of associated allocation information.
@@ -1017,6 +1039,10 @@ void uk_thread_release(struct uk_thread *t)
 	auxstack = t->_mem.auxstack;
 	tls_a = t->_mem.uktls_a;
 	tls = t->_mem.uktls;
+#if CONFIG_HAVE_SMP
+	leave_fn = t->_leave_fn;
+	leave_arg = t->_leave_arg;
+#endif
 
 #if CONFIG_LIBUKSCHED_TCB_INIT
 	if (tls_a && tls)
@@ -1024,6 +1050,10 @@ void uk_thread_release(struct uk_thread *t)
 #endif /* CONFIG_LIBUKSCHED_TCB_INIT */
 	if (t->dtor)
 		t->dtor(t);
+#if CONFIG_HAVE_SMP
+	if (leave_fn)
+		leave_fn(leave_arg);
+#endif
 
 	/* Free memory that was allocated by us */
 	if (tls_a   && tls)
@@ -1039,16 +1069,31 @@ void uk_thread_release(struct uk_thread *t)
 void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 {
 	unsigned long flags;
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s;
+#endif
 
 	UK_ASSERT(thread);
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_HAVE_SMP
+	s = _uk_thread_lock_sched(thread);
+	if (!(thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING))) {
+		thread->wakeup_time = until;
+		uk_thread_set_blocked(thread);
+		if (s)
+			uk_sched_thread_blocked(thread);
+	}
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+#else /* !CONFIG_HAVE_SMP */
 	thread->wakeup_time = until;
 	if (uk_thread_is_runnable(thread)) {
 		uk_thread_set_blocked(thread);
 		if (thread->sched)
 			uk_sched_thread_blocked(thread);
 	}
+#endif /* !CONFIG_HAVE_SMP */
 	uk_lcpu_restore_irqf(flags);
 }
 
@@ -1073,11 +1118,6 @@ void uk_thread_wake(struct uk_thread *thread)
 	unsigned long flags;
 
 	flags = uk_lcpu_save_irqf();
-	if (!uk_thread_is_runnable(thread)) {
-		uk_thread_set_runnable(thread);
-		if (thread->sched)
-			uk_sched_thread_woken(thread);
-	}
-	thread->wakeup_time = 0LL;
+	_uk_thread_wake_transition(thread, uk_sched_thread_woken);
 	uk_lcpu_restore_irqf(flags);
 }
