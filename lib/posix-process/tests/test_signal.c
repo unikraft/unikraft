@@ -593,6 +593,97 @@ UK_TESTCASE(posix_process_signal, abandoned_signal_frames)
 	frame_probe = NULL;
 }
 
+static __thread int handler_interrupt_state;
+
+static void signal_capture_interrupt_state(int signum)
+{
+	if (signum == SIGUSR1)
+		handler_interrupt_state =
+			uk_thread_is_interrupted(uk_thread_current());
+}
+
+UK_TESTCASE(posix_process_signal, handler_mask_clears_interruption)
+{
+	struct uk_signal_tdesc *td = uk_pthread_current()->signal;
+	uk_sigset_t initial_mask = td->mask;
+	struct kern_sigaction action = {
+		.ks_handler = signal_capture_interrupt_state,
+		.ks_mask = SIGNAL_SET(SIGUSR2),
+	};
+	struct kern_sigaction old1, old2;
+	pid_t tid = uk_syscall_do_gettid();
+
+	td->mask &= ~(SIGNAL_SET(SIGUSR1) | SIGNAL_SET(SIGUSR2));
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR1, (long)&action,
+						       (long)&old1,
+						       sizeof(action.ks_mask)));
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR2, (long)&action,
+						       (long)&old2,
+						       sizeof(action.ks_mask)));
+	handler_interrupt_state = -1;
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_tkill(tid, SIGUSR1));
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_tkill(tid, SIGUSR2));
+
+	/* The first handler runs with the other queued signal masked. */
+	UK_TEST_EXPECT_ZERO(uk_syscall_r_sigaltstack(0, 0));
+	UK_TEST_EXPECT_SNUM_EQ(handler_interrupt_state, 0);
+	UK_TEST_EXPECT(!uk_thread_is_interrupted(uk_thread_current()));
+
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR1, (long)&old1, 0,
+						       sizeof(action.ks_mask)));
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR2, (long)&old2, 0,
+						       sizeof(action.ks_mask)));
+	td->mask = initial_mask;
+}
+
+static void signal_add_blocked(int signum)
+{
+	pid_t tid = uk_syscall_do_gettid();
+
+	if (signum != SIGUSR1)
+		return;
+
+	/* Only this handler can take the second signal, but it returns first */
+	signal_mask(SIG_UNBLOCK, SIGNAL_SET(SIGUSR2));
+	uk_syscall_do_tkill(tid, SIGUSR2);
+	handler_interrupt_state =
+		uk_thread_is_interrupted(uk_thread_current());
+}
+
+UK_TESTCASE(posix_process_signal, restored_mask_clears_interruption)
+{
+	struct uk_signal_tdesc *td = uk_pthread_current()->signal;
+	uk_sigset_t initial_mask = td->mask;
+	struct kern_sigaction action = { .ks_handler = signal_add_blocked };
+	struct kern_sigaction old1, old2;
+	pid_t tid = uk_syscall_do_gettid();
+	siginfo_t si;
+
+	td->mask &= ~SIGNAL_SET(SIGUSR1);
+	td->mask |= SIGNAL_SET(SIGUSR2);
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR1, (long)&action,
+						       (long)&old1,
+						       sizeof(action.ks_mask)));
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR2, (long)&action,
+						       (long)&old2,
+						       sizeof(action.ks_mask)));
+	handler_interrupt_state = -1;
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_tkill(tid, SIGUSR1));
+	UK_TEST_EXPECT_ZERO(uk_syscall_r_sigaltstack(0, 0));
+
+	/* The mask from before the handler blocks the second signal again */
+	UK_TEST_EXPECT_SNUM_EQ(handler_interrupt_state, 1);
+	UK_TEST_EXPECT(!uk_thread_is_interrupted(uk_thread_current()));
+	UK_TEST_EXPECT_SNUM_EQ(signal_timedwait(SIGNAL_SET(SIGUSR2), &si, 0),
+			       SIGUSR2);
+
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR1, (long)&old1, 0,
+						       sizeof(action.ks_mask)));
+	UK_TEST_EXPECT_ZERO(uk_syscall_do_rt_sigaction(SIGUSR2, (long)&old2, 0,
+						       sizeof(action.ks_mask)));
+	td->mask = initial_mask;
+}
+
 UK_TESTCASE(posix_process_signal, sigaction_mask)
 {
 	struct kern_sigaction ks = {

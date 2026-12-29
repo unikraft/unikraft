@@ -127,6 +127,9 @@ static bool do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 	uk_sigorset(&pthread->signal->mask, &ks.ks_mask);
 	if (!(ks.ks_flags & SA_NODEFER))
 		SET_MASKED(pthread, signum);
+
+	/* The new handler mask can block the signal that woke this thread. */
+	pprocess_signal_is_pending(pthread);
 	return true;
 }
 
@@ -209,6 +212,7 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	}
 
 	pprocess_signal_restore_mask(pthread);
+	pprocess_signal_is_pending(pthread);
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));
