@@ -24,13 +24,20 @@
 	(UK_PAGING_PAGE_SIZE * HEAP_PAGES)
 
 #if CONFIG_LIBUKVMEM
-static inline int pprocess_brk_init_zone(struct posix_process *pprocess)
+int pprocess_brk_init_zone(struct posix_process *pprocess)
 {
+	struct uk_vas *vas = uk_vas_get_active();
+	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
 	__vaddr_t va = UK_PAGING_VADDR_ANY;
 	int rc;
 
-	rc = uk_vma_map_anon(uk_vas_get_active(), &va, HEAP_LEN,
-			     UK_PAGING_PAGE_ATTR_PROT_RW, 0, "brk VMA");
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (vas->cow)
+		rc = uk_vma_map(vas, &va, HEAP_LEN, rw, 0, "brk VMA",
+				&uk_vma_cow_anon_ops, NULL);
+	else
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+		rc = uk_vma_map_anon(vas, &va, HEAP_LEN, rw, 0, "brk VMA");
 	if (unlikely(rc))
 		return rc;
 
@@ -39,7 +46,7 @@ static inline int pprocess_brk_init_zone(struct posix_process *pprocess)
 	return 0;
 }
 #else /* !CONFIG_LIBUKVMEM */
-static inline int pprocess_brk_init_zone(struct posix_process *pprocess)
+int pprocess_brk_init_zone(struct posix_process *pprocess)
 {
 	/* Take a big enough region from the global allocator. */
 	pprocess->brk_ctx.base = uk_palloc(pprocess->_a, HEAP_PAGES);

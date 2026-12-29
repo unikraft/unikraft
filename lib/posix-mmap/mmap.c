@@ -104,14 +104,7 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	}
 
 	if (flags & MAP_ANONYMOUS) {
-		if ((flags & MAP_SHARED) ||
-		    (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE) {
-			/* MAP_SHARED(_VALIDATE): Note, we ignore it for
-			 * anonymous memory since we only have a single
-			 * process. There is no one to share the mapping with.
-			 * It is thus fine to create a private mapping.
-			 */
-		} else if (unlikely(!(flags & MAP_PRIVATE)))
+		if (unlikely(!(flags & (MAP_SHARED | MAP_PRIVATE))))
 			return -EINVAL;
 
 		/* We do not support unrestricted VMAs */
@@ -140,6 +133,14 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 
 		vargs = NULL;
 		vops  = &uk_vma_anon_ops;
+#if CONFIG_LIBUKVMEM_ANON_COW
+		if (vas->cow && lvl == UK_PAGING_PAGE_LEVEL) {
+			if (flags & MAP_SHARED)
+				vops = &uk_vma_shared_anon_ops;
+			else
+				vops = &uk_vma_cow_anon_ops;
+		}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	} else {
 #if CONFIG_LIBPOSIX_FDTAB
 		union uk_shim_file sf;
