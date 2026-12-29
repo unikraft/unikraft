@@ -10,6 +10,9 @@
 #include <uk/essentials.h>
 #include <uk/syscall.h>
 
+/* Signal handlers of applications access the context with the Linux layout */
+UK_CTASSERT(__offsetof(ucontext_t, uc_mcontext) == 176);
+
 void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
 				       ucontext_t *ucontext)
 {
