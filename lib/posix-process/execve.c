@@ -24,6 +24,18 @@ void pprocess_exec_commit(struct posix_process *process)
 	pprocess_lock_release(flags);
 }
 
+void pprocess_exec_unload(struct uk_binfmt_loader_args *args)
+{
+	int rc;
+
+	/* An interpreter that handles the file itself is not remembered */
+	if (!args->loader)
+		return;
+	rc = uk_binfmt_unload(args);
+	if (unlikely(rc))
+		uk_pr_err("%s: Unable to unload (%d)\n", args->pathname, rc);
+}
+
 void __noreturn pprocess_exec_enter(struct ukarch_execenv *execenv)
 {
 #if CONFIG_LIBSYSCALL_SHIM
@@ -93,39 +105,16 @@ switch_ctx:
  */
 static int pprocess_cleanup(struct posix_process *pprocess)
 {
+	int rc;
+
+	rc = pprocess_terminate_threads(pprocess, uk_thread_current(),
+					POSIX_THREAD_EXITED, false);
+	if (unlikely(rc))
+		return rc;
 	pprocess_exec_commit(pprocess);
-	pprocess_terminate_threads(pprocess, uk_thread_current(),
-				   POSIX_THREAD_EXITED, false);
 	return 0;
 }
-#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
-static int pprocess_exec_begin(struct posix_process *process)
-{
-	unsigned long flags;
-	int rc = 0;
-
-	flags = pprocess_lock_acquire();
-	if (process->exiting)
-		rc = -ESRCH;
-	else if (process->executing)
-		rc = -EAGAIN;
-	else
-		process->executing = true;
-	pprocess_lock_release(flags);
-	return rc;
-}
-
-void pprocess_exec_end(struct posix_process *process)
-{
-	unsigned long flags;
-
-	flags = pprocess_lock_acquire();
-	process->executing = false;
-	pprocess_lock_release(flags);
-}
-
-#if !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
 /* Load the program into memory that all processes share */
 static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 			 char *const *argv, char *const *envp)
@@ -223,9 +212,11 @@ static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 	rc = pprocess_raise_execve_event(&event_data);
 	if (unlikely(rc < 0)) {
 		uk_pr_err("execve event error (%d)\n", rc);
-		goto err_free_stack_new;
+		goto err_unload;
 	}
-	pprocess_cleanup(process);
+	rc = pprocess_cleanup(process);
+	if (unlikely(rc))
+		goto err_unload;
 
 	/* Prepare switch to the new context.
 	 *
@@ -247,10 +238,11 @@ static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 			       1, /* keep regs */
 			       execve_ctx_switch,
 			       (long)execenv_new, (long)stack_old);
-	pprocess_exec_end(process);
 	ukarch_ctx_switch(&ctx_old, &loader_args.ctx);
 	UK_BUG(); /* noreturn */
 
+err_unload:
+	pprocess_exec_unload(&loader_args);
 err_free_stack_new:
 	uk_free(this_thread->_mem.stack_a, stack_new);
 
@@ -262,18 +254,9 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		      char *const *, argv,
 		      char *const *, envp)
 {
-	int rc;
-
-	rc = pprocess_exec_begin(uk_pprocess_current());
-	if (rc)
-		return rc;
-
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
-	rc = pprocess_exec_vas(execenv, pathname, argv, envp);
+	return pprocess_exec_vas(execenv, pathname, argv, envp);
 #else /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
-	rc = pprocess_exec(execenv, pathname, argv, envp);
+	return pprocess_exec(execenv, pathname, argv, envp);
 #endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
-
-	pprocess_exec_end(uk_pprocess_current());
-	return rc;
 }

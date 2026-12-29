@@ -132,12 +132,10 @@ void pprocess_id_put_locked(pid_t id)
 	release_tid_locked(id);
 }
 
-static void pprocess_notify_threads_drained(struct posix_process *process)
+void pprocess_notify_threads_drained(struct posix_process *process)
 {
-	while (process->thread_waiters) {
-		process->thread_waiters--;
-		uk_semaphore_up(&process->threads_drained);
-	}
+	uk_store_n(&process->drain_events, process->drain_events + 1);
+	uk_waitq_wake_up(&process->threads_drained);
 }
 
 int pprocess_clone_begin(struct posix_process *process,
@@ -150,10 +148,8 @@ int pprocess_clone_begin(struct posix_process *process,
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	*group_seq = process->group_signal_seq;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-	if (process->exiting)
+	if (process->exiting || pprocess_thread_exits(uk_pthread_current()))
 		rc = -ESRCH;
-	else if (process->executing)
-		rc = -EAGAIN;
 	else
 		process->clones++;
 	pprocess_lock_release(flags);
@@ -209,7 +205,7 @@ bool pprocess_claim_process_exit(struct posix_process *pprocess)
 	UK_ASSERT(pprocess);
 
 	flags = pprocess_lock_acquire();
-	claimed = !pprocess->exiting && !pprocess->executing &&
+	claimed = !pprocess->exiting &&
 		  pprocess->state == POSIX_PROCESS_RUNNING;
 	if (claimed)
 		pprocess->exiting = true;
@@ -434,7 +430,8 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 	uk_semaphore_init(&pprocess->exit_semaphore, 0);
-	uk_semaphore_init(&pprocess->threads_drained, 0);
+	uk_waitq_init(&pprocess->threads_drained);
+	pprocess->drain_events = 0;
 
 	/* Check if we have a pthread structure already for this thread
 	 * or if we need to allocate one

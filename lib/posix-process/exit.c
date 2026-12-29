@@ -346,20 +346,30 @@ static bool pthread_terminate_remote_locked(struct posix_thread *pthread,
 }
 #endif /* CONFIG_HAVE_SMP */
 
-void pprocess_terminate_threads(struct posix_process *process,
-				struct uk_thread *keep,
-				enum posix_thread_state state, bool force)
+int pprocess_terminate_threads(struct posix_process *process,
+			       struct uk_thread *keep,
+			       enum posix_thread_state state, bool force)
 {
 	struct uk_thread *self = uk_thread_current();
 	struct posix_thread *pt, *next, *victim;
 	unsigned long flags;
 	bool pending, retry;
+	unsigned int events;
+
+	UK_ASSERT(!keep || keep == self);
 
 	do {
 		victim = NULL;
 		retry = false;
 
 		flags = pprocess_lock_acquire();
+		/* An exit goes first until all other threads are gone */
+		if (keep && (process->exiting ||
+			     pprocess_thread_exits(uk_pthread_current()))) {
+			pprocess_lock_release(flags);
+			return -ESRCH;
+		}
+
 		pending = process->clones || process->thread_exits;
 		uk_pprocess_foreach_pthread(process, pt, next) {
 			if (pt->thread == keep)
@@ -387,8 +397,7 @@ void pprocess_terminate_threads(struct posix_process *process,
 
 		if (victim)
 			pprocess_claim_pthread_locked(victim);
-		else if (pending && !retry)
-			process->thread_waiters++;
+		events = process->drain_events;
 		pprocess_lock_release(flags);
 
 		if (victim)
@@ -396,8 +405,12 @@ void pprocess_terminate_threads(struct posix_process *process,
 		else if (retry)
 			uk_sched_thread_sleep(EXIT_POLL_NSEC);
 		else if (pending)
-			uk_semaphore_down(&process->threads_drained);
+			uk_waitq_wait_event(&process->threads_drained,
+					    uk_load_n(&process->drain_events) !=
+					    events);
 	} while (pending);
+
+	return 0;
 }
 
 #if CONFIG_LIBSYSCALL_SHIM

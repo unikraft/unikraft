@@ -20,6 +20,7 @@
 #include <uk/refcount.h>
 #include <uk/semaphore.h>
 #include <uk/thread.h>
+#include <uk/wait.h>
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 #include <uk/mutex.h>
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
@@ -92,14 +93,13 @@ struct posix_process {
 	struct posix_itimer real_timer;
 #endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 	struct uk_semaphore exit_semaphore;
-	struct uk_semaphore threads_drained;
+	struct uk_waitq threads_drained;
+	unsigned int drain_events; /* Written under pprocess_lock. */
 	unsigned int thread_exits;
-	unsigned int thread_waiters;
 	unsigned int clones;
 	enum posix_process_state state;
 	bool exiting;
 	bool execed; /* runs another program than the one it was cloned with */
-	bool executing;
 	__u64 exit_signal;
 	int exit_status;
 #if CONFIG_LIBUKVMEM_THREAD_VAS
@@ -217,6 +217,11 @@ struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 						 bool *became_empty);
 int pprocess_clone_begin(struct posix_process *process, __u64 *group_seq);
 void pprocess_clone_end(struct posix_process *process);
+
+/* Let the threads that wait for the end of others look again. The caller holds
+ * pprocess_lock.
+ */
+void pprocess_notify_threads_drained(struct posix_process *process);
 void pprocess_claim_pthread_locked(struct posix_thread *pthread);
 
 /**
@@ -227,19 +232,21 @@ void pprocess_claim_pthread_locked(struct posix_thread *pthread);
  * it releases everything that the system call holds. Other threads are
  * terminated.
  *
- * Returns once the threads have released their resources. The caller prevents
- * that the process gets new threads.
+ * Returns once the threads have released their resources.
  *
  * @param process The process
- * @param keep    A thread that does not end, NULL if all threads end. If the
- *                current thread ends, it only loses its pthread.
+ * @param keep    The current thread if it starts a program, NULL if the process
+ *                exits. Then, the current thread also loses its pthread.
  * @param state   The state of the threads at the end
  * @param force   Terminate threads in system calls as well. Whatever they
  *                hold stays held.
+ * @return 0 on success, -ESRCH if the current thread cannot start a program
+ *         because another thread ends the process or starts a program itself.
+ *         An exit does not fail.
  */
-void pprocess_terminate_threads(struct posix_process *process,
-				struct uk_thread *keep,
-				enum posix_thread_state state, bool force);
+int pprocess_terminate_threads(struct posix_process *process,
+			       struct uk_thread *keep,
+			       enum posix_thread_state state, bool force);
 
 /* Check if the thread was asked to exit */
 static inline bool pprocess_thread_exits(struct posix_thread *pthread)
@@ -476,18 +483,6 @@ void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
 			      struct ukarch_execenv *execenv,
 			      __uptr ip, __uptr sp);
 
-#if CONFIG_HAVE_SMP
-/**
- * INTERNAL. Allow new threads and an exit of the process after an execve()
- *
- * The execve() system call does this if it fails. A successful one has to call
- * it before the calling thread continues with the new program.
- *
- * @param process process of the calling thread
- */
-void pprocess_exec_end(struct posix_process *process);
-#endif /* CONFIG_HAVE_SMP */
-
 /**
  * INTERNAL. Remember that a process runs a new program
  *
@@ -503,6 +498,15 @@ void pprocess_exec_commit(struct posix_process *process);
  * @param pthread the calling thread
  */
 void pprocess_exec_wake_parent(struct posix_thread *pthread);
+
+struct uk_binfmt_loader_args;
+
+/**
+ * INTERNAL. Release a loaded program that does not start.
+ *
+ * @param args arguments that the program was loaded with
+ */
+void pprocess_exec_unload(struct uk_binfmt_loader_args *args);
 
 /**
  * INTERNAL. Enter the new program at the end of a successful execve().

@@ -138,18 +138,6 @@ static void exec_vas_enter(struct uk_vas *vas)
 			 vas, rc);
 }
 
-static void exec_unload(struct uk_binfmt_loader_args *args)
-{
-	int rc;
-
-	/* An interpreter that handles the file itself is not remembered */
-	if (!args->loader)
-		return;
-	rc = uk_binfmt_unload(args);
-	if (unlikely(rc))
-		uk_pr_err("%s: Unable to unload (%d)\n", args->pathname, rc);
-}
-
 /* The loader maps the program into the active address space. Meanwhile, the
  * process keeps the one of the caller.
  */
@@ -231,9 +219,13 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 		goto err_unload;
 	}
 
+	rc = pprocess_terminate_threads(process, self, POSIX_THREAD_EXITED,
+					false);
+	if (unlikely(rc))
+		goto err_unload;
+
 	/* From here on, there is no caller to return to */
 	pprocess_exec_commit(process);
-	pprocess_terminate_threads(process, self, POSIX_THREAD_EXITED, false);
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 	pprocess_brk_replace_zone(process, brk);
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
@@ -251,13 +243,12 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 	 */
 	memcpy(execenv, execenv_new, sizeof(*execenv));
 	uk_free(a, execenv_new);
-	pprocess_exec_end(process);
 	pprocess_exec_enter(execenv);
 
 err_unload:
 	caller = self->vas;
 	exec_vas_enter(vas);
-	exec_unload(&args);
+	pprocess_exec_unload(&args);
 	exec_vas_enter(caller);
 err_put_vas:
 	uk_vas_put(vas);
