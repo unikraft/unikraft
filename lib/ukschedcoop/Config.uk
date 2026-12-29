@@ -5,6 +5,19 @@ config LIBUKSCHEDCOOP
 	select LIBUKSCHED
 	select LIBUKLCPU
 
+config LIBUKSCHEDCOOP_HALT_POLL
+	bool "Poll for new threads before an idle CPU halts"
+	depends on LIBUKSCHEDCOOP && HAVE_SMP
+	help
+	  Let an idle CPU wait actively for up to 200 us before it halts.
+	  Another CPU can then wake up a thread there without an interrupt.
+	  In a virtual machine, this also avoids VM exits. The time adapts
+	  to how long the CPU was idle before and drops to 0 if it is
+	  mostly idle.
+
+	  This makes frequent wakeups between CPUs faster, but an idle CPU
+	  uses more CPU time on the host. If unsure, say N.
+
 config LIBUKSCHEDCOOP_TEST
 	bool "Enable cooperative scheduler unit tests"
 	depends on LIBUKSCHEDCOOP && LIBUKTEST

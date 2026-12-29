@@ -29,6 +29,7 @@
  * The scheduler is non-preemptive (cooperative), and schedules according
  * to Round Robin algorithm.
  */
+#include <uk/arch/time.h>
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
 #include <uk/plat/memory.h>
@@ -241,6 +242,62 @@ static __noreturn void schedcoop_reaper_fn(void *arg)
 }
 #endif /* CONFIG_HAVE_SMP */
 
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+#define HALT_POLL_START	ukarch_time_usec_to_nsec((__nsec)50)
+#define HALT_POLL_MAX	ukarch_time_usec_to_nsec((__nsec)200)
+
+static unsigned int schedcoop_idle_state(struct schedcoop *c)
+{
+	return c->poll_time ? UK_SCHED_IDLE_POLLING : UK_SCHED_IDLE_HALTED;
+}
+
+/* Wait for a new thread before the CPU halts. Return false if the CPU has to
+ * halt. This must be called with interrupts disabled.
+ */
+static bool schedcoop_poll(struct schedcoop *c, __nsec now, __nsec wake_up_time)
+{
+	unsigned int *idle_state = &c->sched.idle_state;
+	unsigned int state = UK_SCHED_IDLE_POLLING;
+	__nsec until = now + c->poll_time;
+
+	if (!c->poll_time)
+		return false;
+	if (wake_up_time)
+		until = MIN(until, wake_up_time);
+
+	/* Interrupt handlers can wake up threads, too */
+	uk_lcpu_enable_irq();
+	while (__atomic_load_n(idle_state, __ATOMIC_ACQUIRE) == state &&
+	       ukplat_monotonic_clock() < until)
+		uk_arch_spinwait();
+	uk_lcpu_disable_irq();
+
+	/* The next wakeup sends an interrupt, which ends the halt */
+	return !__atomic_compare_exchange_n(idle_state, &state,
+					    UK_SCHED_IDLE_HALTED, false,
+					    __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);
+}
+
+/* Adapt the time for polling to how long the CPU was idle. It grows while the
+ * CPU gets a new thread within the maximum time and shrinks otherwise.
+ */
+static void schedcoop_poll_adapt(struct schedcoop *c, __nsec idle_since)
+{
+	__nsec idle = ukplat_monotonic_clock() - idle_since;
+
+	if (idle > HALT_POLL_MAX)
+		c->poll_time = c->poll_time > HALT_POLL_START ?
+			       c->poll_time / 2 : 0;
+	else if (idle > c->poll_time)
+		c->poll_time = MIN(MAX(c->poll_time * 2, HALT_POLL_START),
+				   HALT_POLL_MAX);
+}
+#else /* !CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
+#define schedcoop_idle_state(c)			UK_SCHED_IDLE_HALTED
+#define schedcoop_poll(c, now, wake_up_time)	false
+#define schedcoop_poll_adapt(c, idle_since)	do {} while (0)
+#endif /* !CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
+
 static __noreturn void idle_thread_fn(void *argp)
 {
 	struct schedcoop *c = (struct schedcoop *) argp;
@@ -259,10 +316,10 @@ static __noreturn void idle_thread_fn(void *argp)
 		ukarch_spin_lock(&c->sched.lock);
 		runnable = !UK_TAILQ_EMPTY(&c->run_queue);
 		wake_up_time = c->idle_return_time;
-		/* A thread that is added from now on needs an interrupt */
+		/* A thread that is added from now on has to wake up this CPU */
 		if (!runnable)
 			__atomic_store_n(&c->sched.idle_state,
-					 UK_SCHED_IDLE_HALTED,
+					 schedcoop_idle_state(c),
 					 __ATOMIC_RELAXED);
 		ukarch_spin_unlock(&c->sched.lock);
 		if (runnable) {
@@ -294,13 +351,16 @@ static __noreturn void idle_thread_fn(void *argp)
 		now = ukplat_monotonic_clock();
 
 		if (!wake_up_time || wake_up_time > now) {
-			if (wake_up_time)
-				uk_lcpu_halt_irq_until(wake_up_time);
-			else
-				uk_lcpu_halt_irq();
+			if (!schedcoop_poll(c, now, wake_up_time)) {
+				if (wake_up_time)
+					uk_lcpu_halt_irq_until(wake_up_time);
+				else
+					uk_lcpu_halt_irq();
+			}
 
 			/* handle pending events if any */
 			uk_lcpu_irqs_handle_pending();
+			schedcoop_poll_adapt(c, now);
 		}
 
 #if CONFIG_HAVE_SMP

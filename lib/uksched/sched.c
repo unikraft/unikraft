@@ -79,17 +79,31 @@ __isr void uk_sched_kick_cpu(struct uk_sched *s)
 {
 	__u64 target = __atomic_load_n(&s->lcpu_idx, __ATOMIC_RELAXED);
 	unsigned int count = 1;
+	unsigned int state;
 
-	if (target == uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx) ||
-	    uk_sched_get_cpu(target) != s)
+	if (uk_sched_get_cpu(target) != s)
 		return;
 
 	/* The caller added a thread while it held the lock. The CPU announces
 	 * that it halts while it holds the lock and has not found a thread.
 	 * If it still runs, it will see the new thread.
 	 */
-	if (__atomic_load_n(&s->idle_state, __ATOMIC_RELAXED) ==
-	    UK_SCHED_IDLE_RUNNING)
+	state = __atomic_load_n(&s->idle_state, __ATOMIC_RELAXED);
+	if (state == UK_SCHED_IDLE_RUNNING)
+		return;
+
+	/* This can also be the current CPU if an interrupt handler wakes up a
+	 * thread. If the exchange fails, the CPU was woken up already or stops
+	 * polling.
+	 */
+	if (state == UK_SCHED_IDLE_POLLING &&
+	    (__atomic_compare_exchange_n(&s->idle_state, &state,
+					 UK_SCHED_IDLE_RUNNING, false,
+					 __ATOMIC_RELEASE, __ATOMIC_RELAXED) ||
+	     state == UK_SCHED_IDLE_RUNNING))
+		return;
+
+	if (target == uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx))
 		return;
 
 	(void)uk_lcpu_wakeup(&target, &count);

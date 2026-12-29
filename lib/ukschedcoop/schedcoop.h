@@ -23,6 +23,9 @@ struct schedcoop {
 
 	struct uk_thread idle;
 	__nsec idle_return_time;
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+	__nsec poll_time;	/* used only by the idle thread */
+#endif /* CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 	__nsec ts_prev_switch;
 };
 

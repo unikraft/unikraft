@@ -97,6 +97,8 @@ enum uk_sched_idle_state {
 	UK_SCHED_IDLE_HALTED = 0,
 	/* It looks for new threads before it halts */
 	UK_SCHED_IDLE_RUNNING,
+	/* It waits until this state is set to UK_SCHED_IDLE_RUNNING */
+	UK_SCHED_IDLE_POLLING,
 };
 #endif /* CONFIG_HAVE_SMP */
 
