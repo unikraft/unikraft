@@ -365,6 +365,13 @@ extract_section(struct cpio_ilist *ilist,
 			uk_pr_info("Inode %u has already been linked by %s, creating new hardlink at %s\n",
 				   ino, elm->path, fullpath);
 			rc = uk_syscall_do_link(elm->path, fullpath);
+			if (rc == -EEXIST) {
+				uk_pr_info("Path exists, trying removal\n");
+				rc = try_remove(fullpath);
+				if (!rc)
+					rc = uk_syscall_do_link(elm->path,
+								fullpath);
+			}
 			if (unlikely(rc)) {
 				uk_pr_err("Failed to create new hard link %s (from %s).\n",
 					  fullpath, elm->path);
@@ -417,6 +424,37 @@ extract_section(struct cpio_ilist *ilist,
 }
 
 /**
+ * Advances past an end-of-archive marker to the next archive in the buffer.
+ * There may be several, with zero padding in between.
+ *
+ * @param headerp
+ *  Pointer to the trailer header; gets advanced to the next archive's first
+ *  header, or set to NULL if no further archive follows.
+ * @param eof
+ *  Pointer to the first byte after end of file.
+ */
+static void
+skip_to_next_archive(const struct uk_cpio_header **headerp, const char *eof)
+{
+	const struct uk_cpio_header *header = *headerp;
+	const char *next;
+
+	next = (const char *)UKCPIO_NEXT(header,
+					 UKCPIO_U32FIELD(header->namesize),
+					 UKCPIO_U32FIELD(header->filesize));
+	while (next < eof && !*next)
+		next++;
+	next = UKCPIO_ALIGN_UP(next);
+
+	if (next + sizeof(*header) > eof ||
+	    !ukcpio_valid_magic((const struct uk_cpio_header *)next)) {
+		*headerp = NULL;
+		return;
+	}
+	*headerp = (const struct uk_cpio_header *)next;
+}
+
+/**
  * Extracts a CPIO section to the dest directory.
  *
  * @param headerp
@@ -437,8 +475,8 @@ process_section(struct cpio_ilist *ilist,
 {
 	const struct uk_cpio_header *header = *headerp;
 
-	if (unlikely((char *)header >= eof ||
-		     UKCPIO_FILENAME(header) > eof)) {
+	/* At least the name of the end-of-archive marker must fit */
+	if (unlikely(UKCPIO_FILENAME(header) + sizeof("TRAILER!!!") > eof)) {
 		uk_pr_err("Truncated CPIO header at %p", header);
 		return -UKCPIO_INVALID_HEADER;
 	}
@@ -447,7 +485,9 @@ process_section(struct cpio_ilist *ilist,
 		return -UKCPIO_INVALID_HEADER;
 	}
 	if (unlikely(UKCPIO_ISLAST(header))) {
-		*headerp = NULL;
+		/* The next archive may reuse inode numbers */
+		UK_SLIST_INIT(&ilist->elms);
+		skip_to_next_archive(headerp, eof);
 		return UKCPIO_SUCCESS;
 	}
 	return extract_section(ilist, headerp, fullpath, eof, prefixlen);
@@ -461,6 +501,7 @@ ukcpio_extract(const char *dest, const void *buf, size_t buflen)
 	};
 	enum ukcpio_error error = UKCPIO_SUCCESS;
 	const struct uk_cpio_header *header = buf;
+	const char *eof = (const char *)buf + buflen;
 	size_t max_alloc, destlen;
 	char pathbuf[PATH_MAX];
 	struct uk_alloc *a;
@@ -514,7 +555,7 @@ ukcpio_extract(const char *dest, const void *buf, size_t buflen)
 	while (header && error == UKCPIO_SUCCESS) {
 		error = process_section(&ilist,
 					&header, pathbuf,
-					(char *)header + buflen, destlen);
+					eof, destlen);
 	}
 
 	uk_free(a, region_base);
