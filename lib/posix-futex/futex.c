@@ -47,6 +47,7 @@
 
 #include <linux/futex.h>
 #include <uk/syscall.h>
+#include <uk/arch.h>
 #include <uk/atomic.h>
 #include <uk/thread.h>
 #include <uk/list.h>
@@ -56,6 +57,7 @@
 #include <uk/sched.h>
 #include <uk/assert.h>
 #include <uk/print.h>
+#include <uk/plat/config.h>
 #include <uk/plat/spinlock.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
@@ -378,6 +380,21 @@ static void futex_clear_child_tid(void *arg)
 	futex_wake((__u32 *)tid, 1);
 }
 
+#if CONFIG_HAVE_SMP
+/* Check if the exit of the thread can still use its own stack and TLS. In a
+ * binary system call, the thread has left both already.
+ */
+static bool futex_thread_stack_in_use(struct uk_thread *thread)
+{
+	if (thread != uk_thread_current())
+		return true;
+
+	return thread->auxsp &&
+	       (!SP_IN_AUXSP(uk_arch_read_sp(), thread->auxsp) ||
+		uk_lcpu_tlsp_get() != thread->uktlsp);
+}
+#endif /* CONFIG_HAVE_SMP */
+
 static int pthread_exit_handler(void *arg)
 {
 	unsigned long irqf;
@@ -407,8 +424,11 @@ static int pthread_exit_handler(void *arg)
 	if (!clear_ref || event_data->clone_aborted)
 		return 0;
 
+	/* The address can be in the heap, which is released when the process
+	 * exits. Only wait until the thread is gone if this is necessary.
+	 */
 #if CONFIG_HAVE_SMP
-	if (child != uk_thread_current() || child->auxsp) {
+	if (futex_thread_stack_in_use(child)) {
 		uk_thread_set_leave_fn(child, futex_clear_child_tid, clear_ref);
 		return 0;
 	}
