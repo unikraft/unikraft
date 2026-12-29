@@ -37,6 +37,7 @@
 #include <uk/alloc.h>
 #include <uk/print.h>
 #include <uk/lcpu.h>
+#include <uk/plat/spinlock.h>
 #include <uk/intctlr.h>
 #include <uk/bus.h>
 #include <uk/bitops.h>
@@ -74,6 +75,7 @@ struct virtio_mmio_device {
 	unsigned long irq;
 	void *base;
 	struct pf_device *pfdev;
+	__spinlock vqs_lock;
 };
 
 #define to_virtio_mmio_device(_dev) \
@@ -267,7 +269,6 @@ static int vm_interrupt(void *opaque)
 	struct virtio_mmio_device *vm_dev = opaque;
 	unsigned long status;
 	unsigned long flags;
-	int rc = 0;
 	struct virtqueue *vq;
 
 	/* Read and acknowledge interrupts */
@@ -288,20 +289,15 @@ static int vm_interrupt(void *opaque)
 			       vm_dev);
 	}
 
-	if (likely(status & VIRTIO_MMIO_INT_VRING)) {
-		flags = uk_lcpu_save_irqf();
-		UK_TAILQ_FOREACH(vq, &vm_dev->vdev.vqs, next) {
-			rc |= virtqueue_ring_interrupt(vq);
-		}
-		uk_lcpu_restore_irqf(flags);
+	if (!(status & VIRTIO_MMIO_INT_VRING))
+		return 0;
 
-		/* If this is a virtio interrupt, then it MUST
-		 * be handled by one of the drivers.
-		 */
-		UK_ASSERT(rc);
-	}
+	ukplat_spin_lock_irqsave(&vm_dev->vqs_lock, flags);
+	UK_TAILQ_FOREACH(vq, &vm_dev->vdev.vqs, next)
+		virtqueue_ring_interrupt(vq);
+	ukplat_spin_unlock_irqrestore(&vm_dev->vqs_lock, flags);
 
-	return rc;
+	return 1;
 }
 
 
@@ -360,12 +356,44 @@ static struct virtqueue *vm_setup_vq(struct virtio_dev *vdev,
 		virtio_mmio_cwrite32(vm_dev->base, VIRTIO_MMIO_QUEUE_READY, 1);
 	}
 
-	flags = uk_lcpu_save_irqf();
+	ukplat_spin_lock_irqsave(&vm_dev->vqs_lock, flags);
 	UK_TAILQ_INSERT_TAIL(&vm_dev->vdev.vqs, vq, next);
-	uk_lcpu_restore_irqf(flags);
+	ukplat_spin_unlock_irqrestore(&vm_dev->vqs_lock, flags);
 
 err_exit:
 	return vq;
+}
+
+static void vm_release_vq(struct virtio_dev *vdev, struct virtqueue *vq,
+			  struct uk_alloc *a)
+{
+	struct virtio_mmio_device *vm_dev = to_virtio_mmio_device(vdev);
+	unsigned int reg = vm_dev->version == 1 ? VIRTIO_MMIO_QUEUE_PFN :
+						  VIRTIO_MMIO_QUEUE_READY;
+	unsigned long flags;
+
+	/* Release only before the device starts or after it has stopped.
+	 * A running backend can keep using a ring after QueueReady is cleared,
+	 * and clearing the legacy PFN can reset the whole device.
+	 */
+	if (vm_get_status(vdev) & VIRTIO_CONFIG_STATUS_DRIVER_OK)
+		return;
+
+	virtio_mmio_cwrite32(vm_dev->base, VIRTIO_MMIO_QUEUE_SEL, vq->queue_id);
+	if (virtio_mmio_cread32(vm_dev->base, reg)) {
+		virtio_mmio_cwrite32(vm_dev->base, reg, 0);
+		if (unlikely(virtio_mmio_cread32(vm_dev->base, reg))) {
+			uk_pr_err("Virtio-MMIO queue %u is still active\n",
+				  vq->queue_id);
+			return;
+		}
+	}
+
+	ukplat_spin_lock_irqsave(&vm_dev->vqs_lock, flags);
+	UK_TAILQ_REMOVE(&vm_dev->vdev.vqs, vq, next);
+	ukplat_spin_unlock_irqrestore(&vm_dev->vqs_lock, flags);
+
+	virtqueue_destroy(VIRTIO_MMIO_VRING_ALIGN, vq, a);
 }
 
 static int vm_find_vqs(struct virtio_dev *vdev, __u16 num_vqs, __u16 *qdesc_size)
@@ -417,6 +445,7 @@ static struct virtio_config_ops virtio_mmio_config_ops = {
 	.features_set	= vm_set_features,
 	.vqs_find	= vm_find_vqs,
 	.vq_setup	= vm_setup_vq,
+	.vq_release	= vm_release_vq,
 };
 
 #if CONFIG_LIBVIRTIO_MMIO_FDT
@@ -495,6 +524,7 @@ int virtio_mmio_add_dev(struct pf_device *pfdev)
 
 	/* Fetch Pf Device information */
 	vm_dev->pfdev = pfdev;
+	ukarch_spin_init(&vm_dev->vqs_lock);
 	vm_dev->base = (void *)pfdev->base;
 	vm_dev->vdev.cops = &virtio_mmio_config_ops;
 	vm_dev->name = "virtio_mmio";
