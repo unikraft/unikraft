@@ -42,6 +42,7 @@
 #include <uk/config.h>
 #include <uk/print.h>
 #include <uk/syscall.h>
+#include <uk/timeutil.h>
 
 #if CONFIG_HAVE_SCHED
 #include <uk/sched.h>
@@ -54,9 +55,8 @@
 /* Workaround until Unikraft changes interface for something more
  * sensible
  */
-static void __spin_wait(__nsec nsec)
+static void __spin_wait(__nsec until)
 {
-	__nsec until = ukplat_monotonic_clock() + nsec;
 	unsigned long flags;
 
 	flags = uk_lcpu_save_irqf();
@@ -68,20 +68,25 @@ static void __spin_wait(__nsec nsec)
 
 int uk_sys_nanosleep(const struct timespec *req, struct timespec *rem)
 {
-	__nsec before, after, diff, nsec;
+	__nsec before, after, diff, nsec, deadline;
 
 	if (!req || req->tv_nsec < 0 || req->tv_nsec > 999999999) {
 		return -EINVAL;
 	}
 
-	nsec = (__nsec) req->tv_sec * 1000000000L;
-	nsec += req->tv_nsec;
 	before = ukplat_monotonic_clock();
+	/* Negative values still wrap around, see issue #2056. */
+	if (req->tv_sec < 0)
+		deadline = before + uk_time_spec_to_nsec(req);
+	else
+		deadline = uk_time_spec_deadline_sat(req, before);
+	nsec = deadline - before;
 
 #if CONFIG_HAVE_SCHED
-	uk_sched_thread_sleep(nsec);
+	uk_thread_block_until(uk_thread_current(), deadline);
+	uk_sched_yield();
 #else
-	__spin_wait(nsec);
+	__spin_wait(deadline);
 #endif
 
 	after = ukplat_monotonic_clock();
