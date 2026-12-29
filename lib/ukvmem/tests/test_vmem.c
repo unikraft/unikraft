@@ -13,9 +13,13 @@
 #include <uk/list.h>
 #include <uk/print.h>
 #include <uk/alloc.h>
+#include <uk/atomic.h>
 #include <uk/falloc.h>
+#include <uk/lcpu.h>
 #include <uk/nofault.h>
 #include <uk/paging.h>
+#include <uk/paging/batch.h>
+#include <uk/vmem/vma_ops.h>
 #include <uk/arch/limits.h>
 
 #define MAPPING_BASE CONFIG_LIBUKVMEM_DEFAULT_BASE
@@ -803,5 +807,159 @@ UK_TESTCASE(ukvmem, test_vma_replace)
 
 	uk_vmem_test_vas_clean(vas);
 }
+
+#if CONFIG_HAVE_SMP && CONFIG_ARCH_X86_64 && CONFIG_LIBUKPLAT_NATIVE_EXCEPT
+struct nested_completion_probe {
+	struct uk_vas vas;
+	struct uk_falloc fa;
+	struct uk_falloc *backing;
+	__paddr_t retire_frame;
+	__vaddr_t inner;
+	unsigned int inner_faults;
+	bool was_completing;
+	bool completion_irqs;
+};
+
+static int nested_completion_alloc(struct uk_falloc *fa, __paddr_t *paddr,
+				   unsigned long pages, unsigned long flags)
+{
+	struct nested_completion_probe *probe;
+
+	probe = __containerof(fa, struct nested_completion_probe, fa);
+	return probe->backing->falloc(probe->backing, paddr, pages, flags);
+}
+
+static int nested_completion_free(struct uk_falloc *fa, __paddr_t paddr,
+				  unsigned long pages)
+{
+	struct nested_completion_probe *probe;
+
+	probe = __containerof(fa, struct nested_completion_probe, fa);
+	if (paddr == probe->retire_frame) {
+		probe->retire_frame = UK_PAGING_PADDR_INV;
+		probe->was_completing = probe->vas.completing != 0;
+		probe->completion_irqs = !uk_lcpu_irqs_disabled();
+		uk_store_n((__u64 *)probe->inner, 3);
+	}
+	return probe->backing->ffree(probe->backing, paddr, pages);
+}
+
+static int nested_completion_fault(struct uk_vma *vma,
+				   struct uk_vm_fault *fault)
+{
+	struct uk_pagetable *pt = vma->vas->pt;
+	struct nested_completion_probe *probe;
+	struct uk_paging_batch *batch;
+
+	probe = __containerof(pt->fa, struct nested_completion_probe, fa);
+	if (fault->type & UK_VMA_FAULT_NONPRESENT) {
+		if (fault->vbase == probe->inner && fault->regs)
+			probe->inner_faults++;
+		return uk_vma_anon_ops.fault(vma, fault);
+	}
+
+	/* The protection fault replaces a present PTE and records a flush.
+	 * Queue a test frame to regain control during the batch completion.
+	 */
+	batch = pt->batch;
+	UK_ASSERT(batch && batch->count < UK_PAGING_BATCH_INLINE);
+	batch->frames[batch->count++] = (struct uk_paging_batch_frame) {
+		.paddr = probe->retire_frame,
+		.level = UK_PAGING_PAGE_LEVEL,
+	};
+	return 0;
+}
+
+static const struct uk_vma_ops nested_completion_ops = {
+	.fault = nested_completion_fault,
+	.unmap = uk_vma_op_unmap,
+};
+
+UK_TESTCASE(ukvmem, nested_fault_during_completion)
+{
+	const __sz size = UK_PAGING_PAGE_SIZE;
+	struct uk_vas *kernel = uk_vmem_test_vas_init();
+	struct uk_pagetable pt;
+	struct nested_completion_probe probe = {
+		.fa = {
+			.falloc = nested_completion_alloc,
+			.ffree = nested_completion_free,
+		},
+		.backing = kernel->pt->fa,
+		.retire_frame = UK_PAGING_PADDR_INV,
+	};
+	__vaddr_t addr = UK_PAGING_VADDR_ANY;
+	__vaddr_t outer, inner;
+	__u64 outer_value, inner_value = 0;
+	int rc;
+
+	UK_TEST_EXPECT(!uk_lcpu_irqs_disabled());
+	if (uk_lcpu_irqs_disabled())
+		return;
+	rc = uk_vma_reserve(kernel, &addr, 2 * size);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	rc = uk_paging_pt_clone(&pt, kernel->pt, 0);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto unreserve;
+	pt.fa = &probe.fa;
+	rc = uk_vas_init(&probe.vas, &pt, kernel->a);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto free_pt;
+
+	outer = addr;
+	inner = addr + size;
+	probe.inner = inner;
+	rc = uk_vma_map(&probe.vas, &outer, size, PROT_RW, UK_VMA_MAP_POPULATE,
+			NULL, &nested_completion_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto destroy_vas;
+	rc = uk_vma_map(&probe.vas, &inner, size, PROT_RW, 0, NULL,
+			&nested_completion_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto destroy_vas;
+	rc = uk_paging_page_set_attr(&pt, outer, 1, PROT_R, 0);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		goto destroy_vas;
+	probe.retire_frame = uk_falloc(probe.backing, 1);
+	UK_TEST_EXPECT(probe.retire_frame != UK_PAGING_PADDR_INV);
+	if (probe.retire_frame == UK_PAGING_PADDR_INV)
+		goto destroy_vas;
+
+	rc = uk_vas_set_active(&probe.vas);
+	if (!rc) {
+		uk_store_n((__u64 *)outer, 7);
+		outer_value = uk_load_n((__u64 *)outer);
+		if (probe.inner_faults)
+			inner_value = uk_load_n((__u64 *)inner);
+		if (unlikely(uk_vas_set_active(kernel)))
+			UK_CRASH("Cannot restore kernel address space\n");
+		UK_TEST_EXPECT_SNUM_EQ(outer_value, 7);
+		UK_TEST_EXPECT_SNUM_EQ(inner_value, 3);
+		UK_TEST_EXPECT_SNUM_EQ(probe.inner_faults, 1);
+		UK_TEST_EXPECT(probe.was_completing);
+		UK_TEST_EXPECT(probe.completion_irqs);
+		UK_TEST_EXPECT_ZERO(probe.vas.completing);
+		UK_TEST_EXPECT(!uk_lcpu_irqs_disabled());
+	}
+	UK_TEST_EXPECT_ZERO(rc);
+	if (probe.retire_frame != UK_PAGING_PADDR_INV)
+		uk_ffree(probe.backing, probe.retire_frame, 1);
+destroy_vas:
+	uk_vas_destroy(&probe.vas);
+free_pt:
+	pt.fa = probe.backing;
+	rc = uk_paging_pt_free(&pt, UK_PAGING_PAGE_FLAG_KEEP_FRAMES);
+	UK_TEST_EXPECT_ZERO(rc);
+unreserve:
+	UK_TEST_EXPECT_ZERO(uk_vma_unmap(kernel, addr, 2 * size, 0));
+}
+#endif /* SMP with native x86 exceptions */
 
 uk_testsuite_register(ukvmem, NULL);
