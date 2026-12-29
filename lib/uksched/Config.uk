@@ -23,4 +23,9 @@ config LIBUKSCHED_STATS
 	help
 		Provide scheduler stats via ukstore
 
+config LIBUKSCHED_TEST
+	bool "Enable unit tests"
+	depends on LIBUKBOOT_INITSCHED
+	select LIBUKTEST
+
 endif

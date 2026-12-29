@@ -28,6 +28,9 @@ void uk_fdio_statx_cpyout(struct stat *statbuf,
 /* Internal syscalls */
 /* I/O */
 
+/* Wait for readiness after an I/O operation returned EAGAIN. */
+int uk_sys_wait_io(const struct uk_file *file, uk_pollevent events);
+
 ssize_t uk_sys_preadv(struct uk_ofile *of, const struct iovec *iov, int iovcnt,
 		      off_t offset);
 

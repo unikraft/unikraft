@@ -58,6 +58,11 @@ void _uk_mutex_lock_wait(struct uk_mutex *m, __uptr tid, __uptr v)
 			continue;
 		}
 
+#if CONFIG_HAVE_SMP
+		/* The owner can reacquire with the old unmarked value. */
+		v |= _UK_MUTEX_CONTESTED;
+#endif
+
 		/* From this point, we know that the other side will also go
 		 * through the waitq spinlock.
 		 * Wait until something changed, and retry locking the mutex.

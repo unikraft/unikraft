@@ -35,17 +35,14 @@
 
 #include <uk/test.h>
 
+#include <errno.h>
+#include <stdbool.h>
+#include <uk/arch/types.h>
 #include <time.h>
 
 #include <linux/futex.h>
 #include <uk/syscall.h>
 #include <uk/sched.h>
-
-#if defined(__X86_32__) || defined(__x86_64__)
-#define NR_FUTEX	202
-#elif (defined __ARM_32__) || (defined __ARM_64__)
-#define NR_FUTEX	240
-#endif
 
 struct test_args {
 	uint32_t num_iterations;
@@ -101,7 +98,7 @@ static int futex(uint32_t *uaddr, int futex_op, uint32_t val,
 		 const struct timespec *timeout, uint32_t *uaddr2,
 		 uint32_t val3)
 {
-	return uk_syscall(NR_FUTEX, uaddr, futex_op, val, timeout, uaddr2,
+	return uk_syscall(SYS_futex, uaddr, futex_op, val, timeout, uaddr2,
 			  val3);
 }
 
@@ -202,6 +199,27 @@ UK_TESTCASE(posix_futex_testsuite, test_wait_timeout)
 
 	UK_TEST_EXPECT_SNUM_EQ(ret, -1);
 	UK_TEST_EXPECT_SNUM_EQ(errno, ETIMEDOUT);
+}
+
+UK_TESTCASE(posix_futex_testsuite, test_interrupted_wait)
+{
+	const struct timespec timeout = { .tv_sec = 1 };
+	struct uk_thread *current = uk_thread_current();
+	uint32_t futex = 0;
+
+	for (int i = 0; i < 2; i++) {
+		uk_thread_interrupt(current);
+		UK_TEST_EXPECT_SNUM_EQ(
+			uk_syscall_r_futex((long)&futex, FUTEX_WAIT, 0,
+					   i ? (long)&timeout : 0, 0, 0),
+			-EINTR);
+		UK_TEST_EXPECT(!uk_thread_is_interrupted(current));
+
+		/* The interrupted waiter must not take a wakeup */
+		UK_TEST_EXPECT_ZERO(uk_syscall_r_futex((long)&futex,
+						       FUTEX_WAKE, 1, 0, 0,
+						       0));
+	}
 }
 
 UK_TESTCASE(posix_futex_testsuite, test_wake_no_waiters)
@@ -440,6 +458,61 @@ UK_TESTCASE(posix_futex_testsuite, test_cmp_requeue_two_waiters_one_waker)
 	UK_TEST_EXPECT_SNUM_EQ(rets[3][0], 1);
 
 	UK_TEST_EXPECT_SNUM_EQ(var_to_change, 3);
+}
+
+struct timeout_waiter {
+	__u32 *address;
+	int result;
+	int error;
+	bool done;
+};
+
+static __noreturn void timeout_waiter_fn(void *arg)
+{
+	const struct timespec limit = { .tv_nsec = 100000000 };
+	struct timeout_waiter *waiter = arg;
+
+	waiter->result = futex(waiter->address, FUTEX_WAIT, 0, &limit, NULL, 0);
+	waiter->error = errno;
+	waiter->done = true;
+	uk_sched_thread_exit();
+}
+
+UK_TESTCASE(posix_futex_testsuite, test_requeued_waiter_times_out)
+{
+	__u32 source = 0, destination = 0;
+	struct timeout_waiter first = { .address = &source };
+	struct timeout_waiter second = { .address = &source };
+	const struct timespec *one = (const struct timespec *)1;
+	struct uk_sched *scheduler = uk_sched_current();
+	struct uk_thread *thread;
+
+	thread = uk_sched_thread_create(scheduler, timeout_waiter_fn, &first,
+					"first-waiter");
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread)
+		return;
+
+	thread = uk_sched_thread_create(scheduler, timeout_waiter_fn, &second,
+					"requeued-waiter");
+	UK_TEST_EXPECT_NOT_NULL(thread);
+	if (!thread) {
+		uk_sched_yield();
+		futex(&source, FUTEX_WAKE, 1, NULL, NULL, 0);
+		uk_sched_yield();
+		return;
+	}
+
+	uk_sched_yield();
+	UK_TEST_EXPECT_SNUM_EQ(futex(&source, FUTEX_CMP_REQUEUE, 1, one,
+				     &destination, 0), 2);
+
+	uk_sched_thread_sleep(200000000);
+	UK_TEST_EXPECT(first.done);
+	UK_TEST_EXPECT(second.done);
+	UK_TEST_EXPECT_SNUM_EQ(first.result, 0);
+	UK_TEST_EXPECT_SNUM_EQ(second.result, -1);
+	UK_TEST_EXPECT_SNUM_EQ(second.error, ETIMEDOUT);
 }
 
 uk_testsuite_register(posix_futex_testsuite, NULL);

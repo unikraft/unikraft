@@ -32,10 +32,12 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <stdbool.h>
 #include <sys/mman.h>
 #include <uk/alloc.h>
 #include <string.h>
 #include <uk/syscall.h>
+#include <uk/plat/spinlock.h>
 
 struct mmap_addr {
 	void *begin;
@@ -44,6 +46,7 @@ struct mmap_addr {
 };
 
 static struct mmap_addr *mmap_addr;
+static __spinlock mmap_lock = UKARCH_SPINLOCK_INITIALIZER();
 
 /**
  * This is not a correct implementation of mmap. It is just a trick that works
@@ -66,7 +69,10 @@ static struct mmap_addr *mmap_addr;
 UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 		int, flags, int, fildes, off_t, off)
 {
-	struct mmap_addr *tmp = mmap_addr, *last = NULL, *new = NULL;
+	struct mmap_addr *entry, **slot, *new;
+	unsigned long irqf;
+	bool found = false;
+	void *mem;
 
 	if (!len) {
 		errno = EINVAL;
@@ -85,16 +91,20 @@ UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 			!(flags & (MAP_NORESERVE|MAP_ANON|MAP_PRIVATE)))
 		return MAP_FAILED;
 
-	while (tmp) {
-		if (addr) {
-			if (addr >= tmp->begin && addr < tmp->end)
-				return addr;
+	if (addr) {
+		ukplat_spin_lock_irqsave(&mmap_lock, irqf);
+		for (entry = mmap_addr; entry; entry = entry->next) {
+			if (addr >= entry->begin && addr < entry->end) {
+				found = true;
+				break;
+			}
 		}
-		last = tmp;
-		tmp = tmp->next;
+		ukplat_spin_unlock_irqrestore(&mmap_lock, irqf);
+		if (found)
+			return addr;
 	}
 
-	void *mem = uk_memalign(uk_alloc_get_default(), __PAGE_SIZE, len);
+	mem = uk_memalign(uk_alloc_get_default(), __PAGE_SIZE, len);
 	if (!mem) {
 		errno = ENOMEM;
 		return MAP_FAILED;
@@ -113,10 +123,11 @@ UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 	new->begin = mem;
 	new->end = mem + len;
 	new->next = NULL;
-	if (!mmap_addr)
-		mmap_addr = new;
-	else
-		last->next = new;
+	ukplat_spin_lock_irqsave(&mmap_lock, irqf);
+	for (slot = &mmap_addr; *slot; slot = &(*slot)->next)
+		;
+	*slot = new;
+	ukplat_spin_unlock_irqrestore(&mmap_lock, irqf);
 	return mem;
 }
 
@@ -133,7 +144,8 @@ UK_SYSCALL_DEFINE(void*, mmap, void*, addr, size_t, len, int, prot,
 
 UK_SYSCALL_DEFINE(int, munmap, void*, addr, size_t, len)
 {
-	struct mmap_addr *tmp = mmap_addr, *prev = NULL;
+	struct mmap_addr **slot, *entry;
+	unsigned long irqf;
 
 	if (!len) {
 		errno = EINVAL;
@@ -143,27 +155,22 @@ UK_SYSCALL_DEFINE(int, munmap, void*, addr, size_t, len)
 	if (!addr)
 		return 0;
 
-	while (tmp) {
-		if (addr >= tmp->begin && addr < tmp->end) {
-			/* We cannot release only some part of the allocation.
-			 * In that case, pretend we have done it and hope
-			 * everything will be fine
-			 */
-			if (len != (__uptr)tmp->end - (__uptr)tmp->begin)
-				return 0;
+	ukplat_spin_lock_irqsave(&mmap_lock, irqf);
+	for (slot = &mmap_addr; (entry = *slot); slot = &entry->next) {
+		if (addr >= entry->begin && addr < entry->end)
+			break;
+	}
 
-			/* Caller wants to unmap the whole region. Easy! */
-			if (!prev)
-				mmap_addr = tmp->next;
-			else
-				prev->next = tmp->next;
+	/* A partial unmap leaves the region in the list. */
+	if (entry && len == (__uptr)entry->end - (__uptr)entry->begin)
+		*slot = entry->next;
+	else
+		entry = NULL;
+	ukplat_spin_unlock_irqrestore(&mmap_lock, irqf);
 
-			uk_free(uk_alloc_get_default(), tmp);
-			uk_free(uk_alloc_get_default(), addr);
-			return 0;
-		}
-
-		tmp = tmp->next;
+	if (entry) {
+		uk_free(uk_alloc_get_default(), entry);
+		uk_free(uk_alloc_get_default(), addr);
 	}
 
 	/* No matching region found. But it is ok anyway */

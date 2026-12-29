@@ -13,4 +13,9 @@ config LIBUKSPARSEBUF_IMPL_RBTREE
 
 endchoice
 
+config LIBUKSPARSEBUF_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
 endif
