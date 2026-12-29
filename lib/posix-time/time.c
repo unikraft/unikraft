@@ -43,6 +43,10 @@
 #include <uk/print.h>
 #include <uk/syscall.h>
 
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+#include <uk/process/itimer.h>
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
+
 #if CONFIG_HAVE_SCHED
 #include <uk/sched.h>
 #else
@@ -316,11 +320,19 @@ UK_SYSCALL_R_DEFINE(int, setitimer, int, which,
 		    const struct itimerval *, new_value,
 		    struct itimerval *, old_value)
 {
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+	return uk_process_setitimer(which, new_value, old_value);
+#else /* !CONFIG_LIBPOSIX_PROCESS_ITIMER */
 	UK_WARN_STUBBED();
 	return 0;
+#endif /* !CONFIG_LIBPOSIX_PROCESS_ITIMER */
 }
 
 UK_SYSCALL_R_DEFINE(int, getitimer, int, which, struct itimerval *, value)
 {
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+	return uk_process_getitimer(which, value);
+#else /* !CONFIG_LIBPOSIX_PROCESS_ITIMER */
 	return -ENOTSUP;
+#endif /* !CONFIG_LIBPOSIX_PROCESS_ITIMER */
 }

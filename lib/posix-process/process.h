@@ -63,6 +63,17 @@ enum posix_process_state {
 	POSIX_PROCESS_KILLED,         /* terminated by signal */
 };
 
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+/* Protected by pprocess_lock. */
+struct posix_itimer {
+	__nsec deadline;
+	__nsec interval;
+	__nsec retry;
+	bool active;
+	bool pending;
+};
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
+
 struct posix_process {
 	pid_t pid;
 	pid_t pgid; /* process group */
@@ -76,6 +87,9 @@ struct posix_process {
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+	struct posix_itimer real_timer;
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 	struct uk_semaphore exit_semaphore;
 	struct uk_semaphore threads_drained;
 	unsigned int thread_exits;
@@ -184,6 +198,11 @@ void pprocess_groups_leave_locked(struct posix_process *process);
  * pprocess_lock.
  */
 void pprocess_wake_waiters_locked(struct posix_process *child);
+
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+/* Arms a periodic timer again after its signal left the queue. */
+void pprocess_itimer_dequeued_locked(struct posix_process *process);
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 
 void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);

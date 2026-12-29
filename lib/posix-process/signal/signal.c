@@ -90,6 +90,10 @@ static struct uk_signal *signal_dequeue_locked(struct posix_process *proc,
 				   __ATOMIC_RELEASE);
 		signal_update_interrupted_locked(proc);
 	}
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+	if (signum == SIGALRM)
+		pprocess_itimer_dequeued_locked(proc);
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 	return sig;
 }
 

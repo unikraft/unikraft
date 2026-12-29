@@ -111,6 +111,16 @@ config LIBPOSIX_PROCESS_SIGNAL
 	select LIBUKLOCK
 	select LIBUKLOCK_SEMAPHORE
 
+config LIBPOSIX_PROCESS_ITIMER
+	bool "Process real-time interval timers"
+	depends on LIBPOSIX_PROCESS_SIGNAL && HAVE_SCHED
+	select LIBPOSIX_TIME
+	help
+		Deliver SIGALRM for alarm() and for setitimer() with
+		ITIMER_REAL. One kernel thread serves the timers of all
+		processes. Without this option alarm() and setitimer()
+		have no effect.
+
 config LIBPOSIX_PROCESS_ARCH_PRCTL
 	bool "arch_prctl() system call"
 	depends on ARCH_X86_64
