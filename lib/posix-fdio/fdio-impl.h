@@ -9,8 +9,10 @@
 
 #include <fcntl.h>
 
+#include <uk/atomic.h>
 #include <uk/posix-fd.h>
 #include <uk/mutex.h>
+#include <uk/spinlock.h>
 
 /* Open file helpers */
 
@@ -27,5 +29,31 @@
 
 #define _of_lock(of) uk_mutex_lock(&(of)->lock)
 #define _of_unlock(of) uk_mutex_unlock(&(of)->lock)
+
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD
+/* Protects the owners of all open files */
+extern uk_spinlock fdio_owner_lock;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD */
+
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+/* Start or stop to send SIGIO for the file, that is, set or clear O_ASYNC */
+int fdio_sigio_set(struct uk_ofile *of, bool enable);
+
+static inline unsigned int fdio_sigio_flag(struct uk_ofile *of)
+{
+	return uk_load_n(&of->sigio) ? O_ASYNC : 0;
+}
+#else /* !CONFIG_LIBPOSIX_FDIO_SIGIO */
+static inline int fdio_sigio_set(struct uk_ofile *of __unused,
+				 bool enable __unused)
+{
+	return 0;
+}
+
+static inline unsigned int fdio_sigio_flag(struct uk_ofile *of __unused)
+{
+	return 0;
+}
+#endif /* !CONFIG_LIBPOSIX_FDIO_SIGIO */
 
 #endif /* __UK_POSIX_FDIO_IMPL_H__ */

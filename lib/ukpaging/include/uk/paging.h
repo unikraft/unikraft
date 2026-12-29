@@ -24,6 +24,9 @@
 #include <uk/plat/pal/tlb.h>
 
 #if CONFIG_LIBUKPAGING
+#if CONFIG_HAVE_SMP && !__ASSEMBLY__
+#include <uk/arch/spinlock.h>
+#endif /* CONFIG_HAVE_SMP && !__ASSEMBLY__ */
 #include <uk/pt.h>
 
 #include <uk/pal/addr.h>
@@ -314,12 +317,27 @@ extern "C" {
 #if CONFIG_LIBUKPAGING
 
 struct uk_falloc;
+#if CONFIG_HAVE_SMP
+struct uk_paging_batch;
+#endif /* CONFIG_HAVE_SMP */
 
 struct uk_pagetable {
 	/** The page table hierarchy (see libukpt) */
 	struct uk_pt pt;
 
 	struct uk_falloc *fa;
+#if CONFIG_HAVE_SMP
+	__spinlock lock;
+	/* Used only while the page table lock is held. */
+	struct uk_paging_batch *batch;
+#endif /* CONFIG_HAVE_SMP */
+#if CONFIG_LIBUKPAGING_SHARED
+	/* The source and interval are immutable while the table is live. */
+	struct uk_pagetable *shared_source;
+	unsigned int shared_first;
+	unsigned int shared_count;
+	unsigned int shared_users;
+#endif /* CONFIG_LIBUKPAGING_SHARED */
 
 #ifdef CONFIG_LIBUKPAGING_STATS
 	unsigned long nr_lx_pages[UK_PAL_PT_LEVELS];
@@ -458,8 +476,12 @@ void uk_paging_tlb_flush(void)
 }
 
 /**
- * Returns the active page table (the one that defines the virtual address
- * space at the moment of the execution of this function).
+ * Returns the page table registered on the calling CPU, or NULL if this CPU
+ * has not activated a page table through the paging library yet.
+ *
+ * A secondary CPU started directly with uk_lcpu_start() must call
+ * uk_paging_pt_set_active() before using operations that require an active
+ * page table, even if the hardware already has one loaded.
  */
 struct uk_pagetable *uk_paging_pt_get_active(void);
 
@@ -537,10 +559,28 @@ int uk_paging_pt_add_mem(struct uk_pagetable *pt, __paddr_t start, __sz len);
 int uk_paging_pt_clone(struct uk_pagetable *pt, struct uk_pagetable *pt_src,
 		       unsigned long flags);
 
+#if CONFIG_LIBUKPAGING_SHARED
+/**
+ * Clone a page table, sharing the existing non-leaf root entries covering
+ * [start, start+len). The interval must span whole root entries. The caller
+ * keeps the source alive until the clone is inactive and freed. Shared entries
+ * may only be changed through the owning table. Other leaves, as with a regular
+ * clone, alias the source frames.
+ */
+int uk_paging_pt_clone_shared(struct uk_pagetable *pt,
+			      struct uk_pagetable *source,
+			      __vaddr_t start, __sz len);
+
+/** Return the page table responsible for mappings at vaddr. */
+struct uk_pagetable *uk_paging_pt_get_owner(struct uk_pagetable *pt,
+					    __vaddr_t vaddr);
+#endif /* CONFIG_LIBUKPAGING_SHARED */
+
 /**
  * Frees the given page table by recursively releasing the page table hierarchy
  * and all mapped physical memory. Mapped physical memory not belonging to the
- * page table is not freed.
+ * page table is not freed. The caller must prevent activation and use of
+ * the table while freeing it.
  *
  * @param pt
  *   The page table hierarchy to release
@@ -572,7 +612,7 @@ int uk_paging_pt_free(struct uk_pagetable *pt, unsigned long flags);
  * @param[out] pt_vaddr
  *   The virtual address of the page table where the translation ended. Can be
  *   NULL. Can be used with uk_paging_pte_write() and UK_PAL_PT_Lx_IDX() to
- *   update the PTE.
+ *   update the PTE when the caller serializes access to that table.
  * @param[out] pte
  *   The PTE where the translation ended. Can be NULL.
  *
@@ -588,6 +628,9 @@ struct uk_paging_page_mapx;
 /**
  * Page mapper function that allows controlling the mappings that are created
  * in a call to uk_paging_page_mapx().
+ * On SMP it runs with the page-table lock held and local IRQs masked.
+ * The callback must avoid calling paging functions that acquire the
+ * page-table lock. It may inspect the existing PTE with uk_paging_pte_read().
  *
  * @param pt
  *   The page table that the mapping is done in
@@ -626,11 +669,28 @@ struct uk_paging_page_mapx {
 	uk_paging_page_mapx_func_t map;
 	/** Optional user context */
 	void *ctx;
+#if CONFIG_LIBUKPAGING_MAPX_RESULT
+	/**
+	 * Optional result of each mapper invocation, under the page table
+	 * lock. Zero means the proposed PTE was written. An error or mapper
+	 * control code means it was not. This callback must not reenter
+	 * paging or wait for TLB invalidation.
+	 */
+	void (*result)(struct uk_pagetable *pt, __vaddr_t vaddr,
+		       __vaddr_t table, unsigned int level, int status,
+		       void *ctx);
+#endif /* CONFIG_LIBUKPAGING_MAPX_RESULT */
 };
 
 /**
  * Creates a mapping from a range of contiguous virtual addresses to a range of
  * physical addresses using the specified attributes.
+ *
+ * On SMP the caller must serialize updates to the same virtual range until
+ * the operation returns. The page-table lock can be released before remote
+ * CPUs finish invalidating translations. On x86, call operations that can
+ * wait for remote invalidation in thread context with local interrupts
+ * enabled and all caller locks released.
  *
  * @param pt
  *   The page table instance on which to operate
@@ -677,8 +737,8 @@ struct uk_paging_page_mapx {
  *   Note that, if the PTE currently present in the page table already points to
  *   a valid mapping (i.e., UK_PAL_PT_Lx_PTE_PRESENT() returns a non-zero
  *   value), no new physical memory will be allocated. Instead, the physical
- *   address will remain unchanged. It is the mapper's responsibilty to properly
- *   free the referenced physical memory, if the physical address is changed.
+ *   address will remain unchanged. If the mapper replaces the physical
+ *   address, the caller can release the original frame after this call returns.
  *
  *   Before calling the page mapper, existing large pages may be split up if a
  *   smaller page size is enforced.
@@ -705,6 +765,9 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
  * the underlying frames. The operation skips address ranges that do not have a
  * valid mapping.
  *
+ * The range ownership and remote invalidation rules of uk_paging_page_mapx()
+ * also apply to this operation.
+ *
  * @param pt
  *   The page table instance on which to operate
  * @param vaddr
@@ -729,6 +792,8 @@ int uk_paging_page_mapx(struct uk_pagetable *pt, __vaddr_t vaddr,
  * @return
  *   0 on success, a non-zero value otherwise. May fail if:
  *   - the virtual address is not aligned to the page size
+ *   - SMP deferred frame storage could not be allocated. Mappings already
+ *     removed before this error still complete invalidation and release.
  *   - the platform rejected the operation
  *
  *   Note that it is not an error to unmap physical memory not previously being
@@ -745,6 +810,9 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
  * Sets new attributes for a range of continuous virtual addresses. The
  * operation skips address ranges that do not have a valid mapping.
  *
+ * The range ownership and remote invalidation rules of uk_paging_page_mapx()
+ * also apply to this operation.
+ *
  * @param pt
  *   The page table instance on which to operate
  * @param vaddr
@@ -759,6 +827,9 @@ int uk_paging_page_unmap(struct uk_pagetable *pt, __vaddr_t vaddr,
  *   The page size can be specified with UK_PAGING_PAGE_FLAG_SIZE(). If
  *   UK_PAGING_PAGE_FLAG_FORCE_SIZE is not specified, the range is split into
  *   pages of the largest sizes that satisfy the requested operation.
+ *
+ *   With SMP, calls that invalidate remote translations require thread context
+ *   with interrupts enabled and no locks held that could prevent IPI delivery.
  *
  * @return
  *   0 on success, a non-zero value otherwise. May fail if:

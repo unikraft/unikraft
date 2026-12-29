@@ -14,4 +14,9 @@ config LIBUKINTCTLR_MAX_HANDLERS_PER_IRQ
 	int "Maximum number of handlers per IRQ"
 	default 8
 
+config LIBUKINTCTLR_TEST
+	bool "Enable interrupt controller API unit tests"
+	depends on LIBUKTEST && (LIBUKINTCTLR_XPIC || LIBUKINTCTLR_GIC)
+	default LIBUKTEST_ALL
+
 endif

@@ -30,6 +30,7 @@ if LIBUKALLOC
 	config LIBUKALLOC_IFSTATS_PERLIB
 		bool "Per-library statistics"
 		default n
+		select LIBUKPCPUVAR if HAVE_SMP
 		depends on LIBUKALLOC_IFSTATS
 		help
 			Additionally compute per-library statistics. This is

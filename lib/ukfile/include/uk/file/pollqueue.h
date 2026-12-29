@@ -321,6 +321,22 @@ int _uk_pollq_wait(struct uk_pollq *q, uk_pollevent req, __nsec deadline)
 }
 
 /**
+ * INTERNAL. Like `_uk_pollq_wait`, but `uk_thread_interrupt()` ends the wait
+ * as well, which counts as awoken.
+ */
+static inline
+int _uk_pollq_wait_interruptible(struct uk_pollq *q, uk_pollevent req,
+				 __nsec deadline)
+{
+	(void)uk_or(&q->waitmask, req);
+	uk_waitq_set_cookie(req);
+	return !uk_waitq_wait_deadline_interruptible_locked(&q->waitq, deadline,
+							    uk_rwlock_rlock,
+							    uk_rwlock_runlock,
+							    &q->waitlock);
+}
+
+/**
  * Poll for the events in `req`, returning the present levels of events.
  *
  * May yield execution or acquire locks, but will never wait on events.
@@ -371,6 +387,42 @@ uk_pollevent uk_pollq_poll_until(struct uk_pollq *q, uk_pollevent req,
 	if ((ev = _uk_pollq_lock(q, req, f)))
 		return ev;
 	while (_uk_pollq_wait(q, req, deadline)) {
+		if ((ev = _uk_pollq_poll_locked(q, req, f)))
+			break;
+	}
+	uk_rwlock_runlock(&q->waitlock);
+	return ev;
+}
+
+/**
+ * Poll for the events in `req`, blocking until `deadline`, an event is set or
+ * `uk_thread_interrupt()` is called for the current thread.
+ *
+ * Events that are set take precedence over an interruption. If there are none,
+ * `uk_thread_is_interrupted()` tells an interruption from a timeout.
+ *
+ * @param q Target queue.
+ * @param req Events to poll for.
+ * @param deadline Max number of nanoseconds to wait for, or 0 if forever
+ *
+ * @return
+ *   Bitwise AND between `req` and the events set in `q`, or 0 if timed out or
+ *   interrupted
+ */
+static inline
+uk_pollevent uk_pollq_poll_interruptible_until(struct uk_pollq *q,
+					       uk_pollevent req,
+					       __nsec deadline,
+					       const struct uk_file *f)
+{
+	uk_pollevent ev;
+
+	if ((ev = _uk_pollq_poll_immediate(q, req)))
+		return ev;
+	if ((ev = _uk_pollq_lock(q, req, f)))
+		return ev;
+	while (!uk_thread_is_interrupted(uk_thread_current()) &&
+	       _uk_pollq_wait_interruptible(q, req, deadline)) {
 		if ((ev = _uk_pollq_poll_locked(q, req, f)))
 			break;
 	}
