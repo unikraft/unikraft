@@ -228,6 +228,15 @@ int virtiofs_fuse_init(struct virtiofs_fuse_dev *fdev)
 		goto err_destroy;
 	}
 
+#if VIRTIOFS_IOMEM_PINNED
+	fdev->iomem_max_write = 4096;
+	if (paylen >= FIELDLEN(struct fuse_init_out, max_write) &&
+	    out.max_write)
+		fdev->iomem_max_write =
+			MIN(out.max_write, UINT32_MAX -
+			    sizeof(struct fuse_in_header) -
+			    sizeof(struct fuse_write_in));
+#endif
 	return 0;
 
 err_destroy:

@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/uio.h>
 
+#include <uk/atomic.h>
 #include <uk/rwlock.h>
 #include <uk/file/pollqueue.h>
 #include <uk/file/statx.h>
@@ -55,7 +56,11 @@ enum uk_file_mem_op {
 	UKFILE_MEM_ACQUIRE,
 	UKFILE_MEM_RELEASE,
 	UKFILE_MEM_BUFCOUNT,
-	UKFILE_MEM_GIFT
+	UKFILE_MEM_GIFT,
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	UKFILE_MEM_PIN,
+	UKFILE_MEM_UNPIN,
+#endif
 };
 
 /**
@@ -77,6 +82,17 @@ enum uk_file_mem_op {
  *     only at page granularity
  *   - `iov` and `iovcnt` are ignored
  *   - always succeeds
+ *
+ * - UKFILE_MEM_PIN: Like ACQUIRE, but guarantee owned, eagerly resident
+ *   backing until UNPIN, even if the file is truncated. UNPIN accepts the
+ *   acquired range in full. Drivers return -ENODEV if they cannot provide
+ *   this backing and -ENXIO if the request extends past the last file page.
+ *   Both operations require page-aligned offsets and lengths, exclusive
+ *   access and a context in which file I/O can sleep. PIN alone does not
+ *   grant write access.
+ *   Callers must mark the file with uk_file_state_mmap_mark_writable() before
+ *   installing a writable translation. UNPIN records an error from final
+ *   writeback in the file state and releases the backing even on failure.
  *
  * - UKFILE_MEM_RETRIEVE: Retrieve previously ACQUIREd backing memory regions
  *   for file contents starting at `off` going for `len` bytes.
@@ -211,6 +227,12 @@ struct uk_file_ops {
 struct uk_file_state {
 	/* Synchronization for higher-level operations */
 	struct uk_rwlock iolock;
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	/* Marked before installing writable mapped pages. */
+	unsigned int mmap_writable;
+	/* Serialized by iolock. */
+	int mmap_writeback_error;
+#endif
 	/* Polling & events */
 	struct uk_pollq pollq;
 	/* Voluntary locks (flock) */
@@ -413,6 +435,40 @@ int uk_file_ctl(const struct uk_file *f, int fam, int req,
 	return f->ops->ctl(f, fam, req, arg1, arg2, arg3);
 }
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+static inline void uk_file_state_mmap_mark_writable(struct uk_file_state *st)
+{
+	uk_store_n(&st->mmap_writable, 1);
+}
+
+static inline int uk_file_state_mmap_writable(const struct uk_file_state *st)
+{
+	return uk_load_n(&st->mmap_writable);
+}
+
+static inline
+void uk_file_state_mmap_record_error(struct uk_file_state *st, int error)
+{
+	if (!st->mmap_writeback_error)
+		st->mmap_writeback_error = error;
+}
+
+/* The caller holds the file write lock. */
+static inline int uk_file_mmap_sync(const struct uk_file *f, int full)
+{
+	int error = f->state->mmap_writeback_error;
+	int rc;
+
+	f->state->mmap_writeback_error = 0;
+	rc = uk_file_ctl(f, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC, full, 0, 0);
+	if (error) {
+		uk_file_state_mmap_record_error(f->state, rc);
+		return error;
+	}
+	return rc;
+}
+#endif /* CONFIG_LIBUKFILE_PINNED_MMAP */
+
 /* Refcounting & destruction */
 
 static inline
@@ -504,6 +560,15 @@ uk_pollevent uk_file_poll_until(const struct uk_file *f, uk_pollevent req,
 				__nsec deadline)
 {
 	return uk_pollq_poll_until(&f->state->pollq, req, deadline, f);
+}
+
+static inline
+uk_pollevent uk_file_poll_interruptible_until(const struct uk_file *f,
+					      uk_pollevent req,
+					      __nsec deadline)
+{
+	return uk_pollq_poll_interruptible_until(&f->state->pollq, req,
+						 deadline, f);
 }
 
 static inline

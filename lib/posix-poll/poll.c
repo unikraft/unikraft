@@ -42,7 +42,7 @@ int uk_sys_ppoll(struct pollfd *fds, nfds_t nfds,
 	int ret;
 	int monitored;
 
-	if (unlikely(!fds))
+	if (unlikely(!fds && nfds))
 		return -EFAULT;
 	if (timeout && uk_time_spec_to_nsec(timeout) < 0)
 		return -EINVAL;

@@ -23,12 +23,14 @@
  *   The type of the page fault (see UK_VMA_FAULT_*)
  * @param regs
  *   Trap frame from the page fault
+ * @param fault_irqs
+ *   Whether the interrupted context permits IRQs during unlocked completion
  *
  * @return
  *   0 on success, a negative error code otherwise
  */
 int vmem_pagefault(__vaddr_t vaddr, unsigned int type,
-		   struct uk_lcpu_regs *regs);
+		   struct uk_lcpu_regs *regs, bool fault_irqs);
 
 /**
  * Computes the number of pages depending on the VMA's configured page size.

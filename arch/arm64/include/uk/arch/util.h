@@ -186,14 +186,18 @@ void uk_arch_arm64_spinwait(void)
 static inline
 void __noreturn uk_arch_arm64_jump_to(__u64 sp, __u64 entry)
 {
+	/* Keep the operands apart from the registers that are set below. */
+	register __u64 x16 __asm__("x16") = entry;
+	register __u64 x17 __asm__("x17") = sp;
+
 	__asm__ __volatile__ (
 			"mov	x29, xzr\n" /* reset frame pointer */
 			"mov	x30, xzr\n" /* reset link register */
 			"mov	sp, %0\n"   /* set the sp  */
 			"br	%1\n"       /* branch to the entry func */
 			:
-			: "r"(sp), "r"(entry)
-			: /* sp not needed */);
+			: "r"(x17), "r"(x16)
+			: "memory");
 
 	__builtin_unreachable();
 }
@@ -212,15 +216,19 @@ void __noreturn uk_arch_arm64_jump_to(__u64 sp, __u64 entry)
 static inline
 void __noreturn uk_arch_arm64_jump_to_with_arg(__u64 sp, __u64 entry, __u64 arg)
 {
+	/* Keep the operands apart from the registers that are set below. */
+	register __u64 x0 __asm__("x0") = arg;
+	register __u64 x16 __asm__("x16") = entry;
+	register __u64 x17 __asm__("x17") = sp;
+
 	__asm__ __volatile__ (
 			"mov	x29, xzr\n" /* reset frame pointer */
 			"mov	x30, xzr\n" /* reset link register */
 			"mov	sp, %0\n"   /* set the sp  */
-			"mov	x0, %2\n"   /* set x0 to args */
 			"br	%1\n"       /* branch to the entry func */
 			:
-			: "r"(sp), "r"(entry), "r"(arg)
-			: /* sp not needed */);
+			: "r"(x17), "r"(x16), "r"(x0)
+			: "memory");
 
 	__builtin_unreachable();
 }

@@ -14,6 +14,9 @@ struct uk_syscall_exit_ctx {
 	struct ukarch_execenv *execenv;
 	unsigned long nested_depth;
 #define UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL		(1 << 0)
+/* Set by uk_syscall_request_restart() */
+#define UK_SYSCALL_EXIT_CTX_RESTART			(1 << 1)
+#define UK_SYSCALL_EXIT_CTX_RESTART_ALWAYS		(1 << 2)
 	__u32 flags;
 };
 

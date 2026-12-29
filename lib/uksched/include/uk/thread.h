@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <uk/alloc.h>
+#include <uk/atomic.h>
 #include <uk/lcpu.h>
 #include <uk/arch/time.h>
 #include <uk/arch/ctx.h>
@@ -45,9 +46,22 @@ extern "C" {
 
 struct uk_sched;
 struct uk_thread;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+struct uk_vas;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+struct uk_sched_exit_wait;
 
 typedef void (*uk_thread_dtor_t)(struct uk_thread *);
 typedef void (*uk_thread_gc_t)(struct uk_thread *, void *);
+typedef bool (*uk_thread_check_t)(struct uk_thread *);
+
+/* Exiting threads can run a function after their last use of the stack */
+#define UK_THREAD_HAS_LEAVE_FN						\
+	(CONFIG_HAVE_SMP || CONFIG_LIBUKVMEM_THREAD_VAS)
+
+#if UK_THREAD_HAS_LEAVE_FN
+typedef void (*uk_thread_leave_t)(void *);
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 typedef void (*uk_thread_fn0_t)(void) __noreturn;
 typedef void (*uk_thread_fn1_t)(void *) __noreturn;
@@ -64,7 +78,14 @@ struct uk_thread {
 	uint32_t flags;
 	__snsec wakeup_time;
 	struct uk_sched *sched;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas;
+	struct uk_vas *vas_ref;
+	bool vas_releasing;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	struct uk_waitq_ticket wait_ticket;
+	bool interruptible;		/**< uk_thread_interrupt() ends block */
+	bool interrupted;		/**< Interruption is pending */
 
 	struct {
 		struct uk_alloc *t_a;
@@ -77,6 +98,14 @@ struct uk_thread {
 	} _mem;				/**< Associated allocs (internal!) */
 	uk_thread_gc_t _gc_fn;		/**< Extra gc function (internal!) */
 	void *_gc_argp;			/**< Argument for gc fn (internal!) */
+#if UK_THREAD_HAS_LEAVE_FN
+	uk_thread_leave_t _leave_fn;
+	void *_leave_arg;
+#endif /* UK_THREAD_HAS_LEAVE_FN */
+#if CONFIG_HAVE_SMP
+	__u64 _exit_wait_id;
+	struct uk_sched_exit_wait *_waiting_for_exit;
+#endif
 
 	uk_thread_dtor_t dtor;		/**< User provided destructor */
 	void *priv;			/**< Private field, free for use */
@@ -101,6 +130,24 @@ struct uk_thread *uk_thread_current(void)
 {
 	return uk_pcpuvar_current_get(__uk_sched_thread_current);
 }
+
+#if UK_THREAD_HAS_LEAVE_FN
+/**
+ * Call a nonblocking function after the target's stack and TLS are idle.
+ * A self-exit runs it on the auxiliary stack. An external exit runs it
+ * during release after the termination functions have finished. In both
+ * cases, the address space of the target is active.
+ */
+static inline void uk_thread_set_leave_fn(struct uk_thread *thread,
+					  uk_thread_leave_t fn, void *arg)
+{
+	UK_ASSERT(thread != uk_thread_current() || thread->auxsp);
+	UK_ASSERT(!thread->_leave_fn);
+
+	thread->_leave_arg = arg;
+	thread->_leave_fn = fn;
+}
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 /**
  * Return thread containing the waitqueue ticket `ticket`.
@@ -174,18 +221,25 @@ bool uk_thread_in_waitq(struct uk_thread *thread)
  */
 #define UK_THREADF_QUEUEABLE  (0x020)
 
+#if CONFIG_HAVE_SMP
+#define UK_THREADF_EXITING     (0x040)
+#define UK_THREADF_KILL_PENDING (0x080)
+#endif
+
 #define uk_thread_is_exited(t)   ((t)->flags & UK_THREADF_EXITED)
 #define uk_thread_is_runnable(t) (!uk_thread_is_exited(t) \
 				  && ((t)->flags & UK_THREADF_RUNNABLE))
-#define uk_thread_is_blocked(t)  ((t)->flags &				\
-				  (UK_THREADF_EXITED | UK_THREADF_RUNNABLE) == \
-				  0x0)
+#define uk_thread_is_blocked(t) \
+	(((t)->flags & (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) == 0x0)
 #define uk_thread_is_queueable(t) ((t)->flags & UK_THREADF_QUEUEABLE)
 
 #define uk_thread_set_runnable(t) \
 	do { (t)->flags |= UK_THREADF_RUNNABLE; } while (0)
 #define uk_thread_set_blocked(t) \
-	do { (t)->flags &= ~UK_THREADF_RUNNABLE; } while (0)
+	do {								\
+		(t)->interruptible = false;				\
+		(t)->flags &= ~UK_THREADF_RUNNABLE;			\
+	} while (0)
 #define uk_thread_set_queueable(t) \
 	do { (t)->flags |= UK_THREADF_QUEUEABLE; } while (0)
 #define uk_thread_clear_queueable(t) \
@@ -666,10 +720,72 @@ struct uk_thread *uk_thread_create_fn2(struct uk_alloc *a,
 				       uk_thread_dtor_t dtor);
 
 void uk_thread_release(struct uk_thread *t);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * Bind a current or unpublished thread to a VAS. NULL selects the kernel VAS.
+ * The caller keeps a borrowed VAS live until the thread leaves it. A binding
+ * retains an owned VAS through thread release. The caller serializes binding
+ * and publication. Replacing an owned binding or switching the current VAS
+ * requires interrupts enabled and no caller-held locks.
+ */
+int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 void uk_thread_block_until(struct uk_thread *thread, __snsec until);
 void uk_thread_block_timeout(struct uk_thread *thread, __nsec nsec);
 void uk_thread_block(struct uk_thread *thread);
 void uk_thread_wake(struct uk_thread *thread);
+
+/**
+ * Block `thread` until `until`, a wakeup or an interruption.
+ *
+ * Returns without blocking if an interruption is pending.
+ *
+ * @param thread The thread to block
+ * @param until Time at which the thread wakes up, or 0 for no timeout
+ */
+void uk_thread_block_interruptible_until(struct uk_thread *thread,
+					 __snsec until);
+
+/**
+ * Interrupt `thread`.
+ *
+ * Marks an interruption as pending and wakes up the thread if it is blocked by
+ * uk_thread_block_interruptible_until(). Other blocked threads stay blocked.
+ * The mark stays set until uk_thread_clear_interrupted() is called.
+ */
+void uk_thread_interrupt(struct uk_thread *thread);
+
+/**
+ * True if an interruption of `thread` is pending.
+ */
+static inline
+bool uk_thread_is_interrupted(const struct uk_thread *thread)
+{
+	return uk_load_n(&thread->interrupted);
+}
+
+/**
+ * True if `thread` is blocked and uk_thread_interrupt() would wake it up.
+ *
+ * This is a hint: the thread can block or wake up at any time.
+ */
+static inline
+bool uk_thread_is_interruptible(const struct uk_thread *thread)
+{
+	return !(uk_load_n(&thread->flags) &
+		 (UK_THREADF_EXITED | UK_THREADF_RUNNABLE)) &&
+	       uk_load_n(&thread->interruptible);
+}
+
+/**
+ * Clear a pending interruption of `thread`, for example when the thread
+ * reports it to its caller.
+ */
+static inline
+void uk_thread_clear_interrupted(struct uk_thread *thread)
+{
+	uk_store_n(&thread->interrupted, false);
+}
 
 /**
  * Set the wakeup timer state for thread `t`.

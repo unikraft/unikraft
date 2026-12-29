@@ -169,6 +169,13 @@ config LIBUKBOOT_INITNOSCHED
 
 endchoice
 
+config LIBUKBOOT_AP_SCHED
+	def_bool y
+	depends on HAVE_SMP && PLAT_KVM && ARCH_X86_64
+	depends on LIBUKBOOT_INITSCHEDCOOP
+	depends on !LIBUKLCPU_SMP_TEST && !LIBUKALLOCBBUDDY_TEST
+	depends on !LIBUKVMEM || LIBUKPAGING_DIRECTMAP
+
 config LIBUKBOOT_MAINTHREAD
 	bool "Run application main in own thread"
 	depends on LIBUKBOOT_INITSCHED && LIBUKBOOT_INITALLOC
@@ -217,9 +224,9 @@ menuconfig LIBUKBOOT_GRACEFUL_SHUTDOWN
 	depends on LIBUKBOOT_INIT
 	select LIBPOSIX_POLL
 	help
-		Signal the application on system shutdown to give it
-		a chance to terminate gracefully. If timeout is reached,
-		all processes are killed forecefully.
+		Signal all application processes on system shutdown to
+		give them a chance to terminate gracefully. If timeout is
+		reached, all processes are killed forcefully.
 
 if LIBUKBOOT_GRACEFUL_SHUTDOWN
 config LIBUKBOOT_GRACEFUL_SHUTDOWN_SIGNAL

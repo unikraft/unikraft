@@ -54,6 +54,22 @@ static inline unsigned long prot_to_attr(int prot)
 	return attr;
 }
 
+static int mmap_vma(struct uk_vas *vas, __vaddr_t *addr, __sz len,
+		    unsigned long attr, unsigned long flags,
+		    const struct uk_vma_ops *ops, void *args)
+{
+#if CONFIG_LIBPOSIX_FDTAB && \
+	(CONFIG_LIBPOSIX_FDIO_VMA_SHARED || CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW)
+	if (ops == &uk_fdio_vma_ops) {
+		const struct uk_fdio_vma_args *file = args;
+
+		return uk_fdio_map_file(vas, addr, len, attr, flags, file->of,
+					file->offset);
+	}
+#endif
+	return uk_vma_map(vas, addr, len, attr, flags, NULL, ops, args);
+}
+
 static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 		   off_t offset)
 {
@@ -104,14 +120,7 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	}
 
 	if (flags & MAP_ANONYMOUS) {
-		if ((flags & MAP_SHARED) ||
-		    (flags & MAP_SHARED_VALIDATE) == MAP_SHARED_VALIDATE) {
-			/* MAP_SHARED(_VALIDATE): Note, we ignore it for
-			 * anonymous memory since we only have a single
-			 * process. There is no one to share the mapping with.
-			 * It is thus fine to create a private mapping.
-			 */
-		} else if (unlikely(!(flags & MAP_PRIVATE)))
+		if (unlikely(!(flags & (MAP_SHARED | MAP_PRIVATE))))
 			return -EINVAL;
 
 		/* We do not support unrestricted VMAs */
@@ -140,6 +149,14 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 
 		vargs = NULL;
 		vops  = &uk_vma_anon_ops;
+#if CONFIG_LIBUKVMEM_ANON_COW
+		if (vas->cow && lvl == UK_PAGING_PAGE_LEVEL) {
+			if (flags & MAP_SHARED)
+				vops = &uk_vma_shared_anon_ops;
+			else
+				vops = &uk_vma_cow_anon_ops;
+		}
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	} else {
 #if CONFIG_LIBPOSIX_FDTAB
 		union uk_shim_file sf;
@@ -206,15 +223,14 @@ static int do_mmap(void **addr, size_t len, int prot, int flags, int fd,
 	/* MAP_NONBLOCKED: Ignored for now */
 	/* MAP_NORESERVE : Ignored for now */
 
-	rc = uk_vma_map(vas, &vaddr, len, vattr, vflags, NULL, vops, vargs);
+	rc = mmap_vma(vas, &vaddr, len, vattr, vflags, vops, vargs);
 	if (unlikely(rc && !(flags & MAP_FIXED) &&
 		     vaddr != UK_PAGING_VADDR_ANY)) {
 		/* If addr was meant as a hint and we fail to map, we retry
 		 * without specifying an address.
 		 */
 		vaddr = UK_PAGING_VADDR_ANY;
-		rc = uk_vma_map(vas, &vaddr, len, vattr, vflags, NULL, vops,
-				vargs);
+		rc = mmap_vma(vas, &vaddr, len, vattr, vflags, vops, vargs);
 	}
 
 #if CONFIG_LIBPOSIX_FDTAB && CONFIG_LIBPOSIX_FDIO
@@ -272,6 +288,13 @@ UK_SYSCALL_R_DEFINE(int, mprotect, void *, addr, size_t, len, int, prot)
 	if (unlikely(prot & ~VALID_PROT_MASK))
 		return -EINVAL;
 
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED || CONFIG_LIBPOSIX_FDIO_VMA_FILE_COW
+	if (!UK_PAGING_PAGE_ALIGNED(vaddr))
+		return -EINVAL;
+	if (len > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1) ||
+	    UK_PAGING_PAGE_ALIGN_UP(len) > __VADDR_MAX - vaddr)
+		return -ENOMEM;
+#endif
 	rc = uk_vma_set_attr(vas, vaddr, UK_PAGING_PAGE_ALIGN_UP(len), vattr,
 			     UK_VMA_FLAG_STRICT_VMA_CHECK);
 	if (unlikely(rc)) {
@@ -317,10 +340,22 @@ UK_SYSCALL_R_DEFINE(int, madvise, void *, addr, size_t, len, int, advice)
 
 UK_SYSCALL_R_DEFINE(int, msync, void*, addr, size_t, length, int, flags)
 {
-	/* Since writing mmap memory back to file is not supported,
-	 * this doesn't make sense.
-	 */
+#if CONFIG_LIBPOSIX_FDIO_VMA_SHARED
+	const __vaddr_t start = (__vaddr_t)addr;
+
+	if (!UK_PAGING_PAGE_ALIGNED(start) ||
+	    (flags & ~(MS_SYNC | MS_ASYNC | MS_INVALIDATE)) ||
+	    (flags & (MS_SYNC | MS_ASYNC)) == (MS_SYNC | MS_ASYNC))
+		return -EINVAL;
+	if (!(flags & MS_SYNC))
+		return 0;
+	if (length > __SZ_MAX - (UK_PAGING_PAGE_SIZE - 1))
+		return -ENOMEM;
+	length = UK_PAGING_PAGE_ALIGN_UP(length);
+	return uk_vma_sync(uk_vas_get_active(), start, length);
+#else
 	return 0;
+#endif
 }
 
 UK_SYSCALL_R_DEFINE(int, mlock, const void*, addr, size_t, len)
