@@ -41,17 +41,10 @@
 #define IS_VALID(_signum)						\
 	((_signum) > 0 && (_signum) <= SIGRTMAX)
 
-/* Check whether signal number is pending in sigqueue */
+/* Test a pending bit published by the signal queue lock holder. */
 #define IS_PENDING(_sigqueue, _signum)					\
-	uk_sigismember(&(_sigqueue).pending, (_signum))
-
-/* Set signal number in sigqueue */
-#define SET_PENDING(_sigqueue, _signum)					\
-	uk_sigaddset(&(_sigqueue).pending, (_signum))
-
-/* Clear a signal from a sigqueue */
-#define RESET_PENDING(_sigqueue, _signum)				\
-	uk_sigdelset(&(_sigqueue).pending, (_signum))
+	(__atomic_load_n(&(_sigqueue).pending, __ATOMIC_ACQUIRE) &	\
+	 (1UL << ((_signum) - 1)))
 
 /* Check if posix thread masks signal number */
 #define IS_MASKED(_t, _signum)						\
@@ -69,14 +62,6 @@
 	((KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_IGN) ||	\
 	 (KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_DFL &&	\
 	  UK_BIT(_signum) & SIGACT_IGN_MASK))
-
-/* Allocate and return `struct uk_signal` or NULL */
-#define uk_signal_alloc(_alloc)						\
-	uk_zalloc(_alloc, sizeof(struct uk_signal))
-
-/* Free a previously allocated `struct uk_signal` */
-#define uk_signal_free(_alloc, _sig)					\
-	uk_free(_alloc, _sig)
 
 /* Helper to get pointer to kern_sigaction from process,
  * for a given signal
@@ -126,7 +111,23 @@ struct uk_sigaction {
 struct uk_signal {
 	siginfo_t siginfo;
 	struct uk_list_head list_head;
+	struct uk_alloc *alloc;
 };
+
+static inline struct uk_signal *uk_signal_alloc(struct uk_alloc *alloc)
+{
+	struct uk_signal *sig = uk_zalloc(alloc, sizeof(*sig));
+
+	if (sig)
+		sig->alloc = alloc;
+	return sig;
+}
+
+static inline void uk_signal_free(struct uk_signal *sig)
+{
+	if (sig)
+		uk_free(sig->alloc, sig);
+}
 
 /* Descriptor of a signal queue.
  *
@@ -281,7 +282,8 @@ struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread);
 int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo);
 
 /* Signal a thread (abstraction for kill / sigqueueinfo) */
-int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo);
+int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
+			      siginfo_t *siginfo);
 
 /* Signal a process */
 int pprocess_signal_send(struct posix_process *proc, int signum,
@@ -329,14 +331,6 @@ void pprocess_signal_file_add(struct posix_process *pproc,
 	uk_signal_files_ctx_add(&pproc->signal->sigfiles_ctx, sigf);
 }
 
-/* Remove a signal file from a process */
-static inline
-void pprocess_signal_file_del(struct posix_process *pproc,
-			      struct uk_signal_file *sigf)
-{
-	uk_signal_files_ctx_del(&pproc->signal->sigfiles_ctx, sigf);
-}
-
 /* Notify the signal files of a process */
 static inline
 void pprocess_signal_files_notify(struct posix_process *pproc, int signum)
@@ -344,19 +338,6 @@ void pprocess_signal_files_notify(struct posix_process *pproc, int signum)
 	uk_signal_files_ctx_notify(&pproc->signal->sigfiles_ctx, signum);
 }
 
-/* Notify the signal files of a thread */
-static inline
-void pthread_signal_files_notify(struct posix_process *pproc,
-				 struct posix_thread *pthread __unused,
-				 int signum)
-{
-	/*
-	 * TODO: Set file event for one specific thread only.
-	 * We do it like this for now because we don't have individual
-	 * thread notification yet
-	 */
-	uk_signal_files_ctx_notify(&pproc->signal->sigfiles_ctx, signum);
-}
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
 
 /*

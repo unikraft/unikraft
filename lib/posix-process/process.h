@@ -12,14 +12,20 @@
 #include <uk/config.h>
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+#include <stdbool.h>
 #include <linux/sched.h>
 #include <uk/arch/ctx.h>
+#include <uk/plat/spinlock.h>
 #include <uk/process.h>
+#include <uk/refcount.h>
 #include <uk/semaphore.h>
 #include <uk/thread.h>
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 #include <uk/mutex.h>
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
+#if CONFIG_LIBUKVMEM
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM */
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 extern struct uk_thread *pprocess_thread_main;
@@ -64,14 +70,26 @@ struct posix_process {
 	struct uk_list_head child_list_entry;
 	struct uk_list_head threads;
 	struct uk_alloc *_a;
+	__atomic refs;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	struct uk_semaphore wait_semaphore;
 	struct uk_semaphore exit_semaphore;
+	struct uk_semaphore threads_drained;
+	unsigned int thread_exits;
+	unsigned int thread_waiters;
+	unsigned int clones;
 	enum posix_process_state state;
+	bool exiting;
+#if CONFIG_HAVE_SMP
+	bool executing;
+#endif
 	__u64 exit_signal;
 	int exit_status;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas; /* own reference, NULL for the kernel VAS */
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 	struct {
 		struct uk_mutex mtx;
@@ -95,19 +113,36 @@ struct posix_thread {
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	pid_t wait_pid;
+	enum posix_thread_state exit_request;
+	bool vfork;
+	bool clone_aborted;
 
 	/* TODO: Mutex */
 };
 
 extern struct posix_process *pid_process[TIDMAP_SIZE];
+extern __spinlock pprocess_lock;
+
+static inline unsigned long pprocess_lock_acquire(void)
+{
+	unsigned long flags;
+
+	ukplat_spin_lock_irqsave(&pprocess_lock, flags);
+	return flags;
+}
+
+static inline void pprocess_lock_release(unsigned long flags)
+{
+	ukplat_spin_unlock_irqrestore(&pprocess_lock, flags);
+}
 
 extern __uk_tls struct posix_thread *pthread_self;
 
 #define uk_pprocess_foreach(_p)						\
 	for (int _j = 1, _i = 0; _i != ARRAY_SIZE(pid_process);		\
-		_j = !_j, _i++)						\
-			for ((_p) = pid_process[_i]; _j; _j = !_j)	\
-				if ((_p))
+	     _j = !_j, _i++)						\
+		for ((_p) = pid2pprocess(_i); _j; _j = !_j)		\
+			if ((_p))
 
 #define uk_pprocess_foreach_pthread(_proc, _pthread, _pthreadn)		\
 	uk_list_for_each_entry_safe((_pthread), (_pthreadn),		\
@@ -123,12 +158,34 @@ extern __uk_tls struct posix_thread *pthread_self;
 #define uk_pprocess_current()						\
 	uk_pthread_current()->process
 
+static inline void pprocess_get(struct posix_process *process)
+{
+	uk_refcount_acquire(&process->refs);
+}
+
+void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);
 struct uk_thread *tid2ukthread(pid_t tid);
 struct posix_thread *tid2pthread(pid_t tid);
 struct posix_process *tid2pprocess(pid_t tid);
 pid_t ukthread2tid(struct uk_thread *thread);
 pid_t ukthread2pid(struct uk_thread *thread);
+
+struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
+						 bool *became_empty);
+int pprocess_clone_begin(struct posix_process *process);
+void pprocess_clone_end(struct posix_process *process);
+void pprocess_claim_pthread_locked(struct posix_thread *pthread);
+void pprocess_terminate_threads(struct posix_process *process,
+				struct uk_thread *keep,
+				enum posix_thread_state state);
+void pprocess_finish_group_exit(struct posix_process *process,
+				enum posix_process_state state,
+				int exit_status);
+bool pprocess_claim_process_exit(struct posix_process *pprocess);
+bool pprocess_try_exit(struct posix_process *process,
+		       enum posix_process_state state,
+		       int exit_status);
 
 /**
  * INTERNAL. Exit and release a pthread
@@ -210,6 +267,103 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,
 				      struct uk_thread *parent);
 
+#if CONFIG_LIBUKVMEM
+/**
+ * INTERNAL. Get the address space of a process
+ *
+ * @param process process to look at
+ * @return address space, valid as long as the process keeps it
+ */
+static inline struct uk_vas *pprocess_get_vas(struct posix_process *process
+					      __maybe_unused)
+{
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	return process->vas ? process->vas : uk_vas_get_kernel();
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+	return uk_vas_get_active();
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+}
+#endif /* CONFIG_LIBUKVMEM */
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * INTERNAL. Set the address space of a process
+ *
+ * Takes a reference to the new address space and drops the one to the old
+ * address space. This does not change the address space of existing threads.
+ * The caller excludes concurrent clones. Requires a schedulable context.
+ *
+ * @param process process to change
+ * @param vas     owned address space or NULL for the kernel address space
+ */
+void pprocess_set_vas(struct posix_process *process, struct uk_vas *vas);
+
+/**
+ * INTERNAL. Let a new thread run in the address space of its process
+ *
+ * @param thread thread with an initialized context that did not start yet
+ * @return zero on success or negative value on failure
+ */
+int pprocess_bind_thread_vas(struct uk_thread *thread);
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+static inline int pprocess_bind_thread_vas(struct uk_thread *thread
+					   __unused)
+{
+	return 0;
+}
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+
+#if CONFIG_LIBPOSIX_PROCESS_FORK
+/**
+ * INTERNAL. Check if the current process can be cloned without CLONE_VM
+ *
+ * @param flags clone flags
+ * @param stack stack pointer of the child
+ * @param tls   TLS pointer of the child
+ * @return zero if it can, negative value otherwise
+ */
+int pprocess_fork_check(__u64 flags, __uptr stack, __uptr tls);
+
+/**
+ * INTERNAL. Give a new process a copy of its parent's address space
+ *
+ * @param child  process that has no running thread yet
+ * @param parent process to copy the address space and the break from
+ * @return zero on success or negative value on failure
+ */
+int pprocess_fork_vas(struct posix_process *child,
+		      struct posix_process *parent);
+
+/**
+ * INTERNAL. Store the TID of a new thread in the memory of its own process
+ *
+ * @param child thread that did not start yet
+ * @param tid   address in the address space of the child
+ * @return zero on success or negative value on failure
+ */
+int pprocess_fork_set_tid(struct uk_thread *child, pid_t *tid);
+#else /* !CONFIG_LIBPOSIX_PROCESS_FORK */
+static inline int pprocess_fork_check(__u64 flags __unused,
+				      __uptr stack __unused,
+				      __uptr tls __unused)
+{
+	uk_pr_err("CLONE_VM not set: Multiple address spaces are not supported\n");
+	return -ENOTSUP;
+}
+
+static inline int pprocess_fork_vas(struct posix_process *child __unused,
+				    struct posix_process *parent __unused)
+{
+	return -ENOTSUP;
+}
+
+static inline int pprocess_fork_set_tid(struct uk_thread *child __unused,
+					pid_t *tid __unused)
+{
+	return -ENOTSUP;
+}
+#endif /* !CONFIG_LIBPOSIX_PROCESS_FORK */
+
 int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	     struct ukarch_execenv *execenv);
 
@@ -239,6 +393,18 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *data);
  */
 int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
+
+#if CONFIG_LIBPOSIX_PROCESS_BRK
+/**
+ * Set up the brk zone of a process
+ *
+ * With CONFIG_LIBUKVMEM the zone is mapped in the address space of the process.
+ *
+ * @param pprocess process to set up the zone for
+ * @return zero on success, negative value on error
+ */
+int pprocess_brk_init_zone(struct posix_process *pprocess);
+#endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
 
 /**
  * INTERNAL. Raises pthread exit event

@@ -24,13 +24,20 @@
 	(UK_PAGING_PAGE_SIZE * HEAP_PAGES)
 
 #if CONFIG_LIBUKVMEM
-static inline int pprocess_brk_init_zone(struct posix_process *pprocess)
+int pprocess_brk_init_zone(struct posix_process *pprocess)
 {
+	struct uk_vas *vas = pprocess_get_vas(pprocess);
+	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
 	__vaddr_t va = UK_PAGING_VADDR_ANY;
 	int rc;
 
-	rc = uk_vma_map_anon(uk_vas_get_active(), &va, HEAP_LEN,
-			     UK_PAGING_PAGE_ATTR_PROT_RW, 0, "brk VMA");
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (vas->cow)
+		rc = uk_vma_map(vas, &va, HEAP_LEN, rw, 0, "brk VMA",
+				&uk_vma_cow_anon_ops, NULL);
+	else
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+		rc = uk_vma_map_anon(vas, &va, HEAP_LEN, rw, 0, "brk VMA");
 	if (unlikely(rc))
 		return rc;
 
@@ -39,7 +46,7 @@ static inline int pprocess_brk_init_zone(struct posix_process *pprocess)
 	return 0;
 }
 #else /* !CONFIG_LIBUKVMEM */
-static inline int pprocess_brk_init_zone(struct posix_process *pprocess)
+int pprocess_brk_init_zone(struct posix_process *pprocess)
 {
 	/* Take a big enough region from the global allocator. */
 	pprocess->brk_ctx.base = uk_palloc(pprocess->_a, HEAP_PAGES);
@@ -97,7 +104,7 @@ POSIX_PROCESS_CLONE_HANDLER(CLONE_VFORK, pprocess_brk_init);
 #if CONFIG_LIBUKVMEM
 static inline int pprocess_brk_free_zone(struct posix_process *pprocess)
 {
-	return uk_vma_unmap(uk_vas_get_active(),
+	return uk_vma_unmap(pprocess_get_vas(pprocess),
 			    (__vaddr_t)pprocess->brk_ctx.base, HEAP_LEN, 0);
 }
 #else /* !CONFIG_LIBUKVMEM */
@@ -119,7 +126,9 @@ static int pprocess_brk_free(void *arg)
 	event_data = (struct posix_process_ppexit_event_data *)arg;
 	pprocess = pid2pprocess(event_data->pid);
 
-	UK_ASSERT(pprocess->brk_ctx.base);
+	/* A failed clone can end the process before it gets a brk zone */
+	if (!pprocess->brk_ctx.base)
+		return 0;
 
 	/**
 	 * The process is exiting and if there is any thread currently holding
@@ -226,7 +235,7 @@ static inline int memzero_brk_inrange(__uptr cur_brk, __uptr addr)
 		    free_start, free_end,
 		    (free_end - free_start) >> UK_PAGING_PAGE_SHIFT);
 
-	rc = uk_vma_advise(uk_vas_get_active(), free_start,
+	rc = uk_vma_advise(pprocess_get_vas(uk_pprocess_current()), free_start,
 			   free_end - free_start, UK_VMA_ADV_DONTNEED, 0);
 	if (unlikely(rc)) {
 		uk_pr_err("Failed to free up pages between 0x%lx-0x%lx\n",

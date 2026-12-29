@@ -83,7 +83,7 @@ bool pprocess_signal_is_deliverable(struct posix_thread *pthread, int signum)
 	UK_ASSERT(pthread);
 	UK_ASSERT(signum);
 
-	proc = tid2pprocess(pthread->tid);
+	proc = pthread->process;
 	UK_ASSERT(proc);
 
 	return (!IS_MASKED(pthread, signum) && !IS_IGNORED(proc, signum));
@@ -223,18 +223,17 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
 }
 
-/* Deliver pending signals of a given process. We deliver each
- * pending signal to the first thread that doesn't mask that
- * signal.
- */
+/* Deliver unmasked signals pending for this process. */
 static int deliver_pending_proc(struct posix_process *proc,
 				struct ukarch_execenv *execenv)
 {
+#if !CONFIG_HAVE_SMP
 	struct posix_thread *thread, *threadn;
+	bool handled;
+#endif
 	struct posix_thread *this_thread;
 	struct uk_signal *sig;
 	int handled_cnt = 0;
-	bool handled;
 	int signum;
 
 	UK_ASSERT(proc);
@@ -244,6 +243,18 @@ static int deliver_pending_proc(struct posix_process *proc,
 	UK_ASSERT(this_thread);
 
 	pprocess_signal_foreach(signum) {
+#if CONFIG_HAVE_SMP
+		/* The saved return context belongs to this CPU's thread. */
+		if (!IS_PENDING(proc->signal->sigqueue, signum) ||
+		    IS_IGNORED(proc, signum) || IS_MASKED(this_thread, signum))
+			continue;
+
+		while ((sig = pprocess_signal_dequeue(proc, NULL, signum))) {
+			do_deliver(this_thread, sig, execenv);
+			uk_signal_free(sig);
+			handled_cnt++;
+		}
+#else /* !CONFIG_HAVE_SMP */
 		handled = false;
 
 		/* Skip if the process ignores this signal altogether */
@@ -268,7 +279,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
 				do_deliver(thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
+				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
 			}
@@ -283,11 +294,12 @@ static int deliver_pending_proc(struct posix_process *proc,
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
 				do_deliver(this_thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
+				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
 			}
 		}
+#endif /* !CONFIG_HAVE_SMP */
 	}
 
 	return handled_cnt;
@@ -301,7 +313,11 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	int handled = 0;
 	int signum;
 
-	proc = tid2pprocess(thread->tid);
+	if (!__atomic_load_n(&thread->signal->sigqueue.pending,
+			     __ATOMIC_ACQUIRE))
+		return 0;
+
+	proc = thread->process;
 	UK_ASSERT(proc);
 
 	/* Deliver this thread's signals. SUS requires that RT signals
@@ -310,12 +326,13 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	 * all signals in order.
 	 */
 	pprocess_signal_foreach(signum) {
-		if (!pprocess_signal_is_deliverable(thread, signum))
+		if (!IS_PENDING(thread->signal->sigqueue, signum) ||
+		    !pprocess_signal_is_deliverable(thread, signum))
 			continue;
 
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum))) {
 			do_deliver(thread, sig, execenv);
-			uk_signal_free(thread->_a, sig);
+			uk_signal_free(sig);
 			handled++;
 		}
 	}

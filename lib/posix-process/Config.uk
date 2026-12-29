@@ -15,6 +15,11 @@ config LIBPOSIX_PROCESS_MAX_PID
 	range 1 32767
 	default 31
 
+config LIBPOSIX_PROCESS_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
 menuconfig LIBPOSIX_PROCESS_BRK
 	bool "brk() system call and sbrk() libc function"
 	select LIBUKALLOC
@@ -74,6 +79,15 @@ config LIBPOSIX_PROCESS_MULTIPROCESS
 	select LIBPOSIX_PROCESS_EXECVE
 	select LIBUKLOCK
 	select LIBUKLOCK_SEMAPHORE
+
+config LIBPOSIX_PROCESS_FORK
+	bool "fork() system call"
+	depends on LIBPOSIX_PROCESS_MULTIPROCESS && LIBUKVMEM_ANON_COW
+	default y
+	help
+		Provide fork() and allow clone() without CLONE_VM for processes
+		that run in their own address space. The child gets a
+		copy-on-write copy of the parent's memory.
 
 config LIBPOSIX_PROCESS_SIGNAL
 	bool "POSIX signals (EXPERIMENTAL)"
