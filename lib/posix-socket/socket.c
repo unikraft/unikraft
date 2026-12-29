@@ -660,6 +660,18 @@ UK_TRACEPOINT(trace_posix_socket_connect, "%d %p %d",
 UK_TRACEPOINT(trace_posix_socket_connect_ret, "%d", int);
 UK_TRACEPOINT(trace_posix_socket_connect_err, "%d", int);
 
+/* Read and clear the error of a connection. The file must be locked. */
+static int socket_take_error(const struct uk_file *sock)
+{
+	int err = 0;
+	socklen_t len = sizeof(err);
+	int ret;
+
+	ret = posix_socket_getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len);
+	/* SO_ERROR is positive */
+	return ret ? ret : -err;
+}
+
 UK_SYSCALL_R_DEFINE(int, connect, int, sock, const struct sockaddr *, addr,
 		    socklen_t, addr_len)
 {
@@ -683,28 +695,25 @@ UK_SYSCALL_R_DEFINE(int, connect, int, sock, const struct sockaddr *, addr,
 	ret = posix_socket_connect(of->file, addr, addr_len);
 	uk_file_wunlock(of->file);
 	if (ret == -EINPROGRESS && _SHOULD_BLOCK(mode)) {
-		socklen_t _opsz = sizeof(ret);
-
 		(void)uk_file_poll(of->file, UKFD_POLLOUT | UKFD_POLL_ALWAYS);
-		/* Get err status from getsockopt */
-		uk_file_rlock(of->file);
-		posix_socket_getsockopt(of->file, SOL_SOCKET, SO_ERROR,
-					&ret, &_opsz);
-		uk_file_runlock(of->file);
+		uk_file_wlock(of->file);
+		ret = socket_take_error(of->file);
+		uk_file_wunlock(of->file);
 	}
-	uk_ofile_release(of);
-
-out:
-	if (ret && ret != -EINPROGRESS) {
-		trace_posix_socket_connect_err(ret);
-	} else {
+	if (!ret || ret == -EINPROGRESS) {
 		struct socket_alloc *al __maybe_unused;
 
 		al = __containerof(of->file, struct socket_alloc, f);
 		uk_socket_evd_raddr_set(&al->evd, addr, addr_len);
 		uk_socket_event_raise(&al->evd, CONNECT);
-		trace_posix_socket_connect_ret(ret);
 	}
+	uk_ofile_release(of);
+
+out:
+	if (ret && ret != -EINPROGRESS)
+		trace_posix_socket_connect_err(ret);
+	else
+		trace_posix_socket_connect_ret(ret);
 	return ret;
 }
 
