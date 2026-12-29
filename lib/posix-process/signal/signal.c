@@ -745,7 +745,6 @@ static int pprocess_signal_execve(void *data)
 			pprocess_signal_sigaction_clear(
 				KERN_SIGACTION(pproc, signum));
 	}
-	pproc->signal->altstack = (stack_t){ .ss_flags = SS_DISABLE };
 	/* The new program does not know what clone() was called with */
 	pproc->exit_signal = SIGCHLD;
 	pprocess_lock_release(flags);
@@ -812,8 +811,6 @@ int pprocess_signal_pdesc_init(struct posix_process *process)
 	pprocess_signal_foreach(signum)
 		pprocess_signal_sigaction_clear(KERN_SIGACTION(process, signum));
 
-	pd->altstack.ss_flags = SS_DISABLE;
-
 #if CONFIG_LIBPOSIX_PROCESS_SIGNALFD
 	uk_signal_files_ctx_init(&pd->sigfiles_ctx);
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
@@ -830,6 +827,7 @@ int pprocess_signal_tdesc_init(struct posix_thread *thread)
 	UK_ASSERT(thread->signal);
 
 	td = thread->signal;
+	pprocess_signal_altstack_reset(td);
 
 	uk_sigemptyset(&td->mask);
 	uk_sigemptyset(&td->saved_mask);

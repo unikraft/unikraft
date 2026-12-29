@@ -119,16 +119,9 @@ int uk_posix_clone_sighand(void *arg)
 		pprocess_lock_release(flags);
 	}
 
-	if (pp) {
-		/* sigaltstack(2): Children created with clone() inherit the
-		 * parent's altstack settings, unless clone() was passed the
-		 * CLONE_VM and not CLONE_VFORK. In that case the altstack
-		 * inherited by the parent is disabled.
-		 */
-		memcpy(&cp->signal->altstack, &pp->signal->altstack, sizeof(stack_t));
-		if ((cl_args->flags & CLONE_VM) && !(cl_args->flags & CLONE_VFORK))
-			cp->signal->altstack.ss_flags = SS_DISABLE;
-	}
+	/* fork and vfork inherit the calling thread's stack registration. */
+	if (pt && (cl_args->flags & (CLONE_VM | CLONE_VFORK)) != CLONE_VM)
+		ct->signal->altstack = pt->signal->altstack;
 
 	/*
 	 * TODO: At this time we do not support proper open file inheritance

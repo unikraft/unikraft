@@ -625,6 +625,11 @@ pid_t uk_posix_process_run(uk_posix_process_mainlike_func fn,
 		goto err_free_thread;
 	}
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	pthread = uk_thread_uktls_var(child, pthread_self);
+	pprocess_signal_altstack_reset(pthread->signal);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+
 	/* Schedule the process */
 	uk_thread_container_init_fn2(child,
 				     (uk_thread_fn2_t)fn,

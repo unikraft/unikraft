@@ -98,7 +98,12 @@ static struct {
 	/* Break of the caller and of the program */
 	__u8 *brk;
 	bool brk_is_new;
-	/* Signal handlers of the program */
+	/* Signal state before and after the image switch */
+	bool child_inherits_altstack;
+	bool fork_inherits_altstack;
+	bool shared_child_starts_without;
+	bool parent_keeps_altstack;
+	bool new_image_disables_altstack;
 	bool caught_is_default;
 	bool ignored_is_ignored;
 #if CONFIG_LIBPOSIX_PROCESS_ITIMER
@@ -458,6 +463,14 @@ static void exec_wait(void)
 
 static void __noreturn exec_vfork_child_finish(long arg __unused)
 {
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	stack_t *altstack = &uk_pthread_current()->signal->altstack;
+
+	exec_test.child_inherits_altstack =
+		altstack->ss_sp == exec_mem->big &&
+		altstack->ss_size == sizeof(exec_mem->big) &&
+		!altstack->ss_flags;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	exec_test.rc[0] = exec_call_program();
 	exec_exit(EXEC_CHILD_STATUS);
 }
@@ -471,10 +484,22 @@ static void __noreturn exec_vfork_child(void)
 
 static void exec_program_vfork(void)
 {
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	stack_t *altstack = &uk_pthread_current()->signal->altstack;
+
+	*altstack = (stack_t){
+		.ss_sp = exec_mem->big,
+		.ss_size = sizeof(exec_mem->big),
+	};
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	exec_test.pid = exec_clone(EXEC_FORK_FLAGS | CLONE_VM | CLONE_VFORK |
 				   CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID,
 				   exec_vfork_child,
 				   (__uptr)&exec_mem->stack[EXEC_STACK_SIZE]);
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	exec_test.parent_keeps_altstack = altstack->ss_sp == exec_mem->big &&
+					 !altstack->ss_flags;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	uk_store_n(&exec_test.parent_runs, true);
 	exec_test.word = uk_load_n(&exec_mem->word);
 	exec_test.tid = uk_load_n(&exec_mem->tid);
@@ -487,6 +512,13 @@ static void exec_program_vfork(void)
 /* The parent goes on when the program starts, not when it exits */
 static void exec_check_parent(void)
 {
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	const stack_t *altstack = &uk_pthread_current()->signal->altstack;
+
+	exec_test.new_image_disables_altstack =
+		altstack->ss_flags == SS_DISABLE && !altstack->ss_sp &&
+		!altstack->ss_size;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	for (int i = 0; i < 100 && !uk_load_n(&exec_test.parent_runs); i++)
 		uk_sched_thread_sleep(ukarch_time_msec_to_nsec(1));
 	exec_test.parent_is_seen = uk_load_n(&exec_test.parent_runs);
@@ -506,6 +538,11 @@ UK_TESTCASE(posix_execve, vfork_child_leaves_memory_of_parent)
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.programs, 1);
 	UK_TEST_EXPECT(exec_test.vas != exec_test.caller_vas);
 	UK_TEST_EXPECT(exec_test.parent_is_seen);
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	UK_TEST_EXPECT(exec_test.child_inherits_altstack);
+	UK_TEST_EXPECT(exec_test.parent_keeps_altstack);
+	UK_TEST_EXPECT(exec_test.new_image_disables_altstack);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 	/* The child shared the memory of its parent until then */
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.word, 2);
@@ -518,6 +555,13 @@ UK_TESTCASE(posix_execve, vfork_child_leaves_memory_of_parent)
 
 static void __noreturn exec_fork_child_finish(long arg __unused)
 {
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	const stack_t *altstack = &uk_pthread_current()->signal->altstack;
+
+	exec_test.fork_inherits_altstack =
+		altstack->ss_sp == (void *)(UK_VAS_PROCESS_END - STACK_SIZE) &&
+		altstack->ss_size == STACK_SIZE / 2 && !altstack->ss_flags;
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	exec_exit(EXEC_CHILD_STATUS);
 }
 
@@ -528,12 +572,41 @@ static void __noreturn exec_fork_child(void)
 	vas_process_enter_kernel(exec_fork_child_finish);
 }
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+static void __noreturn exec_shared_child_finish(long arg __unused)
+{
+	exec_test.shared_child_starts_without =
+		uk_pthread_current()->signal->altstack.ss_flags == SS_DISABLE;
+	exec_exit(EXEC_CHILD_STATUS);
+}
+
+static void __noreturn exec_shared_child(void)
+{
+	vas_process_enter_kernel(exec_shared_child_finish);
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+
 static void exec_program_fork(void)
 {
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	pid_t pid;
+
+	uk_pthread_current()->signal->altstack = (stack_t){
+		.ss_sp = (void *)(UK_VAS_PROCESS_END - STACK_SIZE),
+		.ss_size = STACK_SIZE / 2,
+	};
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	exec_test.pid = exec_clone(EXEC_FORK_FLAGS, exec_fork_child,
 				   (__uptr)exec_stack_word);
 	exec_wait();
 	exec_test.word = uk_load_n(exec_stack_word);
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	/* A process that runs in parallel in the same memory */
+	pid = exec_clone(EXEC_FORK_FLAGS | CLONE_VM, exec_shared_child,
+			 (__uptr)exec_stack_word);
+	if (pid > 0)
+		uk_syscall_r_wait4(pid, 0, 0, 0);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 }
 
 UK_TESTCASE(posix_execve, program_can_fork)
@@ -549,6 +622,10 @@ UK_TESTCASE(posix_execve, program_can_fork)
 			       EXEC_CHILD_STATUS);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.child_word, 1);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.word, 1);
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	UK_TEST_EXPECT(exec_test.fork_inherits_altstack);
+	UK_TEST_EXPECT(exec_test.shared_child_starts_without);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 }
 
 static void __noreturn exec_thread_finish(long arg __unused)

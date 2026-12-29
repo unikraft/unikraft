@@ -94,7 +94,8 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 {
 	struct pprocess_signal_handler_ctx handler_ctx;
 	ucontext_t ucontext;
-	struct posix_process *this_process;
+	struct posix_thread *thread;
+	stack_t saved_stack;
 	stack_t *altstack;
 	__uptr ulsp;
 
@@ -106,35 +107,29 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 	UK_ASSERT(SP_IN_AUXSP(uk_arch_read_sp(),
 			      uk_pcpuvar_current_get(UK_LCPU_AUXSP_SYM)));
 
-	this_process = uk_pprocess_current();
-	UK_ASSERT(this_process);
-
-	altstack = &this_process->signal->altstack;
+	thread = uk_pthread_current();
+	UK_ASSERT(thread);
+	altstack = &thread->signal->altstack;
+	saved_stack = *altstack;
 
 	uk_pr_debug("tid %d handling signal %d, handler: 0x%lx, flags: 0x%lx\n",
 		    uk_sys_gettid(), sig->siginfo.si_signo,
 		    (__u64)ks->ks_handler,
 		    ks->ks_flags);
 
-	/* TODO: Make sure sigaltstack() does not modify the altstack state
-	 * while we are executing on it, neither sigaction() modifies
-	 * sa_flags->SA_ONSTACK.
-	 */
-	if ((ks->ks_flags & SA_ONSTACK) && !(altstack->ss_flags & SS_DISABLE)) {
-		UK_ASSERT(altstack->ss_sp);
-		UK_ASSERT(!(altstack->ss_flags & SS_ONSTACK));
-
-		altstack->ss_flags |= SS_ONSTACK;
-
-		uk_pr_debug("Using altstack, ss_sp: 0x%lx, ss_size: 0x%lx\n",
-			    (__u64)altstack->ss_sp, altstack->ss_size);
-
+	ulsp = uk_lcpu_regs_get(execenv->regs, SP);
+	if (pprocess_signal_switch_altstack(altstack, ulsp, ks->ks_flags)) {
 		ulsp = ukarch_gen_sp(altstack->ss_sp, altstack->ss_size);
 	} else {
-		ulsp = ALIGN_DOWN(uk_lcpu_regs_get(execenv->regs, SP),
-				  UKARCH_SP_ALIGN);
-		uk_pr_debug("Using the application stack @ 0x%lx\n", ulsp);
+#if CONFIG_ARCH_X86_64
+		/* Preserve the SysV ABI red zone of the interrupted stack. */
+		ulsp -= 128;
+#endif /* CONFIG_ARCH_X86_64 */
+		ulsp = ALIGN_DOWN(ulsp, UKARCH_SP_ALIGN);
 	}
+
+	if (altstack->ss_flags & SS_AUTODISARM)
+		pprocess_signal_altstack_reset(thread->signal);
 
 	handler_ctx.handler_fn = ks->ks_handler;
 	handler_ctx.handler_sp = (void *)ulsp;
@@ -145,6 +140,7 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 		handler_ctx.ucontext = &ucontext;
 
 		pprocess_signal_arch_set_ucontext(execenv, &ucontext);
+		ucontext.uc_stack = saved_stack;
 		pprocess_signal_jmp_handler(&handler_ctx, execenv);
 		pprocess_signal_arch_get_ucontext(&ucontext, execenv);
 	} else {
@@ -154,11 +150,10 @@ static void handle_self(struct uk_signal *sig, const struct kern_sigaction *ks,
 		pprocess_signal_jmp_handler(&handler_ctx, execenv);
 	}
 
-	if (ks->ks_flags & SA_ONSTACK) {
-		UK_ASSERT(altstack->ss_flags & SS_ONSTACK);
-		UK_ASSERT(!(altstack->ss_flags & SS_DISABLE));
-		altstack->ss_flags &= ~SS_ONSTACK;
-	}
+	/* Linux keeps the registration in the signal frame and restores it on
+	 * return, so a change made by the handler does not outlive the handler.
+	 */
+	*altstack = saved_stack;
 }
 
 /* Deliver a signal to a thread. The caller must check that the signal

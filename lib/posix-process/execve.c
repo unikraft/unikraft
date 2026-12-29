@@ -15,6 +15,10 @@
 
 #include "process.h"
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+#include "signal/signal.h"
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+
 void pprocess_exec_commit(struct posix_process *process)
 {
 	unsigned long flags;
@@ -38,6 +42,9 @@ void pprocess_exec_unload(struct uk_binfmt_loader_args *args)
 
 void __noreturn pprocess_exec_enter(struct ukarch_execenv *execenv)
 {
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	pprocess_signal_altstack_reset(uk_pthread_current()->signal);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 #if CONFIG_LIBSYSCALL_SHIM
 	/* A successful execve() does not leave through the system call exit
 	 * path. The new program starts without a system call.

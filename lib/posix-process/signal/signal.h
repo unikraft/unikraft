@@ -171,7 +171,6 @@ struct uk_signal_queue {
 struct uk_signal_pdesc {
 	__sz queued_count;
 	__sz queued_max;
-	stack_t altstack;
 	struct uk_signal_queue sigqueue;
 	/* We use dynamically allocated memory for sigaction as passing
 	 * CLONE_SIGHAND to clone() requires that the parent and the child
@@ -203,6 +202,7 @@ struct uk_signal_pdesc {
  * to restore if `restore_mask` is set.
  */
 struct uk_signal_tdesc {
+	stack_t altstack;
 	uk_sigset_t mask;
 	uk_sigset_t saved_mask;
 	bool restore_mask;
@@ -210,6 +210,32 @@ struct uk_signal_tdesc {
 	struct uk_signal_queue sigqueue;
 	struct uk_semaphore deliver_semaphore;
 };
+
+static inline void pprocess_signal_altstack_reset(struct uk_signal_tdesc *td)
+{
+	td->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+}
+
+static inline unsigned int
+pprocess_signal_altstack_flags(const stack_t *stack, __uptr sp)
+{
+	__uptr base = (__uptr)stack->ss_sp;
+
+	if (stack->ss_flags)
+		return stack->ss_flags;
+	if (sp > base && sp - base <= stack->ss_size)
+		return SS_ONSTACK;
+	return 0;
+}
+
+static inline bool
+pprocess_signal_switch_altstack(const stack_t *stack, __uptr sp,
+				unsigned long flags)
+{
+	unsigned int state = pprocess_signal_altstack_flags(stack, sp);
+
+	return (flags & SA_ONSTACK) && !(state & (SS_DISABLE | SS_ONSTACK));
+}
 
 /* System error descriptor passed to handler */
 struct sys_error_desc {

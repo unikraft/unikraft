@@ -8,7 +8,9 @@
 #include <sys/wait.h>
 #include <time.h>
 
+#include <uk/arch/ctx.h>
 #include <uk/errptr.h>
+#include <uk/lcpu.h>
 #include <uk/plat/time.h>
 #include <uk/process.h>
 #include <uk/sched.h>
@@ -211,6 +213,82 @@ UK_TESTCASE(posix_process_signal, clone_inherits_mask)
 	signal_waiter_finish(&w);
 
 	signal_mask(SIG_UNBLOCK, SIGNAL_SET(SIGUSR1));
+}
+
+static long signal_altstack_call(const stack_t *ss, stack_t *old, __uptr sp)
+{
+	__u8 buf[ALIGN_UP(UKARCH_EXECENV_SIZE, UKARCH_EXECENV_END_ALIGN)]
+		__align(UKARCH_EXECENV_END_ALIGN) = { 0 };
+	struct ukarch_execenv *env;
+
+	env = (struct ukarch_execenv *)(buf + sizeof(buf) -
+					 UKARCH_EXECENV_SIZE);
+	uk_lcpu_regs_set(env->regs, SP, sp);
+	_UK_EXECENV_REGS_SET(env, __syscall_rarg0, (__uptr)ss);
+	_UK_EXECENV_REGS_SET(env, __syscall_rarg1, (__uptr)old);
+	return uk_syscall_do_e_sigaltstack((long)env);
+}
+
+static void __noreturn signal_altstack_child(void *argc __unused,
+					     void *argv __unused)
+{
+	const stack_t *altstack = &uk_pthread_current()->signal->altstack;
+
+	uk_syscall_r_exit_group(altstack->ss_flags == SS_DISABLE);
+	UK_BUG(); /* noreturn */
+}
+
+UK_TESTCASE(posix_process_signal, altstack_is_thread_local)
+{
+	static __u8 alt_mem[16 * 1024];
+	const stack_t installed = {
+		.ss_sp = alt_mem,
+		.ss_size = sizeof(alt_mem),
+	};
+	const stack_t disabled = { .ss_flags = SS_DISABLE };
+	const __uptr nested_sp = (__uptr)(alt_mem + sizeof(alt_mem) / 2);
+	struct signal_waiter w = { 0 };
+	stack_t previous, actual, autodisarm = installed;
+	int status = 0;
+	bool created;
+	pid_t pid;
+
+	UK_TEST_ASSERT(signal_altstack_call(&installed, &previous, 0) == 0);
+	UK_TEST_EXPECT_ZERO(signal_altstack_call(NULL, &actual, nested_sp));
+	UK_TEST_EXPECT_SNUM_EQ(actual.ss_flags, SS_ONSTACK);
+	UK_TEST_EXPECT(actual.ss_sp == installed.ss_sp);
+	UK_TEST_EXPECT_SNUM_EQ(signal_altstack_call(&disabled, NULL, nested_sp),
+			       -EPERM);
+	UK_TEST_EXPECT(pprocess_signal_switch_altstack(&installed, 0,
+						       SA_ONSTACK));
+	UK_TEST_EXPECT(!pprocess_signal_switch_altstack(&installed, nested_sp,
+							SA_ONSTACK));
+
+	created = signal_waiter_create(&w);
+	UK_TEST_EXPECT(created);
+	if (created) {
+		UK_TEST_EXPECT_SNUM_EQ(w.pthread->signal->altstack.ss_flags,
+				       SS_DISABLE);
+		uk_thread_release(w.pthread->thread);
+	}
+
+	/* A new program */
+	pid = uk_posix_process_run(signal_altstack_child, 0, NULL);
+	UK_TEST_EXPECT(pid > 0);
+	UK_TEST_EXPECT_SNUM_EQ(uk_syscall_r_wait4(pid, (long)&status, 0, 0),
+			       pid);
+	UK_TEST_EXPECT_SNUM_EQ(WEXITSTATUS(status), 1);
+
+	UK_TEST_EXPECT_ZERO(signal_altstack_call(&disabled, &actual, 0));
+	UK_TEST_EXPECT(actual.ss_sp == installed.ss_sp);
+	UK_TEST_EXPECT_ZERO(signal_altstack_call(NULL, &actual, 0));
+	UK_TEST_EXPECT_SNUM_EQ(actual.ss_flags, SS_DISABLE);
+
+	autodisarm.ss_flags = SS_AUTODISARM;
+	UK_TEST_EXPECT_ZERO(signal_altstack_call(&autodisarm, NULL, 0));
+	UK_TEST_EXPECT_ZERO(signal_altstack_call(NULL, &actual, nested_sp));
+	UK_TEST_EXPECT((unsigned int)actual.ss_flags == SS_AUTODISARM);
+	UK_TEST_EXPECT_ZERO(signal_altstack_call(&previous, NULL, 0));
 }
 
 UK_TESTCASE(posix_process_signal, sigaction_mask)
