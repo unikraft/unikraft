@@ -82,6 +82,7 @@ void virtiofs_init_dev(struct viofs_dev *d, struct uk_virtiofs_dev *vd)
 {
 	d->fdev.dev = vd;
 	d->fdev.unique = 0;
+	d->fdev.mount_deadline = 0;
 	UK_RB_INIT(&d->nodemap);
 	uk_mutex_init(&d->maplk);
 }
