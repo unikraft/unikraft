@@ -613,7 +613,7 @@ UK_TESTCASE(anon_cow, shared_memory_identity)
 	UK_TEST_EXPECT(!uk_vma_shared_id(kernel, shared, &a));
 	UK_TEST_EXPECT(uk_vma_shared_id(src, shared, &a));
 	UK_TEST_EXPECT(uk_vma_shared_id(src, other, &b));
-	UK_TEST_EXPECT(a.object != b.object);
+	UK_TEST_EXPECT(a.memory != b.memory);
 
 	/* The hole splits the mapping of the clone only. */
 	rc = uk_vma_unmap(dst, shared + size, size, 0);
@@ -621,9 +621,21 @@ UK_TESTCASE(anon_cow, shared_memory_identity)
 	UK_TEST_EXPECT(!uk_vma_shared_id(dst, shared + size, &b));
 	UK_TEST_EXPECT(uk_vma_shared_id(src, shared + 2 * size + 4, &a));
 	UK_TEST_EXPECT(uk_vma_shared_id(dst, shared + 2 * size + 4, &b));
-	UK_TEST_EXPECT_PTR_EQ(a.object, b.object);
+	UK_TEST_EXPECT(a.memory == b.memory);
 	UK_TEST_EXPECT_SNUM_EQ(a.offset, 2 * size + 4);
 	UK_TEST_EXPECT_SNUM_EQ(b.offset, 2 * size + 4);
+
+	/* New memory can reuse the allocations of the old, but not its ID. */
+	UK_TEST_EXPECT(uk_vma_shared_id(src, other, &a));
+	UK_TEST_EXPECT_ZERO(uk_vma_unmap(dst, other, size, 0));
+	UK_TEST_EXPECT_ZERO(uk_vma_unmap(src, other, size, 0));
+	rc = uk_vma_map(src, &other, size, rw, 0, NULL,
+			&uk_vma_shared_anon_ops, NULL);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (!rc) {
+		UK_TEST_EXPECT(uk_vma_shared_id(src, other, &b));
+		UK_TEST_EXPECT(a.memory != b.memory);
+	}
 	uk_vas_put(dst);
 put_src:
 	uk_vas_put(src);

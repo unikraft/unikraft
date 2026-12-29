@@ -311,11 +311,12 @@ struct uk_vma_file_read {
 #if CONFIG_LIBUKVMEM_SHARED_ID
 /**
  * Identifies a byte of shared memory independent of the address space and the
- * address it is mapped at. Two mappings of the same byte have the same object
- * and offset. The object is never NULL and must not be dereferenced.
+ * address it is mapped at. Two mappings of the same byte have the same number
+ * and offset. The number is never 0 and is never used for other memory, even
+ * after the last mapping is gone.
  */
 struct uk_vma_shared_id {
-	const void *object;
+	__u64 memory;
 	__u64 offset;
 };
 #endif /* CONFIG_LIBUKVMEM_SHARED_ID */
@@ -680,8 +681,8 @@ const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
  * that wait for the same word in another address space or at another address.
  * The memory does not have to be present and is not accessed.
  *
- * No reference is taken. The identity is valid as long as the caller keeps
- * the mapping. It may be reused for other memory afterwards.
+ * No reference is taken. The memory can be freed while the identity is still
+ * in use, but no other memory ever gets the same identity.
  *
  * @param vas
  *   The virtual address space to operate on
@@ -697,6 +698,14 @@ const struct uk_vma *uk_vma_find(struct uk_vas *vas, __vaddr_t vaddr);
  */
 bool uk_vma_shared_id(struct uk_vas *vas, __vaddr_t vaddr,
 		      struct uk_vma_shared_id *id);
+
+/**
+ * Get a new number for shared memory, see struct uk_vma_shared_id.
+ *
+ * @return
+ *   A number that this function has not returned before, never 0
+ */
+__u64 uk_vma_shared_id_new(void);
 #endif /* CONFIG_LIBUKVMEM_SHARED_ID */
 
 /**

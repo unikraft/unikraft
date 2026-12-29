@@ -232,6 +232,8 @@ struct uk_file_state {
 	unsigned int mmap_writable;
 	/* Serialized by iolock. */
 	int mmap_writeback_error;
+	/* Number of the memory, set before it is mapped shared. */
+	__u64 mmap_id;
 #endif
 	/* Polling & events */
 	struct uk_pollq pollq;

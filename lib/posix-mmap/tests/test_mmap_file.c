@@ -117,7 +117,7 @@ UK_TESTCASE(posix_mmap_file, shared_memory_identity)
 	UK_TEST_EXPECT(shared);
 	if (!shared)
 		goto out;
-	UK_TEST_EXPECT_PTR_EQ(a.object, b.object);
+	UK_TEST_EXPECT(a.memory == b.memory);
 	UK_TEST_EXPECT(a.offset == b.offset);
 
 	/* Both mappings keep the page while the file is shorter. */
@@ -137,6 +137,69 @@ out:
 		UK_TEST_EXPECT_ZERO(munmap(first, 3 * PAGE));
 	UK_TEST_EXPECT_ZERO(close(fd));
 	UK_TEST_EXPECT_ZERO(unlink(FILE_PATH));
+}
+
+/* Mapping a file again must not change the identity that others already use. */
+UK_TESTCASE(posix_mmap_file, identity_of_reopened_file)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	struct uk_vma_shared_id id[3] = { };
+	void *map[2] = { MAP_FAILED, MAP_FAILED };
+	int fd[2] = { -1, -1 };
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		fd[i] = open(FILE_PATH, i ? O_RDWR : O_CREAT | O_EXCL | O_RDWR,
+			     0600);
+		UK_TEST_EXPECT_SNUM_GE(fd[i], 0);
+		if (fd[i] < 0)
+			goto out;
+		UK_TEST_EXPECT_ZERO(ftruncate(fd[i], PAGE));
+		map[i] = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd[i], 0);
+		UK_TEST_EXPECT(map[i] != MAP_FAILED);
+		if (map[i] == MAP_FAILED)
+			goto out;
+		UK_TEST_EXPECT(uk_vma_shared_id(vas, (__vaddr_t)map[i],
+						&id[i]));
+	}
+	UK_TEST_EXPECT(uk_vma_shared_id(vas, (__vaddr_t)map[0], &id[2]));
+	UK_TEST_EXPECT(id[0].memory == id[1].memory);
+	UK_TEST_EXPECT(id[0].memory == id[2].memory);
+out:
+	for (i = 0; i < 2; i++) {
+		if (map[i] != MAP_FAILED)
+			UK_TEST_EXPECT_ZERO(munmap(map[i], PAGE));
+		if (fd[i] >= 0)
+			UK_TEST_EXPECT_ZERO(close(fd[i]));
+	}
+	UK_TEST_EXPECT_ZERO(unlink(FILE_PATH));
+}
+
+/* Another file can reuse the pages of a deleted file, but not its identity. */
+UK_TESTCASE(posix_mmap_file, identity_of_deleted_file)
+{
+	struct uk_vas *vas = uk_vas_get_active();
+	struct uk_vma_shared_id id[2] = { };
+	void *map;
+	int fd, i;
+
+	for (i = 0; i < 2; i++) {
+		fd = open(FILE_PATH, O_CREAT | O_EXCL | O_RDWR, 0600);
+		UK_TEST_EXPECT_SNUM_GE(fd, 0);
+		if (fd < 0)
+			return;
+		UK_TEST_EXPECT_ZERO(ftruncate(fd, PAGE));
+		map = mmap(NULL, PAGE, PROT_READ, MAP_SHARED, fd, 0);
+		UK_TEST_EXPECT(map != MAP_FAILED);
+		if (map != MAP_FAILED) {
+			UK_TEST_EXPECT(uk_vma_shared_id(vas, (__vaddr_t)map,
+							&id[i]));
+			UK_TEST_EXPECT_ZERO(munmap(map, PAGE));
+		}
+		UK_TEST_EXPECT_ZERO(close(fd));
+		UK_TEST_EXPECT_ZERO(unlink(FILE_PATH));
+	}
+	UK_TEST_EXPECT(id[0].memory != id[1].memory);
 }
 
 UK_TESTCASE(posix_mmap_file, access_errors_and_read_copy)

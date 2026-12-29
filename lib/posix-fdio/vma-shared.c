@@ -124,6 +124,8 @@ static int shared_file_new(struct uk_vas *vas, __vaddr_t addr __unused,
 	rc = file_pin_acquire(pin, len);
 	if (unlikely(rc))
 		file_pin_unpin(pin);
+	else if (!f->state->mmap_id)
+		f->state->mmap_id = uk_vma_shared_id_new();
 	uk_file_wunlock(f);
 	if (unlikely(rc)) {
 		uk_free(vas->a, pin);
@@ -292,11 +294,11 @@ static void shared_file_id(struct uk_vma *vma, __vaddr_t vaddr,
 {
 	const struct shared_file_vma *file =
 		__containerof(vma, struct shared_file_vma, base);
-	__sz off = vaddr - vma->start;
-	__sz page = file->first + off / UK_PAGING_PAGE_SIZE;
+	const struct file_pin *pin = file->pin;
 
-	id->object = &uk_fdio_vma_shared_ops;
-	id->offset = file->pin->frames[page] + off % UK_PAGING_PAGE_SIZE;
+	id->memory = pin->file->state->mmap_id;
+	id->offset = pin->offset + file->first * UK_PAGING_PAGE_SIZE +
+		     (vaddr - vma->start);
 }
 
 const struct uk_vma_ops uk_fdio_vma_shared_ops = {

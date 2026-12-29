@@ -18,6 +18,7 @@ uk_vas_paging_enabled
 
 uk_vma_find
 uk_vma_shared_id
+uk_vma_shared_id_new
 uk_vma_map
 uk_vma_unmap
 uk_vma_unmap_at

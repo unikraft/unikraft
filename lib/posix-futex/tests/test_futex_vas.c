@@ -323,6 +323,52 @@ put_dst:
 put_src:
 	uk_vas_put(src);
 }
+
+/* New shared memory can reuse the allocations of memory that was unmapped. */
+UK_TESTCASE(posix_futex_vas, waiter_in_unmapped_memory)
+{
+	const unsigned long rw = UK_PAGING_PAGE_ATTR_PROT_RW;
+	__vaddr_t vaddr[2] = {
+		FUTEX_VADDR, FUTEX_VADDR + UK_PAGING_PAGE_SIZE
+	};
+	struct futex_waiter w[2];
+	struct uk_vas *vas, *prev;
+	int i, rc;
+
+	rc = uk_vas_create_process(uk_vas_get_kernel()->a, &vas);
+	UK_TEST_EXPECT_ZERO(rc);
+	if (rc)
+		return;
+	for (i = 0; i < 2; i++) {
+		rc = uk_vma_map(vas, &vaddr[i], UK_PAGING_PAGE_SIZE, rw, 0,
+				NULL, &uk_vma_shared_anon_ops, NULL);
+		if (!rc)
+			rc = futex_waiter_start(&w[i], vas, (__u32 *)vaddr[i],
+						FUTEX_WAIT);
+		UK_TEST_EXPECT_ZERO(rc);
+		if (rc)
+			goto wake;
+		if (i == 0)
+			UK_TEST_EXPECT_ZERO(uk_vma_unmap(vas, vaddr[0],
+							 UK_PAGING_PAGE_SIZE,
+							 0));
+	}
+
+	prev = futex_vas_enter(vas);
+	rc = uk_syscall_r(SYS_futex, vaddr[1], FUTEX_WAKE, 1, NULL, NULL, 0);
+	futex_vas_enter(prev);
+	UK_TEST_EXPECT_SNUM_EQ(rc, 1);
+	UK_TEST_EXPECT(futex_waiter_waits(&w[0]));
+	UK_TEST_EXPECT_ZERO(futex_waiter_join(&w[1]));
+wake:
+	/* No futex operation can reach the first thread anymore. */
+	if (i > 0) {
+		if (futex_waiter_waits(&w[0]))
+			uk_thread_wake(w[0].thread);
+		UK_TEST_EXPECT_SNUM_EQ(futex_waiter_join(&w[0]), -ETIMEDOUT);
+	}
+	uk_vas_put(vas);
+}
 #endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /* The legacy VMem suite tears down the idle stacks. */

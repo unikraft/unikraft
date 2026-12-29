@@ -77,7 +77,8 @@
  *  @brief Identifies a futex. Equal keys refer to the same futex.
  */
 struct futex_key {
-	const void *object; /** The address space or the shared memory. */
+	const void *vas; /** The address space, NULL for shared memory. */
+	__u64 memory; /** The number of the shared memory or 0. */
 	__u64 offset; /** The address or the position in the shared memory. */
 };
 
@@ -111,7 +112,7 @@ static __spinlock futex_list_lock = UKARCH_SPINLOCK_INITIALIZER();
 static struct futex_key futex_get_key(const __u32 *uaddr,
 				      int futex_op __maybe_unused)
 {
-	struct futex_key key = { .object = NULL, .offset = (__uptr)uaddr };
+	struct futex_key key = { .offset = (__uptr)uaddr };
 #if CONFIG_LIBUKVMEM_THREAD_VAS || CONFIG_LIBUKVMEM_SHARED_ID
 	struct uk_vas *vas = uk_vas_get_active();
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS || CONFIG_LIBUKVMEM_SHARED_ID */
@@ -122,13 +123,14 @@ static struct futex_key futex_get_key(const __u32 *uaddr,
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	/* All address spaces share the memory of the kernel. */
 	vas = uk_vas_get_owner(vas, (__vaddr_t)uaddr);
-	key.object = vas;
+	key.vas = vas;
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #if CONFIG_LIBUKVMEM_SHARED_ID
 	if (!(futex_op & FUTEX_PRIVATE_FLAG) && vas &&
 	    uk_vma_shared_id(vas, (__vaddr_t)uaddr, &id)) {
-		key.object = id.object;
+		key.vas = NULL;
+		key.memory = id.memory;
 		key.offset = id.offset;
 	}
 #endif /* CONFIG_LIBUKVMEM_SHARED_ID */
@@ -139,7 +141,8 @@ static struct futex_key futex_get_key(const __u32 *uaddr,
 static bool futex_key_equal(const struct futex_key *a,
 			    const struct futex_key *b)
 {
-	return a->object == b->object && a->offset == b->offset;
+	return a->vas == b->vas && a->memory == b->memory &&
+	       a->offset == b->offset;
 }
 
 /**

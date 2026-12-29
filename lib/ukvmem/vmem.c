@@ -23,6 +23,7 @@
 #endif /* CONFIG_LIBUKPAGING */
 #include <uk/alloc.h>
 #include <uk/assert.h>
+#include <uk/atomic.h>
 #include <uk/list.h>
 #include <uk/config.h>
 #include <uk/isr/string.h>
@@ -596,8 +597,15 @@ bool uk_vma_shared_id(struct uk_vas *vas, __vaddr_t vaddr,
 #if CONFIG_HAVE_SMP
 	ukplat_spin_unlock_irqrestore(&vas->lock, irqf);
 #endif /* CONFIG_HAVE_SMP */
-	UK_ASSERT(!shared || id->object);
+	UK_ASSERT(!shared || id->memory);
 	return shared;
+}
+
+__u64 uk_vma_shared_id_new(void)
+{
+	static __u64 last;
+
+	return uk_add_fetch(&last, 1);
 }
 #endif /* CONFIG_LIBUKVMEM_SHARED_ID */
 

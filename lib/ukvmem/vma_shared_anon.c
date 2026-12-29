@@ -15,6 +15,7 @@
 struct shared_anon_backing {
 	struct uk_alloc *a;
 	struct uk_falloc *fa;
+	__u64 id;
 	__atomic refs;
 	__sz count;
 	bool uninitialized;
@@ -93,6 +94,7 @@ static int shared_anon_new(struct uk_vas *vas, __vaddr_t addr __unused,
 	}
 	backing->a = vas->a;
 	backing->fa = vas->pt->fa;
+	backing->id = uk_vma_shared_id_new();
 	backing->count = count;
 	backing->uninitialized = (*flags & UK_VMA_MAP_UNINITIALIZED) != 0;
 	backing->operation.result = shared_anon_result;
@@ -226,7 +228,7 @@ static void shared_anon_id(struct uk_vma *vma, __vaddr_t vaddr,
 	const struct shared_anon_vma *shared;
 
 	shared = __containerof(vma, struct shared_anon_vma, vma);
-	id->object = shared->backing;
+	id->memory = shared->backing->id;
 	id->offset = (__u64)shared->first * UK_PAGING_PAGE_SIZE +
 		     (vaddr - vma->start);
 }
