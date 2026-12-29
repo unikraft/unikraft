@@ -87,6 +87,7 @@ struct posix_process {
 #endif
 	__u64 exit_signal;
 	int exit_status;
+	__sz stack_size; /* for the initial stack of programs */
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 	struct uk_vas *vas; /* own reference, NULL for the kernel VAS */
 #endif /* CONFIG_LIBUKVMEM_THREAD_VAS */

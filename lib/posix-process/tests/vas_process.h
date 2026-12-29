@@ -40,4 +40,11 @@ void vas_process_env_init(struct ukarch_execenv *env, void (*pc)(void),
  */
 void __noreturn vas_process_enter_kernel(ukarch_ctx_entry1 fn);
 
+/**
+ * Get the stack size that getrlimit() reports to the current process
+ *
+ * @return size in bytes, or 0 if the soft and the hard limit differ
+ */
+__sz vas_process_stack_limit(void);
+
 #endif /* __POSIX_PROCESS_TESTS_VAS_PROCESS_H__ */

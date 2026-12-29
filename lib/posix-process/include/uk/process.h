@@ -80,6 +80,17 @@ pid_t uk_sys_getpid(void);
  */
 int uk_posix_process_create_pthread(struct uk_thread *thread);
 
+/**
+ * Set the size of the initial program stack for the current process.
+ *
+ * getrlimit() reports it as RLIMIT_STACK. The default is the stack size of
+ * kernel threads, child processes inherit the value. A loader that creates
+ * the stack of the program itself has to set its size here.
+ *
+ * @param size    Size in bytes, a multiple of the page size
+ */
+void uk_posix_process_set_stack_size(size_t size);
+
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS

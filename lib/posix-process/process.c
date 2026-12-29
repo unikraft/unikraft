@@ -326,6 +326,14 @@ int uk_posix_process_create_pthread(struct uk_thread *thread)
 	return 0;
 }
 
+void uk_posix_process_set_stack_size(size_t size)
+{
+	UK_ASSERT(pthread_self);
+	UK_ASSERT(size && !(size & (__PAGE_SIZE - 1)));
+
+	pthread_self->process->stack_size = size;
+}
+
 #if CONFIG_LIBUKVMEM_THREAD_VAS
 void pprocess_set_vas(struct posix_process *process, struct uk_vas *vas)
 {
@@ -392,6 +400,8 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 	UK_INIT_LIST_HEAD(&pprocess->children);
 
 	pprocess->state = POSIX_PROCESS_RUNNING;
+	pprocess->stack_size = parent_pprocess ? parent_pprocess->stack_size
+					       : STACK_SIZE;
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	ret = pprocess_signal_pdesc_alloc(pprocess);

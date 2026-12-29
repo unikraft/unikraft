@@ -66,6 +66,9 @@ static struct {
 	/* Break of the parent and of the child */
 	__u8 *brk;
 	__u8 *child_brk;
+	/* Limit of the parent and of the child */
+	__sz stack_limit;
+	__sz child_stack_limit;
 } fork_test;
 
 static __u8 fork_env_buf[ALIGN_UP(UKARCH_EXECENV_SIZE,
@@ -347,6 +350,37 @@ UK_TESTCASE(posix_fork, reject_shared_state)
 	UK_TEST_EXPECT_SNUM_EQ(fork_rejected[5], -ENOTSUP);
 	UK_TEST_EXPECT_SNUM_EQ(fork_test.pid, 0);
 	UK_TEST_EXPECT_SNUM_EQ(fork_test.word, 2);
+}
+
+static void fork_child_stack_limit(void)
+{
+	fork_test.child_stack_limit = vas_process_stack_limit();
+	uk_posix_process_set_stack_size(3 * fork_test.child_stack_limit);
+}
+
+static void __noreturn fork_copy_stack_limit(void)
+{
+	uk_posix_process_set_stack_size(2 * vas_process_stack_limit());
+	fork_test.pid = fork_try(0, fork_private_env());
+	fork_process_wait();
+	fork_test.stack_limit = vas_process_stack_limit();
+	fork_process_exit();
+}
+
+UK_TESTCASE(posix_fork, child_inherits_stack_limit)
+{
+	__sz limit = vas_process_stack_limit();
+	int rc;
+
+	UK_TEST_EXPECT(limit > 0);
+	rc = fork_process_run(fork_copy_stack_limit, fork_child_stack_limit);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT(fork_test.pid > 0);
+	UK_TEST_EXPECT_SNUM_EQ(fork_test.child_stack_limit, 2 * limit);
+
+	/* The child changes only its own limit */
+	UK_TEST_EXPECT_SNUM_EQ(fork_test.stack_limit, 2 * limit);
+	UK_TEST_EXPECT_SNUM_EQ(vas_process_stack_limit(), limit);
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_BRK

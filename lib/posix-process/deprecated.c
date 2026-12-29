@@ -43,6 +43,8 @@
 #include <uk/syscall.h>
 #include <uk/arch/limits.h>
 
+#include "process.h"
+
 #define UNIKRAFT_SID      0
 #define UNIKRAFT_PGID     0
 #define UNIKRAFT_PROCESS_PRIO 0
@@ -303,6 +305,16 @@ UK_SYSCALL_R_DEFINE(int, prctl, int, option,
 	return 0; /* syscall has no effect */
 }
 
+static __sz stack_limit(void)
+{
+#if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+	/* Kernel threads can be without a process */
+	if (pthread_self)
+		return pthread_self->process->stack_size;
+#endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
+	return __STACK_SIZE;
+}
+
 int uk_sys_prlimit64(int pid, unsigned int resource,
 		     struct rlimit *new_limit, struct rlimit *old_limit)
 {
@@ -349,8 +361,8 @@ int uk_sys_prlimit64(int pid, unsigned int resource,
 		return 0;
 	switch (resource) {
 	case RLIMIT_STACK:
-		old_limit->rlim_cur = __STACK_SIZE;
-		old_limit->rlim_max = __STACK_SIZE;
+		old_limit->rlim_cur = stack_limit();
+		old_limit->rlim_max = old_limit->rlim_cur;
 		break;
 	case RLIMIT_AS:
 		old_limit->rlim_cur = RLIM_INFINITY;

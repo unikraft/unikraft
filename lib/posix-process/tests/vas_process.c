@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #include <uk/lcpu.h>
 #include <uk/process.h>
@@ -107,4 +108,14 @@ void __noreturn vas_process_enter_kernel(ukarch_ctx_entry1 fn)
 					ukarch_auxsp_get_cb(self->auxsp)),
 			       1, fn, 0);
 	ukarch_ctx_jump(&ctx);
+}
+
+__sz vas_process_stack_limit(void)
+{
+	struct rlimit limit;
+
+	if (uk_sys_getrlimit(RLIMIT_STACK, &limit) ||
+	    limit.rlim_cur != limit.rlim_max)
+		return 0;
+	return limit.rlim_cur;
 }
