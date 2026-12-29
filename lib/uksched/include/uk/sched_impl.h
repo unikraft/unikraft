@@ -62,6 +62,7 @@ static inline void uk_sched_init_smp(struct uk_sched *s)
 {
 	ukarch_spin_init(&s->lock);
 	s->lcpu_idx = CONFIG_UKPLAT_CPU_MAXCOUNT;
+	s->idle_state = UK_SCHED_IDLE_HALTED;
 	uk_waitq_init(&s->exit_waitq);
 }
 

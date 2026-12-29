@@ -259,6 +259,11 @@ static __noreturn void idle_thread_fn(void *argp)
 		ukarch_spin_lock(&c->sched.lock);
 		runnable = !UK_TAILQ_EMPTY(&c->run_queue);
 		wake_up_time = c->idle_return_time;
+		/* A thread that is added from now on needs an interrupt */
+		if (!runnable)
+			__atomic_store_n(&c->sched.idle_state,
+					 UK_SCHED_IDLE_HALTED,
+					 __ATOMIC_RELAXED);
 		ukarch_spin_unlock(&c->sched.lock);
 		if (runnable) {
 #else
@@ -298,6 +303,10 @@ static __noreturn void idle_thread_fn(void *argp)
 			uk_lcpu_irqs_handle_pending();
 		}
 
+#if CONFIG_HAVE_SMP
+		__atomic_store_n(&c->sched.idle_state, UK_SCHED_IDLE_RUNNING,
+				 __ATOMIC_RELAXED);
+#endif /* CONFIG_HAVE_SMP */
 		uk_lcpu_restore_irqf(flags);
 
 		/* Try to schedule a thread that might now be available.
@@ -323,6 +332,8 @@ static int schedcoop_start(struct uk_sched *s,
 
 #if CONFIG_HAVE_SMP
 	c->curr_thread = main_thread;
+	__atomic_store_n(&s->idle_state, UK_SCHED_IDLE_RUNNING,
+			 __ATOMIC_RELAXED);
 #endif
 
 	/* Since we are now starting to schedule, we save the current timestamp

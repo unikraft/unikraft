@@ -84,6 +84,14 @@ __isr void uk_sched_kick_cpu(struct uk_sched *s)
 	    uk_sched_get_cpu(target) != s)
 		return;
 
+	/* The caller added a thread while it held the lock. The CPU announces
+	 * that it halts while it holds the lock and has not found a thread.
+	 * If it still runs, it will see the new thread.
+	 */
+	if (__atomic_load_n(&s->idle_state, __ATOMIC_RELAXED) ==
+	    UK_SCHED_IDLE_RUNNING)
+		return;
+
 	(void)uk_lcpu_wakeup(&target, &count);
 }
 #endif /* CONFIG_HAVE_SMP */

@@ -88,6 +88,18 @@ struct uk_sched_stats {
 };
 #endif /* CONFIG_LIBUKSCHED_STATS */
 
+#if CONFIG_HAVE_SMP
+/* Tells other CPUs how to wake up the CPU of a scheduler */
+enum uk_sched_idle_state {
+	/* It may be halted and needs an interrupt. This is also the state of
+	 * a scheduler that does not maintain it.
+	 */
+	UK_SCHED_IDLE_HALTED = 0,
+	/* It looks for new threads before it halts */
+	UK_SCHED_IDLE_RUNNING,
+};
+#endif /* CONFIG_HAVE_SMP */
+
 struct uk_sched {
 	uk_sched_yield_func_t yield;
 
@@ -102,6 +114,7 @@ struct uk_sched {
 
 	/* internal */
 #if CONFIG_HAVE_SMP
+	unsigned int idle_state;	/* enum uk_sched_idle_state */
 	__spinlock lock;
 	__u64 lcpu_idx;
 	struct uk_waitq exit_waitq;
