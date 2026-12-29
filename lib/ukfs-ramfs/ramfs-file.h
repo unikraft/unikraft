@@ -183,6 +183,35 @@ ssize_t ramfs_file_range_acquire(struct ramfs_file_data *file_data,
 	return (pgoff + r) * UK_PAGING_PAGE_SIZE - off;
 }
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+static
+ssize_t ramfs_file_range_pin(struct ramfs_file_data *file_data,
+			     size_t off, size_t len)
+{
+	const size_t pgoff = uk_sparsebuf_pgoff(off);
+	const size_t end = DIV_ROUND_UP(off + len, UK_PAGING_PAGE_SIZE);
+	struct uk_sparsebuf_cur cur;
+
+	UK_SPARSEBUF_EMBED_HEAD(fhead, file_data);
+
+	if (uk_sparsebuf_lookup(UK_SPARSEBUF_EMBED_HEADP(fhead, file_data),
+				pgoff, &cur)) {
+		for (; !uk_sparsebuf_finished(&cur);
+		     uk_sparsebuf_advance(&cur)) {
+			const struct uk_sparsebuf_slice *sl =
+				uk_sparsebuf_slice_at(&cur);
+
+			if (sl->pgoff >= end)
+				break;
+			if (sl->external &&
+			    uk_sparsebuf_slice_pgend(sl) > pgoff)
+				return -ENODEV;
+		}
+	}
+	return ramfs_file_range_acquire(file_data, off, len);
+}
+#endif /* CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER */
+
 static
 void ramfs_file_range_release(struct ramfs_file_data *file_data,
 			      size_t off, size_t len)
@@ -200,6 +229,34 @@ void ramfs_file_range_release(struct ramfs_file_data *file_data,
 		uk_pr_err("Cannot release file %p range 0x%zx + 0x%zx: %d\n",
 			  file_data, off, len, r);
 }
+
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+static void ramfs_file_range_unpin(struct ramfs_file_data *file_data,
+				   size_t off, size_t len, size_t size)
+{
+	const size_t eof = ALIGN_UP(size, UK_PAGING_PAGE_SIZE);
+	const size_t tail = MAX(off, eof);
+	const size_t end = off + len;
+	struct uk_sparsebuf_blk **head;
+	int rc;
+
+	UK_SPARSEBUF_EMBED_HEAD(fhead, file_data);
+
+	head = UK_SPARSEBUF_EMBED_HEADP(fhead, file_data);
+	if (tail < end) {
+		const __u32 pages = uk_sparsebuf_pgoff(end - tail);
+
+		rc = uk_sparsebuf_ref_release(&ramfs_sb_ctx, head,
+					      uk_sparsebuf_pgoff(tail),
+					      pages, 1);
+		/* If splitting fails, release the unmodified range. */
+		if (!rc)
+			len = tail - off;
+	}
+	if (len)
+		ramfs_file_range_release(file_data, off, len);
+}
+#endif
 
 static
 int ramfs_file_range_gift(struct ramfs_file_data *file_data,
@@ -317,6 +374,17 @@ int ramfs_file_data_trunc(struct ramfs_file_data *file_data, size_t newsz)
 				     newsz);
 }
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+static void ramfs_file_data_clear(struct ramfs_file_data *file_data,
+				  size_t start, size_t end)
+{
+	UK_SPARSEBUF_EMBED_HEAD(fhead, file_data);
+
+	uk_sparsebuf_clear_resident(UK_SPARSEBUF_EMBED_HEADP(fhead, file_data),
+				    start, end);
+}
+#endif
+
 static
 int ramfs_file_data_punch_hole(struct ramfs_file_data *file_data,
 			       size_t off, size_t len)
@@ -333,6 +401,12 @@ int ramfs_file_data_collapse(struct ramfs_file_data *file_data,
 {
 	UK_SPARSEBUF_EMBED_HEAD(fhead, file_data);
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+	if (uk_sparsebuf_has_refs_after(UK_SPARSEBUF_EMBED_HEADP(fhead,
+								 file_data),
+					 pgoff))
+		return -EBUSY;
+#endif
 	return uk_sparsebuf_collapse(&ramfs_sb_ctx,
 				     UK_SPARSEBUF_EMBED_HEADP(fhead, file_data),
 				     pgoff, npages);
@@ -344,6 +418,12 @@ int ramfs_file_data_insert_hole(struct ramfs_file_data *file_data,
 {
 	UK_SPARSEBUF_EMBED_HEAD(fhead, file_data);
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+	if (uk_sparsebuf_has_refs_after(UK_SPARSEBUF_EMBED_HEADP(fhead,
+								 file_data),
+					 pgoff))
+		return -EBUSY;
+#endif
 	return uk_sparsebuf_insert(&ramfs_sb_ctx,
 				   UK_SPARSEBUF_EMBED_HEADP(fhead, file_data),
 				   pgoff, npages);

@@ -15,6 +15,7 @@
 #include <uk/posix-fd.h>
 #include <uk/posix-time.h>
 #include <uk/posix-timerfd.h>
+#include <uk/refcount.h>
 #include <uk/sched.h>
 #include <uk/timeutil.h>
 
@@ -39,6 +40,8 @@ struct timerfd_node {
 
 struct timerfd_alloc {
 	struct uk_alloc *alloc;
+	/* One reference for the file object, one for its update thread */
+	__atomic memref;
 	struct uk_file f;
 	uk_file_refcnt frefcnt;
 	struct uk_file_state fstate;
@@ -173,6 +176,12 @@ static __noreturn void timerfd_updatefn(void *arg)
 	}
 }
 
+static void timerfd_put(struct timerfd_alloc *al)
+{
+	if (uk_refcount_release(&al->memref))
+		uk_free(al->alloc, al);
+}
+
 /* Use the priv field in `struct uk_thread` to store current
  * `struct timerfd_node` and mark the pointer to update thread as NULL to avoid
  * terminating it twice.
@@ -186,6 +195,7 @@ static void timerfd_updatefn_dtor(struct uk_thread *t)
 
 	tn = (struct timerfd_node *)t->priv;
 	tn->upthread = NULL;
+	timerfd_put(__containerof(tn, struct timerfd_alloc, node));
 }
 
 static void timerfd_release(const struct uk_file *f, int what)
@@ -198,17 +208,15 @@ static void timerfd_release(const struct uk_file *f, int what)
 	d = (struct timerfd_node *)f->node;
 	if (d->upthread && (what & UK_FILE_RELEASE_RES)) {
 
-		/* Disarm */
+		/* Disarm. If the update thread belongs to another CPU, it can
+		 * still use the file until its scheduler has released it.
+		 */
 		uk_file_rlock(f);
 		uk_thread_terminate(d->upthread);
 		uk_file_runlock(f);
 	}
-	if (what & UK_FILE_RELEASE_OBJ) {
-		struct timerfd_alloc *al;
-
-		al = __containerof(f, struct timerfd_alloc, f);
-		uk_free(al->alloc, al);
-	}
+	if (what & UK_FILE_RELEASE_OBJ)
+		timerfd_put(__containerof(f, struct timerfd_alloc, f));
 }
 
 static const struct uk_file_ops timerfd_ops = {
@@ -240,6 +248,7 @@ struct uk_file *uk_timerfile_create(clockid_t id)
 
 	/* Fill in fields */
 	al->alloc = a;
+	uk_refcount_init(&al->memref, 1);
 	al->node = (struct timerfd_node){
 		.set = {
 			.it_interval = {0, 0},
@@ -277,6 +286,7 @@ struct uk_file *uk_timerfile_create(clockid_t id)
 	 * So use this to mark this reference as NULL in such cases so that
 	 * we do not double terminate a thread.
 	 */
+	uk_refcount_acquire(&al->memref);
 	ut->priv = &al->node;
 	al->node.upthread = ut;
 
