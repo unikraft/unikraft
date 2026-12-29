@@ -101,6 +101,8 @@ typedef struct __ucontext {
 	struct __ucontext *uc_link;
 	stack_t uc_stack;
 	sigset_t uc_sigmask;
+	/* Linux reserves 1024 bits for uc_sigmask */
+	unsigned char __reserved[1024 / 8 - sizeof(sigset_t)];
 	mcontext_t uc_mcontext;
 } ucontext_t;
 
