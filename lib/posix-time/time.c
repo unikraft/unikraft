@@ -319,3 +319,8 @@ UK_SYSCALL_R_DEFINE(int, setitimer, int, which,
 	UK_WARN_STUBBED();
 	return 0;
 }
+
+UK_SYSCALL_R_DEFINE(int, getitimer, int, which, struct itimerval *, value)
+{
+	return -ENOTSUP;
+}
