@@ -370,6 +370,10 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 
 	UK_ASSERT(pthread);
 
+	/* The thread exits at the end of this system call */
+	if (pprocess_thread_exits(pthread))
+		return;
+
 	pproc = uk_pprocess_current();
 	UK_ASSERT(pproc);
 
@@ -397,7 +401,8 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	/* Deliver all pending signals of this process & thread. The thread
 	 * goes first: a signal it has waited for is older than the ones that
 	 * were sent to the process since then. Signals that were masked while
-	 * a handler was running are delivered as well.
+	 * a handler was running are delivered as well. A thread that was asked
+	 * to exit in the meantime does not run further handlers.
 	 */
 	do {
 		deliver_pending_thread(pthread, exit_ctx);
@@ -406,7 +411,8 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 		if (restore_mask)
 			pthread->signal->mask = saved_mask;
 		restore_mask = false;
-	} while (pprocess_signal_is_pending(pthread));
+	} while (!pprocess_thread_exits(pthread) &&
+		 pprocess_signal_is_pending(pthread));
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));

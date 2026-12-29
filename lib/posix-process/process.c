@@ -152,10 +152,8 @@ int pprocess_clone_begin(struct posix_process *process,
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	if (process->exiting)
 		rc = -ESRCH;
-#if CONFIG_HAVE_SMP
 	else if (process->executing)
 		rc = -EAGAIN;
-#endif
 	else
 		process->clones++;
 	pprocess_lock_release(flags);
@@ -211,11 +209,8 @@ bool pprocess_claim_process_exit(struct posix_process *pprocess)
 	UK_ASSERT(pprocess);
 
 	flags = pprocess_lock_acquire();
-	claimed = !pprocess->exiting &&
+	claimed = !pprocess->exiting && !pprocess->executing &&
 		  pprocess->state == POSIX_PROCESS_RUNNING;
-#if CONFIG_HAVE_SMP
-	claimed = claimed && !pprocess->executing;
-#endif
 	if (claimed)
 		pprocess->exiting = true;
 	pprocess_lock_release(flags);
@@ -279,7 +274,6 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
 	flags = pprocess_lock_acquire();
-#if CONFIG_HAVE_SMP
 	if (unlikely(pprocess->exiting)) {
 		pprocess_lock_release(flags);
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
@@ -289,7 +283,6 @@ struct posix_thread *pprocess_create_pthread(struct posix_process *pprocess,
 		err = -ESRCH;
 		goto err_free_tid;
 	}
-#endif
 	uk_thread_uktls_var(th, pthread_self) = pthread;
 	__atomic_store_n(&tid_thread[tid], pthread, __ATOMIC_RELEASE);
 	uk_list_add_tail(&pthread->thread_list_entry, &pprocess->threads);

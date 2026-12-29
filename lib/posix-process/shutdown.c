@@ -28,8 +28,9 @@ static inline void force_kill(struct posix_process *pproc)
 
 	/* Execute the exit part to let libraries clean up, but
 	 * don't bother with releasing; we're going down anyway.
+	 * Do not wait for system calls either, they may never return.
 	 */
-	pprocess_exit(pproc, POSIX_PROCESS_KILLED, SIGKILL);
+	pprocess_force_kill(pproc);
 }
 
 /* We can enter this path if UK_PID_INIT returns, or

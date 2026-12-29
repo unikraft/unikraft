@@ -300,8 +300,11 @@ int pprocess_signal_wait_set(struct posix_thread *thread,
 			     const uk_sigset_t *set, __nsec deadline,
 			     struct uk_signal **sig);
 
+/* End the wait of a thread that exits. The caller holds pprocess_lock. */
+void pprocess_signal_end_wait_locked(struct posix_thread *thread);
+
 /* Check if the thread, the current one, has to take a signal. If not, its next
- * system call is not interrupted.
+ * system call is not interrupted, unless the thread exits.
  */
 bool pprocess_signal_is_pending(struct posix_thread *thread);
 

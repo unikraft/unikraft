@@ -99,9 +99,7 @@ struct posix_process {
 	enum posix_process_state state;
 	bool exiting;
 	bool execed; /* runs another program than the one it was cloned with */
-#if CONFIG_HAVE_SMP
 	bool executing;
-#endif
 	__u64 exit_signal;
 	int exit_status;
 #if CONFIG_LIBUKVMEM_THREAD_VAS
@@ -132,7 +130,7 @@ struct posix_thread {
 	/* Child to wait for or -1 for any. If zero, a child in the group */
 	pid_t wait_pid;
 	pid_t wait_pgid;
-	enum posix_thread_state exit_request;
+	enum posix_thread_state exit_request; /* 0 if not asked to exit */
 	bool vfork;
 	bool clone_aborted;
 
@@ -220,9 +218,35 @@ struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
 int pprocess_clone_begin(struct posix_process *process, __u64 *group_seq);
 void pprocess_clone_end(struct posix_process *process);
 void pprocess_claim_pthread_locked(struct posix_thread *pthread);
+
+/**
+ * INTERNAL. End the threads of a process
+ *
+ * A thread that executes a system call is asked to exit. Its waits are
+ * interrupted, and it exits instead of returning to the program. This way,
+ * it releases everything that the system call holds. Other threads are
+ * terminated.
+ *
+ * Returns once the threads have released their resources. The caller prevents
+ * that the process gets new threads.
+ *
+ * @param process The process
+ * @param keep    A thread that does not end, NULL if all threads end. If the
+ *                current thread ends, it only loses its pthread.
+ * @param state   The state of the threads at the end
+ * @param force   Terminate threads in system calls as well. Whatever they
+ *                hold stays held.
+ */
 void pprocess_terminate_threads(struct posix_process *process,
 				struct uk_thread *keep,
-				enum posix_thread_state state);
+				enum posix_thread_state state, bool force);
+
+/* Check if the thread was asked to exit */
+static inline bool pprocess_thread_exits(struct posix_thread *pthread)
+{
+	return uk_load_n(&pthread->exit_request);
+}
+
 void pprocess_finish_group_exit(struct posix_process *process,
 				enum posix_process_state state,
 				int exit_status);
@@ -230,6 +254,9 @@ bool pprocess_claim_process_exit(struct posix_process *pprocess);
 bool pprocess_try_exit(struct posix_process *process,
 		       enum posix_process_state state,
 		       int exit_status);
+
+/* Kill a process without waiting for the system calls of its threads */
+void pprocess_force_kill(struct posix_process *pprocess);
 
 /**
  * INTERNAL. Exit and release a pthread

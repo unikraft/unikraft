@@ -555,6 +555,8 @@ static void __noreturn exec_thread_finish(long arg __unused)
 {
 	while (true) {
 		uk_inc(&exec_test.thread_runs);
+		/* On another CPU, the thread ends after a system call */
+		uk_syscall_r_getpid();
 		uk_sched_yield();
 	}
 }

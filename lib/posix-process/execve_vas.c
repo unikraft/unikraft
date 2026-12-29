@@ -233,7 +233,7 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 
 	/* From here on, there is no caller to return to */
 	pprocess_exec_commit(process);
-	pprocess_terminate_threads(process, self, POSIX_THREAD_EXITED);
+	pprocess_terminate_threads(process, self, POSIX_THREAD_EXITED, false);
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 	pprocess_brk_replace_zone(process, brk);
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
@@ -251,9 +251,7 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 	 */
 	memcpy(execenv, execenv_new, sizeof(*execenv));
 	uk_free(a, execenv_new);
-#if CONFIG_HAVE_SMP
 	pprocess_exec_end(process);
-#endif
 	pprocess_exec_enter(execenv);
 
 err_unload:

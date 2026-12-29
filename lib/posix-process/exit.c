@@ -284,70 +284,145 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 		uk_sched_thread_terminate(thread);
 }
 
-static struct posix_thread *
-pprocess_find_unclaimed(struct posix_process *process, struct uk_thread *keep)
-{
-	struct posix_thread *pt, *next;
+/* Interval at which to look again at a thread that runs on another CPU */
+#define EXIT_POLL_NSEC		ukarch_time_msec_to_nsec(1)
 
-	uk_pprocess_foreach_pthread(process, pt, next) {
-		if (pt->thread != keep && !pt->exit_request)
-			return pt;
-	}
-	return NULL;
+/* Check if the thread executes a system call. The thread must not run. */
+static bool thread_in_syscall(struct uk_thread *thread __maybe_unused)
+{
+#if CONFIG_LIBSYSCALL_SHIM
+	return uk_thread_uktls_var(thread, uk_syscall_nested_depth) > 0;
+#else /* !CONFIG_LIBSYSCALL_SHIM */
+	return false;
+#endif /* !CONFIG_LIBSYSCALL_SHIM */
 }
 
-/* The cooperative scheduler completes remote exits at a scheduling point. */
+/* Ask a thread to exit at the end of its system call. The caller holds the
+ * process lock.
+ */
+static void pthread_request_exit_locked(struct posix_thread *pthread,
+					enum posix_thread_state state,
+					bool interrupt)
+{
+	uk_store_n(&pthread->exit_request, state);
+	if (!interrupt)
+		return;
+
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL
+	pprocess_signal_end_wait_locked(pthread);
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	uk_thread_interrupt(pthread->thread);
+}
+
+#if CONFIG_HAVE_SMP
+static bool thread_may_terminate(struct uk_thread *thread)
+{
+	return !thread_in_syscall(thread);
+}
+
+static bool thread_is_remote(struct uk_thread *thread)
+{
+	struct uk_sched *owner;
+
+	owner = __atomic_load_n(&thread->sched, __ATOMIC_ACQUIRE);
+	return owner && owner != uk_sched_current();
+}
+
+/* Terminate a thread of another CPU, which completes this at a scheduling
+ * point. Returns false if the caller has to try again later because the thread
+ * runs. The caller holds the process lock.
+ */
+static bool pthread_terminate_remote_locked(struct posix_thread *pthread,
+					    bool force)
+{
+	if (force) {
+		uk_sched_thread_terminate(pthread->thread);
+		return true;
+	}
+
+	/* In a system call, the thread has seen the request or will see it */
+	return uk_sched_thread_terminate_if(pthread->thread,
+					    thread_may_terminate) != -EBUSY;
+}
+#endif /* CONFIG_HAVE_SMP */
+
 void pprocess_terminate_threads(struct posix_process *process,
 				struct uk_thread *keep,
-				enum posix_thread_state state)
+				enum posix_thread_state state, bool force)
 {
-	struct posix_thread *pt, *first;
+	struct uk_thread *self = uk_thread_current();
+	struct posix_thread *pt, *next, *victim;
 	unsigned long flags;
-	bool keep_only, pending;
-#if CONFIG_HAVE_SMP
-	struct uk_sched *owner;
-#endif
+	bool pending, retry;
 
-	for (;;) {
+	do {
+		victim = NULL;
+		retry = false;
+
 		flags = pprocess_lock_acquire();
-		pt = process->clones ? NULL :
-		     pprocess_find_unclaimed(process, keep);
-		if (!pt) {
-			first = uk_list_first_entry_or_null(&process->threads,
-							    struct posix_thread,
-							    thread_list_entry);
-			keep_only = first && first->thread == keep &&
-				    uk_list_is_singular(&process->threads);
-			pending = process->clones || process->thread_exits ||
-				  (first && !keep_only);
-			if (pending)
-				process->thread_waiters++;
-			pprocess_lock_release(flags);
-			if (!pending)
-				return;
-			uk_semaphore_down(&process->threads_drained);
-			continue;
-		}
+		pending = process->clones || process->thread_exits;
+		uk_pprocess_foreach_pthread(process, pt, next) {
+			if (pt->thread == keep)
+				continue;
+			pending = true;
+
+			if (pt->thread != self && !pprocess_thread_exits(pt))
+				pthread_request_exit_locked(pt, state, !force);
+
+			/* A clone() still uses the thread that it creates */
+			if (process->clones)
+				continue;
 
 #if CONFIG_HAVE_SMP
-		owner = __atomic_load_n(&pt->thread->sched, __ATOMIC_ACQUIRE);
-
-		if (owner && owner != uk_sched_current()) {
-			pt->exit_request = state;
-			uk_sched_thread_terminate(pt->thread);
-			pprocess_lock_release(flags);
-			continue;
+			if (thread_is_remote(pt->thread)) {
+				if (!pthread_terminate_remote_locked(pt, force))
+					retry = true;
+				continue;
+			}
+#endif /* CONFIG_HAVE_SMP */
+			if (pt->thread == self || force || !pt->thread->sched ||
+			    !thread_in_syscall(pt->thread))
+				victim = pt;
 		}
-#endif
-		pprocess_claim_pthread_locked(pt);
+
+		if (victim)
+			pprocess_claim_pthread_locked(victim);
+		else if (pending && !retry)
+			process->thread_waiters++;
 		pprocess_lock_release(flags);
-		pprocess_exit_pthread(pt, state, 0);
-	}
+
+		if (victim)
+			pprocess_exit_pthread(victim, state, 0);
+		else if (retry)
+			uk_sched_thread_sleep(EXIT_POLL_NSEC);
+		else if (pending)
+			uk_semaphore_down(&process->threads_drained);
+	} while (pending);
 }
 
-void pprocess_finish_group_exit(struct posix_process *pprocess,
+#if CONFIG_LIBSYSCALL_SHIM
+/* A thread that was asked to exit does so here, where its system call has
+ * released everything. The system calls of a signal handler are nested in the
+ * one that delivered the signal, but that one is also done.
+ */
+static void pprocess_exit_requested(struct uk_syscall_exit_ctx *exit_ctx)
+{
+	struct posix_thread *self = uk_pthread_current();
+
+	if (likely(!self || !pprocess_thread_exits(self)))
+		return;
+
+	if (exit_ctx->flags & UK_SYSCALL_EXIT_CTX_BINARY_SYSCALL ||
+	    exit_ctx->nested_depth == 1)
+		uk_sched_thread_exit();
+}
+
+uk_syscall_exittab_prio(pprocess_exit_requested, UK_PRIO_LATEST);
+#endif /* CONFIG_LIBSYSCALL_SHIM */
+
+static void pprocess_group_exit(struct posix_process *pprocess,
 				enum posix_process_state state,
-				int exit_status)
+				int exit_status, bool force)
 {
 	struct posix_process_ppexit_event_data event_data;
 
@@ -360,7 +435,8 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 	/* The parent can release the process once it sees the status */
 	pprocess_get(pprocess);
 
-	pprocess_terminate_threads(pprocess, NULL, PP2PT_EXIT_STATE(state));
+	pprocess_terminate_threads(pprocess, NULL, PP2PT_EXIT_STATE(state),
+				   force);
 
 	/* ---> No ops at the posix level on behalf of the current <---
 	 * ---> thread from this point                             <---
@@ -383,6 +459,20 @@ void pprocess_finish_group_exit(struct posix_process *pprocess,
 
 	uk_semaphore_up(&pprocess->exit_semaphore);
 	pprocess_put(pprocess);
+}
+
+void pprocess_finish_group_exit(struct posix_process *pprocess,
+				enum posix_process_state state,
+				int exit_status)
+{
+	pprocess_group_exit(pprocess, state, exit_status, false);
+}
+
+void pprocess_force_kill(struct posix_process *pprocess)
+{
+	if (pprocess_claim_process_exit(pprocess))
+		pprocess_group_exit(pprocess, POSIX_PROCESS_KILLED, SIGKILL,
+				    true);
 }
 
 bool pprocess_try_exit(struct posix_process *pprocess,

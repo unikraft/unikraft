@@ -95,12 +95,11 @@ static int pprocess_cleanup(struct posix_process *pprocess)
 {
 	pprocess_exec_commit(pprocess);
 	pprocess_terminate_threads(pprocess, uk_thread_current(),
-				   POSIX_THREAD_EXITED);
+				   POSIX_THREAD_EXITED, false);
 	return 0;
 }
 #endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
-#if CONFIG_HAVE_SMP
 static int pprocess_exec_begin(struct posix_process *process)
 {
 	unsigned long flags;
@@ -125,7 +124,6 @@ void pprocess_exec_end(struct posix_process *process)
 	process->executing = false;
 	pprocess_lock_release(flags);
 }
-#endif /* CONFIG_HAVE_SMP */
 
 #if !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
 /* Load the program into memory that all processes share */
@@ -249,9 +247,7 @@ static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 			       1, /* keep regs */
 			       execve_ctx_switch,
 			       (long)execenv_new, (long)stack_old);
-#if CONFIG_HAVE_SMP
 	pprocess_exec_end(process);
-#endif
 	ukarch_ctx_switch(&ctx_old, &loader_args.ctx);
 	UK_BUG(); /* noreturn */
 
@@ -268,11 +264,9 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 {
 	int rc;
 
-#if CONFIG_HAVE_SMP
 	rc = pprocess_exec_begin(uk_pprocess_current());
 	if (rc)
 		return rc;
-#endif
 
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
 	rc = pprocess_exec_vas(execenv, pathname, argv, envp);
@@ -280,8 +274,6 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 	rc = pprocess_exec(execenv, pathname, argv, envp);
 #endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
-#if CONFIG_HAVE_SMP
 	pprocess_exec_end(uk_pprocess_current());
-#endif
 	return rc;
 }
