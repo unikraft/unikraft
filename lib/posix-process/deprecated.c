@@ -166,6 +166,7 @@ int pclose(FILE *stream __unused)
 	return -1;
 }
 
+#if !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
 UK_SYSCALL_R_DEFINE(pid_t, setsid)
 {
 	/* We have a single "session" with a single "process" */
@@ -207,11 +208,12 @@ UK_SYSCALL_R_DEFINE(pid_t, getpgrp)
 {
 	return UNIKRAFT_PGID;
 }
+#endif /* !CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 #if UK_LIBC_SYSCALLS
 int setpgrp(void)
 {
-	return setpgid(0, 0);
+	return uk_syscall_e_setpgid(0, 0);
 }
 #endif /* UK_LIBC_SYSCALLS */
 
@@ -219,7 +221,7 @@ int setpgrp(void)
 int tcsetpgrp(int fd __unused, pid_t pgrp)
 {
 	/* TODO check if fd is BADF */
-	if (pgrp != UNIKRAFT_PGID) {
+	if (pgrp != uk_syscall_e_getpgid(0)) {
 		errno = EINVAL;
 		return -1;
 	}
@@ -230,8 +232,8 @@ int tcsetpgrp(int fd __unused, pid_t pgrp)
 #if UK_LIBC_SYSCALLS
 pid_t tcgetpgrp(int fd __unused)
 {
-	/* We have a single "process group" */
-	return UNIKRAFT_PGID;
+	/* No terminal control: Every group runs in the foreground */
+	return uk_syscall_e_getpgid(0);
 }
 #endif /* UK_LIBC_SYSCALLS */
 

@@ -15,15 +15,32 @@
 
 #include "process.h"
 
-void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
-			      struct ukarch_execenv *execenv,
-			      __uptr ip, __uptr sp);
+void pprocess_exec_commit(struct posix_process *process)
+{
+	unsigned long flags;
 
+	flags = pprocess_lock_acquire();
+	process->execed = true;
+	pprocess_lock_release(flags);
+}
+
+void pprocess_exec_wake_parent(struct posix_thread *pthread)
+{
+	struct posix_thread *parent = pthread->parent;
+
+	pthread->vfork = false;
+	if (parent->state == POSIX_THREAD_BLOCKED_VFORK) {
+		uk_pr_debug("Waking up parent (tid %d)\n", parent->tid);
+		parent->state = POSIX_THREAD_RUNNING;
+		uk_thread_wake(parent->thread);
+	}
+}
+
+#if !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
 /* arg0: execenv_new, arg1: stack_old */
 static void __noreturn execve_ctx_switch(long arg0, long arg1)
 {
 	struct ukarch_execenv *execenv_new;
-	struct posix_thread *pthread_parent;
 	struct posix_thread *pthread;
 	struct uk_thread *this_thread;
 	void *stack_old;
@@ -37,12 +54,10 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
-	pthread_parent = pthread->parent;
-
 	/* If there is no parent, then must be calling execve()
 	 * from init without having called vfork().
 	 */
-	if (!pthread_parent) {
+	if (!pthread->parent) {
 		UK_ASSERT(pthread->process);
 		UK_ASSERT(pthread->process->pid == UK_PID_INIT);
 		goto switch_ctx;
@@ -51,13 +66,10 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 	/* If we're coming from VFORK it's time to wake up the parent.
 	 * Otherwise, free the old stack.
 	 */
-	if (pthread_parent->state == POSIX_THREAD_BLOCKED_VFORK) {
-		uk_pr_debug("Waking up parent (tid %d)\n", pthread_parent->tid);
-		uk_thread_wake(tid2ukthread(pthread_parent->tid));
-		pthread_parent->state = POSIX_THREAD_RUNNING;
-	} else {
+	if (pthread->vfork)
+		pprocess_exec_wake_parent(pthread);
+	else if (stack_old)
 		uk_free(this_thread->_mem.stack_a, stack_old);
-	}
 
 	uk_pr_debug("Switching context\n");
 switch_ctx:
@@ -69,26 +81,50 @@ switch_ctx:
  */
 static int pprocess_cleanup(struct posix_process *pprocess)
 {
-	struct posix_thread *pt, *ptn;
-
-	/* Kill all threads of this process except current */
-	uk_pprocess_foreach_pthread(pprocess, pt, ptn) {
-		if (pt->thread == uk_thread_current())
-			continue;
-		pprocess_exit_pthread(pt, POSIX_THREAD_EXITED, 0);
-	}
-
+	pprocess_exec_commit(pprocess);
+	pprocess_terminate_threads(pprocess, uk_thread_current(),
+				   POSIX_THREAD_EXITED);
 	return 0;
 }
+#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
 
-UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
-		      char *const *, argv,
-		      char *const *, envp)
+#if CONFIG_HAVE_SMP
+static int pprocess_exec_begin(struct posix_process *process)
+{
+	unsigned long flags;
+	int rc = 0;
+
+	flags = pprocess_lock_acquire();
+	if (process->exiting)
+		rc = -ESRCH;
+	else if (process->executing)
+		rc = -EAGAIN;
+	else
+		process->executing = true;
+	pprocess_lock_release(flags);
+	return rc;
+}
+
+void pprocess_exec_end(struct posix_process *process)
+{
+	unsigned long flags;
+
+	flags = pprocess_lock_acquire();
+	process->executing = false;
+	pprocess_lock_release(flags);
+}
+#endif /* CONFIG_HAVE_SMP */
+
+#if !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+/* Load the program into memory that all processes share */
+static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
+			 char *const *argv, char *const *envp)
 {
 	struct posix_process_execve_event_data event_data;
 	struct uk_binfmt_loader_args loader_args;
 	struct ukarch_execenv *execenv_new;
 	struct uk_thread *this_thread;
+	struct posix_process *process;
 	struct ukarch_ctx ctx_old;
 	void *stack_old;
 	void *stack_new;
@@ -103,6 +139,8 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 
 	this_thread = uk_thread_current();
 	UK_ASSERT(this_thread);
+	process = uk_pprocess_current();
+	UK_ASSERT(process);
 
 	loader_args.argv = (const char **)argv;
 	loader_args.envp = (const char **)envp;
@@ -177,7 +215,7 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 		uk_pr_err("execve event error (%d)\n", rc);
 		goto err_free_stack_new;
 	}
-	pprocess_cleanup(uk_pprocess_current());
+	pprocess_cleanup(process);
 
 	/* Prepare switch to the new context.
 	 *
@@ -199,11 +237,39 @@ UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
 			       1, /* keep regs */
 			       execve_ctx_switch,
 			       (long)execenv_new, (long)stack_old);
+#if CONFIG_HAVE_SMP
+	pprocess_exec_end(process);
+#endif
 	ukarch_ctx_switch(&ctx_old, &loader_args.ctx);
 	UK_BUG(); /* noreturn */
 
 err_free_stack_new:
 	uk_free(this_thread->_mem.stack_a, stack_new);
 
+	return rc;
+}
+#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
+
+UK_SYSCALL_R_E_DEFINE(int, execve, const char *, pathname,
+		      char *const *, argv,
+		      char *const *, envp)
+{
+	int rc;
+
+#if CONFIG_HAVE_SMP
+	rc = pprocess_exec_begin(uk_pprocess_current());
+	if (rc)
+		return rc;
+#endif
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+	rc = pprocess_exec_vas(execenv, pathname, argv, envp);
+#else /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
+	rc = pprocess_exec(execenv, pathname, argv, envp);
+#endif /* !CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
+
+#if CONFIG_HAVE_SMP
+	pprocess_exec_end(uk_pprocess_current());
+#endif
 	return rc;
 }

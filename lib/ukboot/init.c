@@ -177,7 +177,12 @@ static __noreturn void init_mainlike(void *argc_arg, void *argv_arg)
 {
 	const int argc = (int)(intptr_t)argc_arg;
 	char **const argv = (char **)argv_arg;
+	sigset_t mask;
 	int r;
+
+	/* do_init() blocks all signals only for itself */
+	sigemptyset(&mask);
+	sigprocmask(SIG_SETMASK, &mask, NULL);
 
 	r = do_main(argc, argv);
 	/* INIT main should never return; it should call exit() when done */

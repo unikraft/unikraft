@@ -36,8 +36,15 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigpending,
 	proc = uk_pprocess_current();
 	UK_ASSERT(proc);
 
+#if CONFIG_HAVE_SMP
+	sigset = __atomic_load_n(&proc->signal->sigqueue.pending,
+				 __ATOMIC_ACQUIRE);
+	sigset |= __atomic_load_n(&pthread->signal->sigqueue.pending,
+				  __ATOMIC_ACQUIRE);
+#else
 	sigset = proc->signal->sigqueue.pending;
 	uk_sigorset(&sigset, &pthread->signal->sigqueue.pending);
+#endif
 
 	pprocess_stdsig_foreach(signum)
 		if (IS_MASKED(pthread, signum) && IS_IGNORED(proc, signum))

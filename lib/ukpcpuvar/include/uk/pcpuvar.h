@@ -18,6 +18,7 @@ extern "C" {
 
 /* Defined by linker script */
 extern char _uk_pcpuvar_base[];
+extern char _uk_pcpuvar_end[];
 extern char _uk_pcpuvar_align[];
 extern char _uk_pcpuvar_tmpl_start[];
 extern char _uk_pcpuvar_tmpl_end[];
