@@ -77,30 +77,28 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigtimedwait,
 		      size_t, sigsetsize)
 {
 	struct uk_thread *current = uk_thread_current();
-	__nsec timeout_ns;
-	int rc;
+	__nsec deadline = 0;
 
 	if (timeout) {
 		if (unlikely(!(uk_time_spec_canonical(timeout) &&
 			       uk_time_spec_positive(timeout))))
 			return -EINVAL;
-		timeout_ns = ukplat_monotonic_clock() +
+		deadline = ukplat_monotonic_clock() +
 			ukarch_time_sec_to_nsec(timeout->tv_sec) +
 			timeout->tv_nsec;
-		uk_thread_block_until(current, (__snsec)timeout_ns);
-		uk_sched_yield();
-		rc = -EAGAIN;
-	} else {
-		uk_thread_block(current);
-		uk_sched_yield();
-		/* If this ever returns then just return an EINTR to not
-		 * confuse the application
-		 */
-		rc = -EINTR;
 	}
 
 	/* We currently never return a signal */
-	*info = (siginfo_t){0};
-	return rc;
+	uk_thread_block_interruptible_until(current, (__snsec)deadline);
+	uk_sched_yield();
+	if (uk_thread_is_interrupted(current)) {
+		uk_thread_clear_interrupted(current);
+		return -EINTR;
+	}
+
+	/* If this ever returns without a timeout then just return an EINTR to
+	 * not confuse the application
+	 */
+	return timeout ? -EAGAIN : -EINTR;
 }
 #endif /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
