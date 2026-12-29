@@ -241,7 +241,7 @@ void ukarch_ctx_jump(struct ukarch_ctx *ctx)
 		"jmp	*%1\n"
 		:
 		: "r" (ctx->sp), "r" (ctx->ip)
-		:
+		: "memory"
 	);
 
 	__builtin_unreachable();

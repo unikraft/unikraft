@@ -18,11 +18,14 @@
 #include <uk/plat/native/paging.h>
 #include <uk/plat/native/page.h>
 
-int uk_plat_native_paging_init(void)
+int uk_plat_native_paging_init_cpu(__paddr_t *max_physaddr)
 {
 	__u32 eax, ebx, ecx, edx;
 	__u32 max_addr_bit;
 	__u64 efer;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	__u64 cr0;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 	/* Check for availability of extended features */
 	uk_arch_x86_64_cpuid(0x80000000, 0, &eax, &ebx, &ecx, &edx);
@@ -73,7 +76,25 @@ int uk_plat_native_paging_init(void)
 	}
 
 	max_addr_bit = (eax & __X86_64_PG_PADDR_MASK) >> __X86_64_PG_PADDR_SHIFT;
-	uk_plat_native_x86_64_pg_maxphysaddr = (1UL << max_addr_bit) - 1;
+	if (max_physaddr)
+		*max_physaddr = (1UL << max_addr_bit) - 1;
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+	/* Enforce read-only mappings for supervisor writes on every CPU. */
+	__asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
+	cr0 |= UK_ARCH_X86_64_CR0_WP;
+	__asm__ __volatile__("mov %0, %%cr0" :: "r"(cr0) : "memory");
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 	return 0;
+}
+
+int uk_plat_native_paging_init(void)
+{
+	__paddr_t max_physaddr;
+	int rc;
+
+	rc = uk_plat_native_paging_init_cpu(&max_physaddr);
+	if (!rc)
+		uk_plat_native_x86_64_pg_maxphysaddr = max_physaddr;
+	return rc;
 }

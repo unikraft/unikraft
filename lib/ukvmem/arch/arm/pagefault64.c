@@ -21,6 +21,8 @@ static int vmem_arch_pagefault(void *data)
 		"read", "write", "exec"
 	};
 	struct uk_lcpu_except_err_ctx *ctx;
+	struct uk_lcpu_regs *regs;
+	bool fault_irqs = false;
 	unsigned int faulttype;
 	unsigned long dfsc;
 	struct uk_vas *vas;
@@ -34,10 +36,18 @@ static int vmem_arch_pagefault(void *data)
 	vaddr = (__vaddr_t)uk_lcpu_except_err_ctx_get_fault_addr(ctx);
 	esr = uk_lcpu_arm64_except_err_ctx_get_esr(ctx);
 
+#if CONFIG_LIBUKVMEM_ANON_COW
+	if (UK_ARCH_ARM64_ESR_EC_FROM(esr) ==
+	    UK_ARCH_ARM64_ESR_EL1_EC_MMU_IABRT_EL1)
+		faulttype = UK_VMA_FAULT_EXEC;
+	else if (esr & UK_ARCH_ARM64_ESR_ISS_ABRT_WnR_BIT)
+		faulttype = UK_VMA_FAULT_WRITE;
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	if (esr & UK_ARCH_ARM64_ESR_ISS_ABRT_WnR_BIT)
 		faulttype = UK_VMA_FAULT_WRITE;
 	else if (esr & UK_ARCH_ARM64_ESR_ISS_ABRT_ISV_BIT)
 		faulttype = UK_VMA_FAULT_EXEC;
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 	else
 		faulttype = UK_VMA_FAULT_READ;
 
@@ -45,15 +55,23 @@ static int vmem_arch_pagefault(void *data)
 	if (dfsc >= UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_TRANS_L0 &&
 	    dfsc <= UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_TRANS_L3)
 		faulttype |= UK_VMA_FAULT_NONPRESENT;
+#if CONFIG_LIBUKVMEM_ANON_COW
+	else if (dfsc < UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_PERM_L0 ||
+		 dfsc > UK_ARCH_ARM64_ESR_ISS_ABRT_FSC_PERM_L3)
+#else /* !CONFIG_LIBUKVMEM_ANON_COW */
 	else
+#endif /* !CONFIG_LIBUKVMEM_ANON_COW */
 		faulttype |= UK_VMA_FAULT_MISCONFIG;
 
-	rc = vmem_pagefault(vaddr, faulttype,
-			    (struct uk_lcpu_regs *)
-			    uk_lcpu_except_err_ctx_get_regs(ctx));
+	regs = (struct uk_lcpu_regs *)uk_lcpu_except_err_ctx_get_regs(ctx);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	fault_irqs = !(uk_lcpu_regs_get(regs, SPSR_EL1) &
+		       UK_ARCH_ARM64_SPSR_EL1_I);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	rc = vmem_pagefault(vaddr, faulttype, regs, fault_irqs);
 	if (rc < 0) {
 		vas = uk_vas_get_active();
-		if (unlikely(vas && !(vas->flags & UK_VAS_FLAG_NO_PAGING)))
+		if (unlikely(uk_vas_paging_enabled(vas)))
 			uk_pr_debug("Cannot handle %s page fault at 0x%"
 				    __PRIvaddr " (ec: 0x%lx): %s (%d).\n",
 				    faultstr[faulttype & UK_VMA_FAULT_ACCESSTYPE],
