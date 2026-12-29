@@ -6,7 +6,6 @@
 
 #include <errno.h>
 #include <signal.h>
-#include <string.h>
 
 #include <uk/essentials.h>
 #include <uk/process.h>
@@ -22,6 +21,7 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 		      struct kern_sigaction *, oldact,
 		      size_t, sigsetsize)
 {
+	struct kern_sigaction ks, old;
 	struct posix_process *proc;
 
 	if (unlikely(!IS_VALID(signum)))
@@ -36,27 +36,17 @@ UK_LLSYSCALL_R_DEFINE(int, rt_sigaction, int, signum,
 	proc = uk_pprocess_current();
 	UK_ASSERT(proc);
 
+	if (act) {
+		/* It is not possible to block SIGKILL & SIGSTOP */
+		ks = *act;
+		uk_sigdelset(&ks.ks_mask, SIGKILL);
+		uk_sigdelset(&ks.ks_mask, SIGSTOP);
+	}
+
+	/* The memory of the caller is not accessed with the process lock */
+	pprocess_signal_action_set(proc, signum, act ? &ks : NULL, &old);
 	if (oldact)
-		memcpy(oldact, KERN_SIGACTION(proc, signum),
-		       sizeof(struct kern_sigaction));
-
-	if (!act)
-		return 0;
-
-	if (act->ks_flags & SA_NOCLDSTOP)
-		uk_pr_warn("ks_flags: SA_NOCLDSTOP not supported, ignoring\n");
-
-	if (act->ks_flags & SA_RESTART)
-		uk_pr_warn("ks_flags: SA_RESTART not supported, ignoring\n");
-
-	/* TODO Don't update sigaction while executing a signal handler */
-
-	memcpy(KERN_SIGACTION(proc, signum), act,
-	       sizeof(struct kern_sigaction));
-
-	/* Clear pending signals if the action has been changed to SIG_IGN */
-	if (IS_IGNORED(proc, signum))
-		pprocess_signal_clear_pending(proc, signum);
+		*oldact = old;
 
 	return 0;
 }

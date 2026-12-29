@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #endif
 
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 
@@ -37,6 +38,13 @@ int uk_sys_ioctl(struct uk_ofile *of, int cmd, void *arg)
 			uk_and(&of->mode, ~O_NONBLOCK);
 		return 0;
 	}
+#if CONFIG_LIBPOSIX_FDIO_SIGIO
+	if (cmd == FIOASYNC) {
+		if (unlikely(!arg))
+			return -EFAULT;
+		return fdio_sigio_set(of, *(int *)arg);
+	}
+#endif /* CONFIG_LIBPOSIX_FDIO_SIGIO */
 
 	iolock = _SHOULD_LOCK(of->mode);
 	f = of->file;
@@ -57,15 +65,55 @@ int uk_sys_ioctl(struct uk_ofile *of, int cmd, void *arg)
 /* File flags we actually support & care about changing */
 #define _SETFL_MASK (_FCNTL_MASK & UKFD_MODE_MASK)
 
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD
+uk_spinlock fdio_owner_lock = UK_SPINLOCK_INITIALIZER();
+
+static int ofile_set_owner(struct uk_ofile *of, struct uk_sigowner owner)
+{
+	struct uk_sigowner prev;
+	unsigned long flags;
+	int rc;
+
+	rc = uk_sigowner_acquire(owner);
+	if (unlikely(rc))
+		return rc;
+
+	uk_spin_lock_irqsave(&fdio_owner_lock, flags);
+	prev = of->signal_owner;
+	of->signal_owner = owner;
+	uk_spin_unlock_irqrestore(&fdio_owner_lock, flags);
+
+	uk_sigowner_release(prev);
+	return 0;
+}
+
+static struct f_owner_ex ofile_get_owner(struct uk_ofile *of)
+{
+	struct f_owner_ex owner;
+	unsigned long flags;
+
+	uk_spin_lock_irqsave(&fdio_owner_lock, flags);
+	owner.type = of->signal_owner.type;
+	owner.pid = uk_sigowner_getid(of->signal_owner);
+	uk_spin_unlock_irqrestore(&fdio_owner_lock, flags);
+	return owner;
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD */
+
 int uk_sys_fcntl(struct uk_ofile *of, int cmd, unsigned long arg)
 {
 	switch (cmd) {
 	case F_GETFL:
-		return of->mode & UKFD_MODE_MASK;
+		return (of->mode & UKFD_MODE_MASK) | fdio_sigio_flag(of);
 	case F_SETFL:
 	{
 		unsigned int mode = of->mode;
 		unsigned int newmode;
+		int r;
+
+		r = fdio_sigio_set(of, arg & O_ASYNC);
+		if (unlikely(r))
+			return r;
 
 		do {
 			newmode = mode & ~_SETFL_MASK;
@@ -73,6 +121,46 @@ int uk_sys_fcntl(struct uk_ofile *of, int cmd, unsigned long arg)
 		} while (!uk_compare_exchange_n(&of->mode, &mode, newmode));
 		return 0;
 	}
+#if CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD
+	case F_SETOWN:
+	{
+		const int id = (int)arg;
+
+		/* A negative number names a process group */
+		if (unlikely(id == INT_MIN))
+			return -EINVAL;
+		return ofile_set_owner(of, (struct uk_sigowner){
+			.id = id < 0 ? -id : id,
+			.type = id < 0 ? F_OWNER_PGRP : F_OWNER_PID
+		});
+	}
+	case F_GETOWN:
+	{
+		const struct f_owner_ex owner = ofile_get_owner(of);
+
+		return owner.type == F_OWNER_PGRP ? -owner.pid : owner.pid;
+	}
+	case F_SETOWN_EX:
+	{
+		const struct f_owner_ex *owner = (const void *)arg;
+
+		if (unlikely(!owner))
+			return -EFAULT;
+		return ofile_set_owner(of, (struct uk_sigowner){
+			.id = owner->pid,
+			.type = owner->type
+		});
+	}
+	case F_GETOWN_EX:
+	{
+		struct f_owner_ex *owner = (void *)arg;
+
+		if (unlikely(!owner))
+			return -EFAULT;
+		*owner = ofile_get_owner(of);
+		return 0;
+	}
+#endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL && CONFIG_LIBPOSIX_FD_HEAPOFD */
 	case F_SETLK:
 	case F_SETLKW:
 		/* We currently stub file locking; revisit if needed */
@@ -112,16 +200,31 @@ int uk_sys_flock(struct uk_ofile *of __unused, int cmd)
 	}
 }
 
+static int file_sync(struct uk_ofile *of, uintptr_t full)
+{
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	const struct uk_file *f = of->file;
+	int r;
+
+	if (_SHOULD_LOCK(of->mode)) {
+		uk_file_wlock(f);
+		r = uk_file_mmap_sync(f, full);
+		uk_file_wunlock(f);
+		return r;
+	}
+#endif
+	return uk_file_ctl(of->file, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC,
+			   full, 0, 0);
+}
+
 int uk_sys_fsync(struct uk_ofile *of)
 {
-	return uk_file_ctl(of->file, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC,
-			   -1, 0, 0);
+	return file_sync(of, -1);
 }
 
 int uk_sys_fdatasync(struct uk_ofile *of)
 {
-	return uk_file_ctl(of->file, UKFILE_CTL_FILE, UKFILE_CTL_FILE_SYNC,
-			   0, 0, 0);
+	return file_sync(of, 0);
 }
 
 int uk_sys_ftruncate(struct uk_ofile *of, off_t len)

@@ -19,6 +19,7 @@
 #include <uk/sparsebuf/util.h>
 
 #include "virtiofs-base.h"
+#include "virtiofs-iomem-transfer.h"
 
 #define VIRTIOFS_EMBED_BLKS 1
 
@@ -37,96 +38,56 @@ void virtiofs_iomem_init(struct virtiofs_iomem *iom)
 							VIRTIOFS_EMBED_BLKS);
 }
 
-static
-ssize_t virtiofs_pod_pgin(void *addr, size_t npages, __paddr_t pa __unused,
-			  void *arg, size_t pgoff)
+static inline ssize_t virtiofs_iomem_read(void *arg, size_t offset,
+					  const struct iovec *iov)
 {
+#if VIRTIOFS_IOMEM_PINNED
 	struct viofs_node *n = arg;
-	struct iovec iov = {
-		.iov_base = addr,
-		.iov_len = npages * UK_PAGING_PAGE_SIZE
+	const struct iovec read = {
+		.iov_base = iov->iov_base,
+		.iov_len = MIN(iov->iov_len, n->dev->fdev.iomem_max_write),
 	};
-	ssize_t r;
 
-	if (!npages)
-		return 0;
-	r = virtiofs_file_read(n, pgoff * UK_PAGING_PAGE_SIZE,
-			       npages * UK_PAGING_PAGE_SIZE,
-			       &iov, 1, 0);
-	if (unlikely(r < 0))
-		return r;
-	if (!r)
-		/* Offset is past EOF; page in anon mem */
-		return uk_pod_anon_pagein(addr, npages, pa, arg, pgoff);
+	return virtiofs_file_read(n, offset, read.iov_len, &read, 1, 0);
+#else
+	return virtiofs_file_read(arg, offset, iov->iov_len, iov, 1, 0);
+#endif
+}
 
-	while (!IS_ALIGNED((size_t)r, UK_PAGING_PAGE_SIZE)) {
-		/* We've likely hit EOF; check & zero out rest */
-		const size_t end = pgoff * UK_PAGING_PAGE_SIZE + r;
-		const size_t rem = npages * UK_PAGING_PAGE_SIZE - r;
-		void *const base = (char *)addr + end;
+static inline ssize_t virtiofs_iomem_write(void *arg, size_t offset,
+					   const struct iovec *iov)
+{
+#if VIRTIOFS_IOMEM_PINNED
+	struct viofs_node *n = arg;
+	const struct iovec write = {
+		.iov_base = iov->iov_base,
+		.iov_len = MIN(iov->iov_len, n->dev->fdev.iomem_max_write),
+	};
 
-		if (end != n->attr.size) {
-			/* Size may be out of date; do another read */
-			ssize_t err;
-
-			iov.iov_base = base;
-			iov.iov_len = rem;
-			err = virtiofs_file_read(n, end, rem, &iov, 1, 0);
-			if (unlikely(err < 0)) {
-				/* Return partial success if read min 1 page */
-				if ((size_t)r > UK_PAGING_PAGE_SIZE)
-					break;
-				return err;
-			}
-			if (err > 0) {
-				r += err;
-				continue;
-			}
-		}
-		/* Confirmed at EOF, clear remaining bytes in page */
-		memset(base, 0, rem);
-		r += rem;
-	}
-	return r / UK_PAGING_PAGE_SIZE;
+	return virtiofs_file_write(n, offset, write.iov_len, &write, 1, 0);
+#else
+	return virtiofs_file_write(arg, offset, iov->iov_len, iov, 1, 0);
+#endif
 }
 
 static
-ssize_t virtiofs_pod_pgwb(const void *addr, size_t npages,
+ssize_t virtiofs_pod_pgin(void *addr, size_t npages, __paddr_t pa,
 			  void *arg, size_t pgoff)
 {
-	struct viofs_node *n = arg;
-	size_t off = pgoff * UK_PAGING_PAGE_SIZE;
-	size_t rem = npages * UK_PAGING_PAGE_SIZE;
-	size_t wbytes = 0;
-	size_t wpages;
-	ssize_t r;
+	const struct viofs_node *n = arg;
 
-	if (!npages)
-		return 0;
-	do {
-		const struct iovec iov = {
-			.iov_base = (char *)addr + off,
-			.iov_len = rem
-		};
+	return virtiofs_iomem_pagein(addr, npages, pa, pgoff, n->attr.size,
+				     virtiofs_iomem_read, arg);
+}
 
-		r = virtiofs_file_write(n, off, rem, &iov, 1, 0);
-		if (unlikely(!r))
-			r = -EIO; /* Writes should always progress or error */
-		if (unlikely(r < 0))
-			break;
+static
+ssize_t virtiofs_pod_pgwb(const void *addr, size_t npages, void *arg,
+			  size_t pgoff)
+{
+	const struct viofs_node *n = arg;
 
-		wbytes += r;
-		off += r;
-		rem -= r;
-	} while (rem && !IS_ALIGNED(wbytes, UK_PAGING_PAGE_SIZE));
-
-	/* If we managed to writeback at least 1 page, report success */
-	wpages = wbytes / UK_PAGING_PAGE_SIZE;
-	if (wpages)
-		return wpages;
-	/* We should only get here on error */
-	UK_ASSERT(r < 0);
-	return r;
+	return virtiofs_iomem_writeback(addr, npages, pgoff, n->attr.size,
+					virtiofs_iomem_write, arg);
 }
 
 static const struct uk_pod_pgio virtiofs_pod_ops = {
@@ -146,16 +107,34 @@ void virtiofs_sb_alloc_free(void *addr, __u64 pgoff, __u32 npages, void *arg)
 {
 	int r __maybe_unused;
 
+#if VIRTIOFS_IOMEM_PINNED
+	struct viofs_node *n = arg;
+
+	if (uk_file_state_mmap_writable(&n->fstate)) {
+		r = uk_pod_default_writeback(addr, npages, &virtiofs_pod_ops,
+					     n, pgoff);
+		if (unlikely(r))
+			uk_file_state_mmap_record_error(&n->fstate, r);
+	}
+	r = uk_pod_default_free(addr, npages, &uk_pod_anon_ops, NULL, pgoff);
+#else
 	r = uk_pod_default_free(addr, npages, &virtiofs_pod_ops, arg, pgoff);
+#endif
 	UK_ASSERT(!r);
 }
 
 static
-void virtiofs_sb_alloc_drop(void *addr, __u64 pgoff, __u32 npages, void *arg)
+void virtiofs_sb_alloc_drop(void *addr, __u64 pgoff, __u32 npages,
+			    void *arg __maybe_unused)
 {
 	int r __maybe_unused;
 
+#if VIRTIOFS_IOMEM_PINNED
+	/* A retained slice in a hole or beyond EOF must become zero. */
+	r = uk_pod_default_drop(addr, npages, &uk_pod_anon_ops, NULL, pgoff);
+#else
 	r = uk_pod_default_drop(addr, npages, &virtiofs_pod_ops, arg, pgoff);
+#endif
 	UK_ASSERT(!r);
 }
 
@@ -164,6 +143,24 @@ static const struct uk_sparsebuf_alloc_funcs virtiofs_sbfuncs = {
 	.alloc_free = virtiofs_sb_alloc_free,
 	.alloc_drop = virtiofs_sb_alloc_drop
 };
+
+#if VIRTIOFS_IOMEM_PINNED
+static void virtiofs_sb_alloc_discard(void *addr, __u64 pgoff, __u32 npages,
+				      void *arg __unused)
+{
+	int rc __maybe_unused;
+
+	rc = uk_pod_default_free(addr, npages, &uk_pod_anon_ops, NULL, pgoff);
+	UK_ASSERT(!rc);
+}
+
+static const struct uk_sparsebuf_alloc_funcs virtiofs_sb_discard_funcs = {
+	.alloc_free = virtiofs_sb_alloc_discard,
+	.alloc_drop = virtiofs_sb_alloc_drop
+};
+#else
+#define virtiofs_sb_discard_funcs virtiofs_sbfuncs
+#endif
 
 static inline
 void virtiofs_iomem_cleanup(struct virtiofs_iomem *iom, struct viofs_node *arg)
@@ -187,6 +184,10 @@ int virtiofs_iomem_sync(struct virtiofs_iomem *iom, struct viofs_node *arg)
 	struct uk_sparsebuf_slice *sl;
 	int r;
 
+#if VIRTIOFS_IOMEM_PINNED
+	if (!uk_file_state_mmap_writable(&arg->fstate))
+		return 0;
+#endif
 	UK_SPARSEBUF_FOREACH(UK_SPARSEBUF_EMBED_HEADP(iohead, &iom->io), &cur) {
 		sl = uk_sparsebuf_slice_at(&cur);
 		r = uk_pod_default_writeback(sl->buf, sl->npages,
@@ -202,7 +203,7 @@ int virtiofs_iomem_scoop(struct virtiofs_iomem *iom, size_t off, size_t len,
 			 struct viofs_node *arg)
 {
 	const struct uk_sparsebuf_ctx ctx = {
-		.funcs = &virtiofs_sbfuncs,
+		.funcs = &virtiofs_sb_discard_funcs,
 		.alloc = virtiofs_alloc,
 		.arg = arg
 	};
@@ -217,7 +218,7 @@ int virtiofs_iomem_trunc(struct virtiofs_iomem *iom, size_t newsz,
 			 struct viofs_node *arg)
 {
 	const struct uk_sparsebuf_ctx ctx = {
-		.funcs = &virtiofs_sbfuncs,
+		.funcs = &virtiofs_sb_discard_funcs,
 		.alloc = virtiofs_alloc,
 		.arg = arg
 	};
@@ -227,6 +228,27 @@ int virtiofs_iomem_trunc(struct virtiofs_iomem *iom, size_t newsz,
 				     UK_SPARSEBUF_EMBED_HEADP(iohead, &iom->io),
 				     newsz);
 }
+
+#if VIRTIOFS_IOMEM_PINNED
+static void virtiofs_iomem_clear(struct virtiofs_iomem *iom,
+				 size_t start, size_t end)
+{
+	UK_SPARSEBUF_EMBED_HEAD(iohead, &iom->io);
+
+	uk_sparsebuf_clear_resident(UK_SPARSEBUF_EMBED_HEADP(iohead, &iom->io),
+				    start, end);
+}
+
+static int virtiofs_iomem_has_refs_after(struct virtiofs_iomem *iom,
+					 size_t off)
+{
+	UK_SPARSEBUF_EMBED_HEAD(iohead, &iom->io);
+
+	return uk_sparsebuf_has_refs_after(UK_SPARSEBUF_EMBED_HEADP(iohead,
+								     &iom->io),
+					    uk_sparsebuf_pgoff(off));
+}
+#endif
 
 #define VIRTIOFS_IODEST_IOMEM  1
 

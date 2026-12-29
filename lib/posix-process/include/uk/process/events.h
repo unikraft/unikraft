@@ -13,6 +13,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include <stdbool.h>
 #include <sched.h>       /* CLONE_* constants */
 #include <linux/sched.h> /* struct clone_args */
 
@@ -216,6 +217,7 @@ typedef int (*posix_process_execve_handler_fn)(void *event_data);
 struct posix_process_ptexit_event_data {
 	struct uk_thread *thread;
 	pid_t tid;
+	bool clone_aborted; /**< Clone failed before publishing its TID. */
 };
 
 /**

@@ -8,6 +8,7 @@ LIBPOSIX_POLL_SRCS-y += $(LIBPOSIX_POLL_BASE)/poll.c
 LIBPOSIX_POLL_SRCS-y += $(LIBPOSIX_POLL_BASE)/select.c
 
 ifneq ($(filter y,$(CONFIG_LIBPOSIX_POLL_TEST) $(CONFIG_LIBUKTEST_ALL)),)
+LIBPOSIX_POLL_SRCS-y += $(LIBPOSIX_POLL_BASE)/tests/test_interrupt.c
 LIBPOSIX_POLL_SRCS-y += $(LIBPOSIX_POLL_BASE)/tests/test_select.c
 endif
 

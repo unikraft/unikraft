@@ -9,12 +9,32 @@
 #include <uk/arch/ctx.h>
 #include <uk/lcpu.h>
 
+#if CONFIG_HAVE_SMP
+#include <uk/plat/common/sections.h>
+
+static void __noreturn clone_start_native_child(long state)
+{
+	struct ukarch_execenv *execenv = (struct ukarch_execenv *)state;
+	__u8 sysctx[UK_LCPU_SYSCTX_SIZE] __align(sizeof(__u64));
+
+	/* The native continuation needs the per-CPU base of this CPU. */
+	uk_lcpu_sysctx_store((struct uk_lcpu_sysctx *)sysctx);
+	uk_lcpu_sysctx_set(execenv->sysctx, GSBASE,
+			   uk_lcpu_sysctx_get(sysctx, GSBASE));
+	ukarch_execenv_load(state);
+}
+#endif /* CONFIG_HAVE_SMP */
+
 void clone_setup_child_ctx(struct ukarch_execenv *pexecenv,
 			   struct uk_thread *child, __uptr sp)
 {
 	struct ukarch_execenv *cexecenv;
 	struct ukarch_auxspcb *auxspcb;
+	ukarch_ctx_entry1 entry = ukarch_execenv_load;
 	__u64 gsbase, fsbase;
+#if CONFIG_HAVE_SMP
+	__uptr pc;
+#endif
 	__uptr auxsp_pos;
 
 	UK_ASSERT(pexecenv);
@@ -58,9 +78,11 @@ void clone_setup_child_ctx(struct ukarch_execenv *pexecenv,
 
 	uk_lcpu_sysctx_set(cexecenv->sysctx, FSBASE, fsbase);
 
-	ukarch_ctx_init_entry1(&child->ctx,
-			       auxsp_pos,
-			       1,
-			       (ukarch_ctx_entry1)&ukarch_execenv_load,
-			       auxsp_pos);
+#if CONFIG_HAVE_SMP
+	pc = uk_lcpu_regs_get(cexecenv->regs, RIP);
+	if (pc >= __TEXT && pc < __ETEXT)
+		entry = clone_start_native_child;
+#endif
+
+	ukarch_ctx_init_entry1(&child->ctx, auxsp_pos, 1, entry, auxsp_pos);
 }
