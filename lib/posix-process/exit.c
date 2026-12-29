@@ -50,7 +50,7 @@ void pprocess_wake_waiters_locked(struct posix_process *child)
 
 	uk_pprocess_foreach_pthread(child->parent, pt, ptn) {
 		if (pthread_waits_for(pt, child))
-			uk_semaphore_up(&pt->wait_semaphore);
+			uk_thread_wake(pt->thread);
 	}
 }
 

@@ -411,6 +411,8 @@ UK_TESTCASE(posix_process, thread_signal_pending)
 	uk_signal_free(sig);
 	__atomic_fetch_and(&process->signal->sigqueue.pending,
 			   ~(1UL << (SIGKILL - 1)), __ATOMIC_RELEASE);
+	/* The next wait must not end for the signal that was removed by hand */
+	uk_thread_clear_interrupted(thread->thread);
 	UK_TEST_EXPECT_SNUM_EQ(process->signal->queued_count, queued);
 }
 

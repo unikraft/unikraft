@@ -128,7 +128,6 @@ struct posix_thread {
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-	struct uk_semaphore wait_semaphore;
 	/* Child to wait for or -1 for any. If zero, a child in the group */
 	pid_t wait_pid;
 	pid_t wait_pgid;

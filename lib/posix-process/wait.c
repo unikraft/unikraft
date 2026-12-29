@@ -17,7 +17,7 @@
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS
 #include <uk/process.h>
-#include <uk/semaphore.h>
+#include <uk/sched.h>
 
 #include "process.h"
 #include "signal/siginfo.h"
@@ -103,7 +103,7 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 
 		/* Find process with changed state. No change means that
 		 * the state change happened to a different child, or that
-		 * another thread was faster, so we loop back to the semaphore.
+		 * another thread was faster, so we check the children again.
 		 */
 		if (pid > 0) {
 			child = pid2pprocess(pid);
@@ -143,10 +143,16 @@ static int pprocess_wait(pid_t pid, pid_t pgid, siginfo_t *si, int opt)
 			ret = 0;
 			break;
 		}
-		pprocess_lock_release(flags);
+		if (uk_thread_is_interrupted(this_thread->thread)) {
+			uk_thread_clear_interrupted(this_thread->thread);
+			ret = uk_syscall_request_restart(false);
+			break;
+		}
 
-		/* Wait for a state change on one of our children */
-		uk_semaphore_down(&this_thread->wait_semaphore);
+		/* Publish the sleep under the child-state notification lock. */
+		uk_thread_block_interruptible_until(this_thread->thread, 0);
+		pprocess_lock_release(flags);
+		uk_sched_yield();
 	}
 
 	this_thread->state = POSIX_THREAD_RUNNING;

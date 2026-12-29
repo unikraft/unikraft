@@ -181,6 +181,29 @@ UK_TESTCASE(posix_process_wait, wait_for_group)
 			       -EINVAL);
 }
 
+UK_TESTCASE(posix_process_wait, interrupted_wait)
+{
+	struct uk_thread *current = uk_thread_current();
+	pid_t pid;
+
+	uk_store_n(&wait_release, 0);
+	pid = uk_posix_process_run(wait_running_child, 0, NULL);
+	UK_TEST_EXPECT(pid > 0);
+
+	uk_thread_interrupt(current);
+	UK_TEST_EXPECT_SNUM_EQ(uk_syscall_r_wait4(pid, 0, 0, 0), -EINTR);
+	UK_TEST_EXPECT(!uk_thread_is_interrupted(current));
+
+	uk_store_n(&wait_release, 1);
+	UK_TEST_EXPECT_ZERO(uk_syscall_r_waitid(P_PID, pid, 0,
+						WEXITED | WNOWAIT, 0));
+
+	/* A child that has exited is returned first */
+	uk_thread_interrupt(current);
+	UK_TEST_EXPECT_SNUM_EQ(uk_syscall_r_wait4(pid, 0, 0, 0), pid);
+	uk_thread_clear_interrupted(current);
+}
+
 UK_TESTCASE(posix_process_wait, group_changes_while_waiting)
 {
 	struct posix_thread *pthread;
