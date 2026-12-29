@@ -43,6 +43,11 @@
 #define __UK_SCHED_IMPL_H__
 
 #include <uk/sched.h>
+#include <uk/wait.h>
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/crash.h>
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #if CONFIG_LIBUKSCHED_STATS
 #include <string.h>
@@ -55,6 +60,28 @@ extern "C" {
 extern struct uk_sched *uk_sched_head;
 
 int uk_sched_register(struct uk_sched *s);
+
+#if CONFIG_HAVE_SMP
+static inline void uk_sched_init_smp(struct uk_sched *s)
+{
+	ukarch_spin_init(&s->lock);
+	s->lcpu_idx = CONFIG_UKPLAT_CPU_MAXCOUNT;
+	uk_waitq_init(&s->exit_waitq);
+}
+
+#define uk_sched_lock_irqsave(s, flags) \
+	ukplat_spin_lock_irqsave(&(s)->lock, flags)
+#define uk_sched_unlock_irqrestore(s, flags) \
+	ukplat_spin_unlock_irqrestore(&(s)->lock, flags)
+#else /* !CONFIG_HAVE_SMP */
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#define uk_sched_init_smp(s)		uk_waitq_init(&(s)->exit_waitq)
+#else
+#define uk_sched_init_smp(s)		do { } while (0)
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+#define uk_sched_lock_irqsave(s, flags)	((flags) = uk_lcpu_save_irqf())
+#define uk_sched_unlock_irqrestore(s, flags) uk_lcpu_restore_irqf(flags)
+#endif /* !CONFIG_HAVE_SMP */
 
 #if CONFIG_LIBUKSCHED_STATS
 #define uk_sched_stats_reset(_s)			\
@@ -77,6 +104,7 @@ int uk_sched_register(struct uk_sched *s);
 		(s)->thread_woken     = thread_woken_func; \
 		(s)->thread_woken_isr = thread_woken_isr_func; \
 		(s)->idle_thread      = idle_thread_func; \
+		uk_sched_init_smp(s); \
 		uk_sched_register((s)); \
 		\
 		(s)->a = (sched_a); \
@@ -89,7 +117,7 @@ int uk_sched_register(struct uk_sched *s);
 	} while (0)
 
 /**
- * Releases self-exited threads (garbage collection)
+ * Releases terminated threads on the owning scheduler.
  *
  * @return
  *   - (0): No work was done
@@ -101,11 +129,23 @@ static inline
 void uk_sched_thread_switch(struct uk_thread *next)
 {
 	struct uk_thread *prev;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas = next->vas ? next->vas : uk_vas_get_kernel();
+	bool switch_vas = vas && vas != uk_vas_get_active();
+	unsigned long irqf = 0;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	prev = uk_pcpuvar_current_get(__uk_sched_thread_current);
 
 	UK_ASSERT(prev);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (switch_vas) {
+		irqf = uk_lcpu_save_irqf();
+		if (unlikely(uk_vas_set_active(vas)))
+			UK_CRASH("Cannot switch thread address space\n");
+	}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	uk_pcpuvar_current_set(__uk_sched_thread_current, next);
 
 	prev->tlsp = uk_lcpu_tlsp_get();
@@ -118,6 +158,10 @@ void uk_sched_thread_switch(struct uk_thread *next)
 
 	uk_lcpu_set_auxsp(next->auxsp);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	if (switch_vas)
+		uk_lcpu_restore_irqf(irqf);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	/**
 	 * NOTE: There is also prev->ectx/next->ectx! Since we only have
 	 * cooperative scheduling at the moment, saving/restoring ECTX

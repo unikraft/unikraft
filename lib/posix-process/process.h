@@ -12,9 +12,12 @@
 #include <uk/config.h>
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+#include <stdbool.h>
 #include <linux/sched.h>
 #include <uk/arch/ctx.h>
+#include <uk/plat/spinlock.h>
 #include <uk/process.h>
+#include <uk/refcount.h>
 #include <uk/semaphore.h>
 #include <uk/thread.h>
 #if CONFIG_LIBPOSIX_PROCESS_BRK
@@ -64,12 +67,21 @@ struct posix_process {
 	struct uk_list_head child_list_entry;
 	struct uk_list_head threads;
 	struct uk_alloc *_a;
+	__atomic refs;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	struct uk_semaphore wait_semaphore;
 	struct uk_semaphore exit_semaphore;
+	struct uk_semaphore threads_drained;
+	unsigned int thread_exits;
+	unsigned int thread_waiters;
+	unsigned int clones;
 	enum posix_process_state state;
+	bool exiting;
+#if CONFIG_HAVE_SMP
+	bool executing;
+#endif
 	__u64 exit_signal;
 	int exit_status;
 #if CONFIG_LIBPOSIX_PROCESS_BRK
@@ -95,19 +107,36 @@ struct posix_thread {
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 	pid_t wait_pid;
+	enum posix_thread_state exit_request;
+	bool vfork;
+	bool clone_aborted;
 
 	/* TODO: Mutex */
 };
 
 extern struct posix_process *pid_process[TIDMAP_SIZE];
+extern __spinlock pprocess_lock;
+
+static inline unsigned long pprocess_lock_acquire(void)
+{
+	unsigned long flags;
+
+	ukplat_spin_lock_irqsave(&pprocess_lock, flags);
+	return flags;
+}
+
+static inline void pprocess_lock_release(unsigned long flags)
+{
+	ukplat_spin_unlock_irqrestore(&pprocess_lock, flags);
+}
 
 extern __uk_tls struct posix_thread *pthread_self;
 
 #define uk_pprocess_foreach(_p)						\
 	for (int _j = 1, _i = 0; _i != ARRAY_SIZE(pid_process);		\
-		_j = !_j, _i++)						\
-			for ((_p) = pid_process[_i]; _j; _j = !_j)	\
-				if ((_p))
+	     _j = !_j, _i++)						\
+		for ((_p) = pid2pprocess(_i); _j; _j = !_j)		\
+			if ((_p))
 
 #define uk_pprocess_foreach_pthread(_proc, _pthread, _pthreadn)		\
 	uk_list_for_each_entry_safe((_pthread), (_pthreadn),		\
@@ -123,12 +152,34 @@ extern __uk_tls struct posix_thread *pthread_self;
 #define uk_pprocess_current()						\
 	uk_pthread_current()->process
 
+static inline void pprocess_get(struct posix_process *process)
+{
+	uk_refcount_acquire(&process->refs);
+}
+
+void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);
 struct uk_thread *tid2ukthread(pid_t tid);
 struct posix_thread *tid2pthread(pid_t tid);
 struct posix_process *tid2pprocess(pid_t tid);
 pid_t ukthread2tid(struct uk_thread *thread);
 pid_t ukthread2pid(struct uk_thread *thread);
+
+struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
+						 bool *became_empty);
+int pprocess_clone_begin(struct posix_process *process);
+void pprocess_clone_end(struct posix_process *process);
+void pprocess_claim_pthread_locked(struct posix_thread *pthread);
+void pprocess_terminate_threads(struct posix_process *process,
+				struct uk_thread *keep,
+				enum posix_thread_state state);
+void pprocess_finish_group_exit(struct posix_process *process,
+				enum posix_process_state state,
+				int exit_status);
+bool pprocess_claim_process_exit(struct posix_process *pprocess);
+bool pprocess_try_exit(struct posix_process *process,
+		       enum posix_process_state state,
+		       int exit_status);
 
 /**
  * INTERNAL. Exit and release a pthread
@@ -239,6 +290,18 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *data);
  */
 int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
+
+#if CONFIG_LIBPOSIX_PROCESS_BRK
+/**
+ * Set up the brk zone of a process
+ *
+ * With CONFIG_LIBUKVMEM the zone is mapped in the active address space.
+ *
+ * @param pprocess process to set up the zone for
+ * @return zero on success, negative value on error
+ */
+int pprocess_brk_init_zone(struct posix_process *pprocess);
+#endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
 
 /**
  * INTERNAL. Raises pthread exit event
