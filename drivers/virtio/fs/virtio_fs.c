@@ -7,10 +7,15 @@
 #include <string.h>
 #include <errno.h>
 
+#include <uk/isr/thread.h>
+#include <uk/isr/wait.h>
 #include <uk/paging.h>
+#include <uk/plat/spinlock.h>
+#include <uk/plat/time.h>
 #include <uk/sched.h>
 #include <uk/thread.h>
 #include <uk/virtio_fs.h>
+#include <uk/wait.h>
 
 #include <virtio/virtio_bus.h>
 #include <virtio/virtio_fs.h>
@@ -23,6 +28,18 @@ static int virtio_fs_init(struct uk_alloc *al)
 	return 0;
 }
 
+/* Regular requests keep their cookie on the waiting thread's stack. */
+struct virtiofs_thread_cookie {
+	struct uk_thread *thread;
+	__nsec deadline;
+	__ssz result;
+	bool done;
+};
+
+/* INIT, root GETATTR and rollback DESTROY fit in this window. */
+#define VIRTIOFS_MOUNT_BUFSZ 256
+#define VIRTIOFS_MOUNT_IOVCNT 5
+
 struct uk_virtiofs_dev {
 	struct uk_virtiofs_dev *next;
 	/* Filled in at device discovery */
@@ -32,6 +49,15 @@ struct uk_virtiofs_dev {
 	__u16 vq_len[2];
 	struct virtqueue *vq_prio;
 	struct virtqueue *vq_req;
+	/* Protects both queues and the cookies of pending requests */
+	__spinlock lock;
+	/* Threads that wait for free descriptors */
+	struct uk_waitq desc_waitq;
+	/* Mount requests can outlive the mounting thread. */
+	struct virtiofs_thread_cookie mount_cookie;
+	/* Leave room to align the request within one guest page. */
+	char mount_storage[2 * VIRTIOFS_MOUNT_BUFSZ - 1];
+	bool mount_timed_out;
 };
 
 static struct uk_virtiofs_dev *devlist;
@@ -86,6 +112,9 @@ static int virtio_fs_add_dev(struct virtio_dev *dev)
 		return -ENOMEM;
 
 	vfsdev->vdev = dev;
+	vfsdev->mount_timed_out = false;
+	ukarch_spin_init(&vfsdev->lock);
+	uk_waitq_init(&vfsdev->desc_waitq);
 	/* Read in filesystem tag from device config space */
 	r = virtio_config_get(dev, __offsetof(struct virtio_fs_config, tag),
 			      vfsdev->tag, sizeof(vfsdev->tag), 1);
@@ -126,26 +155,36 @@ struct uk_virtiofs_dev *uk_virtiofs_dev_lookup(const char *tag)
 	return p;
 }
 
-/* TODO: replace with a waitq-based approach */
-struct virtiofs_thread_cookie {
-	struct uk_thread *thread;
-	__u32 rlen;
-};
-
-/* Called when a reply is received; dequeue and wake the target thread */
 static
-int virtiofs_recv(struct virtqueue *vq, void *priv __unused)
+bool virtiofs_deadline_expired(__nsec deadline)
 {
-	struct virtiofs_thread_cookie *cookie;
-	__u32 len;
-	int r;
+	return deadline && ukplat_monotonic_clock() >= deadline;
+}
 
-	r = virtqueue_buffer_dequeue(vq, (void **)&cookie, &len);
-	if (unlikely(r < 0))
-		return r;
-	cookie->rlen = len;
-	uk_thread_wake(cookie->thread);
-	return 0;
+/* Called when replies are received; dequeue all and wake the target threads */
+static
+int virtiofs_recv(struct virtqueue *vq, void *priv)
+{
+	struct uk_virtiofs_dev *dev = priv;
+	struct virtiofs_thread_cookie *cookie;
+	unsigned long flags;
+	__u32 len;
+
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	/* The device may send one interrupt for several replies */
+	while (virtqueue_buffer_dequeue(vq, (void **)&cookie, &len) >= 0) {
+		if (!cookie->thread)
+			continue;
+
+		cookie->result = virtiofs_deadline_expired(cookie->deadline) ?
+				 -ETIMEDOUT : (__ssz)len;
+		cookie->done = true;
+		uk_thread_wake_isr(cookie->thread);
+	}
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	/* Every reply returns descriptors to its queue */
+	uk_waitq_wake_up_isr(&dev->desc_waitq);
+	return 1;
 }
 
 static
@@ -171,6 +210,7 @@ int virtiofs_dev_vqalloc(struct uk_virtiofs_dev *dev, unsigned int num_req)
 					  virtiofs_recv, virtiofs_alloc);
 	if (unlikely(PTRISERR(dev->vq_req)))
 		return PTR2ERR(dev->vq_req);
+	dev->vq_req->priv = dev;
 
 	/* Set up priority request queue (index 0) */
 	dev->vq_prio = virtio_vqueue_setup(dev->vdev, 0, dev->vq_len[0],
@@ -179,6 +219,7 @@ int virtiofs_dev_vqalloc(struct uk_virtiofs_dev *dev, unsigned int num_req)
 		virtio_vqueue_release(dev->vdev, dev->vq_req, virtiofs_alloc);
 		return PTR2ERR(dev->vq_prio);
 	}
+	dev->vq_prio->priv = dev;
 
 	return 0;
 }
@@ -204,6 +245,9 @@ int uk_virtiofs_dev_configure(struct uk_virtiofs_dev *dev)
 {
 	int r;
 
+	if (dev->mount_timed_out)
+		return -ETIMEDOUT;
+
 	r = virtiofs_dev_vqsetup(dev);
 	if (unlikely(r))
 		return r;
@@ -217,6 +261,10 @@ int uk_virtiofs_dev_configure(struct uk_virtiofs_dev *dev)
 
 void uk_virtiofs_dev_shutdown(struct uk_virtiofs_dev *dev)
 {
+	/* A timed-out mount can still have a request in flight. */
+	if (dev->mount_timed_out)
+		return;
+
 	UK_ASSERT(dev->vq_prio);
 	UK_ASSERT(dev->vq_req);
 	/* TODO: Cleanup pending requests ? */
@@ -259,16 +307,85 @@ int virtiofs_prep_sglist(struct uk_sglist *sg,
 	return 0;
 }
 
+/* Enqueue a request; returns -ENOSPC if the queue has too few descriptors */
+static
+int virtiofs_enqueue(struct uk_virtiofs_dev *dev, struct virtqueue *vq,
+		     struct virtiofs_thread_cookie *cookie,
+		     struct uk_sglist *sg, __u16 in_segs, __u16 out_segs)
+{
+	unsigned long flags;
+	int r;
+
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	if (virtiofs_deadline_expired(cookie->deadline))
+		r = -ETIMEDOUT;
+	else
+		r = virtqueue_buffer_enqueue(vq, cookie, sg, in_segs, out_segs);
+	if (likely(r >= 0))
+		virtqueue_host_notify(vq);
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+	return r;
+}
+
+/**
+ * Send the request in `sg` on `vq` and wait for the reply.
+ *
+ * @return Length of the reply, or a negative error code
+ */
+static
+__ssz virtiofs_submit(struct uk_virtiofs_dev *dev, struct virtqueue *vq,
+		      struct uk_sglist *sg, __u16 in_segs, __u16 out_segs,
+		      __nsec deadline)
+{
+	struct virtiofs_thread_cookie stack_cookie;
+	struct virtiofs_thread_cookie *cookie = deadline ? &dev->mount_cookie :
+							   &stack_cookie;
+	__ssz result = -ETIMEDOUT;
+	unsigned long flags;
+	int r;
+
+	*cookie = (struct virtiofs_thread_cookie){
+		.thread = uk_thread_current(),
+		.deadline = deadline
+	};
+
+	/* A request never needs more descriptors than the queue has in total */
+	if (uk_waitq_wait_event_deadline(&dev->desc_waitq,
+					 (r = virtiofs_enqueue(dev, vq, cookie,
+							       sg, in_segs,
+							       out_segs))
+					 != -ENOSPC, deadline))
+		r = -ETIMEDOUT;
+	if (unlikely(r < 0)) {
+		cookie->thread = NULL;
+		return r;
+	}
+
+	ukplat_spin_lock_irqsave(&dev->lock, flags);
+	while (!cookie->done && !virtiofs_deadline_expired(deadline)) {
+		uk_thread_block_until(cookie->thread, deadline);
+		ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+		uk_sched_yield();
+		ukplat_spin_lock_irqsave(&dev->lock, flags);
+	}
+	if (cookie->done)
+		result = cookie->result;
+	/* Detach from the IRQ handler before the mounting thread can exit. */
+	cookie->thread = NULL;
+	ukplat_spin_unlock_irqrestore(&dev->lock, flags);
+
+	return result;
+}
+
 /**
  * Perform a synchronous request on `vq`, as described by iovecs[num_iovec].
  */
 static
-__ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
+__ssz virtiofs_do_request_vec(struct uk_virtiofs_dev *dev,
+			      struct virtqueue *vq, __u16 vqlen,
 			      const struct uk_virtiofs_iovecs *iovecs,
 			      __sz num_iovec, __sz in_iovcnt, __sz out_iovcnt)
 {
-	struct uk_thread *const current = uk_thread_current();
-	struct virtiofs_thread_cookie cookie = { .thread = current };
 	struct uk_sglist sg;
 	struct uk_sglist sg_out;
 	__u16 nseg;
@@ -337,29 +454,18 @@ __ssz virtiofs_do_request_vec(struct virtqueue *vq, __u16 vqlen,
 
 	sg.sg_nseg += out_segs;
 
-	/* Enqueue request */
-	r = virtqueue_buffer_enqueue(vq, &cookie, &sg, in_segs, out_segs);
-	if (unlikely(r < 0))
-		return r;
-	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
-	virtqueue_host_notify(vq);
-	uk_sched_yield();
-
-	/* Awoken, request complete; cookie has length of reply from device */
-	return cookie.rlen;
+	return virtiofs_submit(dev, vq, &sg, in_segs, out_segs, 0);
 }
 
 /**
  * Perform a synchronous request on `vq`, as described by iov[].
  */
 static
-__ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
+__ssz virtiofs_do_request(struct uk_virtiofs_dev *dev,
+			  struct virtqueue *vq, __u16 vqlen,
 			  const struct uk_virtiofs_iovec *iov,
-			  __u16 in_iovlen, __u16 out_iovlen)
+			  __u16 in_iovlen, __u16 out_iovlen, __nsec deadline)
 {
-	struct uk_thread *const current = uk_thread_current();
-	struct virtiofs_thread_cookie cookie = { .thread = current };
 	const __u16 iovlen = in_iovlen + out_iovlen;
 	const __u16 nseg = virtiofs_maxsegs(iov, iovlen, vqlen);
 	struct uk_sglist sg;
@@ -385,17 +491,7 @@ __ssz virtiofs_do_request(struct virtqueue *vq, __u16 vqlen,
 
 	sg.sg_nseg += out_segs;
 
-	/* Enqueue request */
-	r = virtqueue_buffer_enqueue(vq, &cookie, &sg, in_segs, out_segs);
-	if (unlikely(r < 0))
-		return r;
-	/* Notify the host & block until awoken by request completion */
-	uk_thread_block_until(current, 0);
-	virtqueue_host_notify(vq);
-	uk_sched_yield();
-
-	/* Awoken, request complete; cookie has length of reply from device */
-	return cookie.rlen;
+	return virtiofs_submit(dev, vq, &sg, in_segs, out_segs, deadline);
 }
 
 /* Minimal stub for a fuse header, enough to check length & opcode */
@@ -453,7 +549,7 @@ __ssz uk_virtiofs_request_vec(struct uk_virtiofs_dev *dev,
 		return -EINVAL;
 
 	vq = virtiofs_getvq(dev, iovecs[0].iov[0].iov_base);
-	return virtiofs_do_request_vec(vq.vq, vq.vqlen, iovecs,
+	return virtiofs_do_request_vec(dev, vq.vq, vq.vqlen, iovecs,
 				       num_iovec, in_iovcnt, out_iovcnt);
 }
 
@@ -467,5 +563,62 @@ __ssz uk_virtiofs_request(struct uk_virtiofs_dev *dev,
 		return -EINVAL;
 
 	vq = virtiofs_getvq(dev, iov[0].iov_base);
-	return virtiofs_do_request(vq.vq, vq.vqlen, iov, in_iovcnt, out_iovcnt);
+	return virtiofs_do_request(dev, vq.vq, vq.vqlen, iov, in_iovcnt,
+				   out_iovcnt, 0);
+}
+
+__ssz uk_virtiofs_mount_request(struct uk_virtiofs_dev *dev,
+				const struct uk_virtiofs_iovec *iov,
+				__sz in_iovcnt, __sz out_iovcnt,
+				__nsec deadline)
+{
+	struct uk_virtiofs_iovec bounce[VIRTIOFS_MOUNT_IOVCNT];
+	char *const data = (char *)ALIGN_UP((__uptr)dev->mount_storage,
+					   VIRTIOFS_MOUNT_BUFSZ);
+	__sz size = 0;
+	__sz out_size = 0;
+	__sz remaining;
+	struct vqret vq;
+	__ssz result;
+	__sz iovcnt;
+
+	if (unlikely(!in_iovcnt || in_iovcnt > ARRAY_SIZE(bounce) ||
+		     out_iovcnt > ARRAY_SIZE(bounce) - in_iovcnt ||
+		     iov[0].iov_len < VIRTIOFS_MIN_HDRSZ || !deadline))
+		return -EINVAL;
+	if (dev->mount_timed_out)
+		return -ETIMEDOUT;
+
+	iovcnt = in_iovcnt + out_iovcnt;
+	for (__sz i = 0; i < iovcnt; i++) {
+		if (iov[i].iov_len > VIRTIOFS_MOUNT_BUFSZ - size)
+			return -EMSGSIZE;
+		bounce[i].iov_base = data + size;
+		bounce[i].iov_len = iov[i].iov_len;
+		if (i < in_iovcnt)
+			memcpy(bounce[i].iov_base, iov[i].iov_base,
+			       iov[i].iov_len);
+		else
+			out_size += iov[i].iov_len;
+		size += iov[i].iov_len;
+	}
+
+	vq = virtiofs_getvq(dev, data);
+	result = virtiofs_do_request(dev, vq.vq, vq.vqlen, bounce, in_iovcnt,
+				     out_iovcnt, deadline);
+	if (result == -ETIMEDOUT)
+		dev->mount_timed_out = true;
+	if (result <= 0)
+		return result;
+
+	remaining = result;
+	if (unlikely(remaining > out_size))
+		return -EIO;
+	for (__sz i = in_iovcnt; i < iovcnt && remaining; i++) {
+		const __sz len = MIN(remaining, iov[i].iov_len);
+
+		memcpy(iov[i].iov_base, bounce[i].iov_base, len);
+		remaining -= len;
+	}
+	return result;
 }
