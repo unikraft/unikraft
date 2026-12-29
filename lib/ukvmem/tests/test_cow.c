@@ -13,6 +13,8 @@
 #include "../cow.h"
 #include "../vmem.h"
 
+#define COW_TEST_CYCLES 64
+
 UK_TESTCASE(anon_cow, exclusive_frame_and_irq_state)
 {
 	struct uk_vas *kernel = uk_vas_get_kernel(), *vas;
@@ -217,16 +219,22 @@ struct clone_alloc_probe {
 	struct uk_alloc *backing;
 	unsigned int calls;
 	unsigned int fail_at;
+	unsigned int live_objects;
+	unsigned long live_pages;
 };
 
 static void *clone_probe_malloc(struct uk_alloc *alloc, __sz size)
 {
 	struct clone_alloc_probe *probe;
+	void *ptr;
 
 	probe = __containerof(alloc, struct clone_alloc_probe, alloc);
 	if (++probe->calls == probe->fail_at)
 		return NULL;
-	return uk_malloc(probe->backing, size);
+	ptr = uk_malloc(probe->backing, size);
+	if (ptr)
+		probe->live_objects++;
+	return ptr;
 }
 
 static void clone_probe_free(struct uk_alloc *alloc, void *ptr)
@@ -234,17 +242,23 @@ static void clone_probe_free(struct uk_alloc *alloc, void *ptr)
 	struct clone_alloc_probe *probe;
 
 	probe = __containerof(alloc, struct clone_alloc_probe, alloc);
+	if (ptr)
+		probe->live_objects--;
 	uk_free(probe->backing, ptr);
 }
 
 static void *clone_probe_palloc(struct uk_alloc *alloc, unsigned long pages)
 {
 	struct clone_alloc_probe *probe;
+	void *ptr;
 
 	probe = __containerof(alloc, struct clone_alloc_probe, alloc);
 	if (++probe->calls == probe->fail_at)
 		return NULL;
-	return uk_palloc(probe->backing, pages);
+	ptr = uk_palloc(probe->backing, pages);
+	if (ptr)
+		probe->live_pages += pages;
+	return ptr;
 }
 
 static void clone_probe_pfree(struct uk_alloc *alloc, void *ptr,
@@ -253,7 +267,85 @@ static void clone_probe_pfree(struct uk_alloc *alloc, void *ptr,
 	struct clone_alloc_probe *probe;
 
 	probe = __containerof(alloc, struct clone_alloc_probe, alloc);
+	probe->live_pages -= pages;
 	uk_pfree(probe->backing, ptr, pages);
+}
+
+static int cow_test_clone_cycle(struct uk_vas *kernel, struct uk_alloc *alloc)
+{
+	struct uk_vas *src, *dst;
+	__vaddr_t addr = UK_PAGING_VADDR_ANY;
+	unsigned int *word, value;
+	int rc;
+
+	rc = uk_vas_create_process(alloc, &src);
+	if (rc)
+		return rc;
+	rc = uk_vma_map(src, &addr, UK_PAGING_PAGE_SIZE,
+			UK_PAGING_PAGE_ATTR_PROT_RW, 0, NULL,
+			&uk_vma_cow_anon_ops, NULL);
+	if (rc)
+		goto put_src;
+
+	word = (unsigned int *)addr;
+	cow_test_activate(src);
+	uk_store_n(word, 17);
+	cow_test_activate(kernel);
+	rc = uk_vas_clone_process(src, &dst);
+	if (rc)
+		goto put_src;
+
+	cow_test_activate(dst);
+	uk_store_n(word, 71);
+	cow_test_activate(src);
+	value = uk_load_n(word);
+	cow_test_activate(kernel);
+	if (value != 17)
+		rc = -EIO;
+
+	uk_vas_put(src);
+	cow_test_activate(dst);
+	value = uk_load_n(word);
+	cow_test_activate(kernel);
+	uk_vas_put(dst);
+	return value == 71 ? rc : -EIO;
+
+put_src:
+	uk_vas_put(src);
+	return rc;
+}
+
+UK_TESTCASE(anon_cow, repeated_clone_resource_balance)
+{
+	struct uk_vas *kernel = uk_vas_get_kernel();
+	struct uk_falloc *fa = kernel->pt->fa;
+	struct clone_alloc_probe probe = {
+		.alloc = {
+			.malloc = clone_probe_malloc,
+			.free = clone_probe_free,
+			.palloc = clone_probe_palloc,
+			.pfree = clone_probe_pfree,
+		},
+		.backing = kernel->a,
+	};
+	__sz free_memory;
+	unsigned int cycle;
+	int rc;
+
+	for (cycle = 0; cycle < COW_TEST_CYCLES; cycle++) {
+		free_memory = fa->free_memory;
+		rc = cow_test_clone_cycle(kernel, &probe.alloc);
+		if (rc || probe.live_objects || probe.live_pages ||
+		    fa->free_memory != free_memory)
+			break;
+	}
+
+	/* After an error, these are the values of the failed cycle. */
+	UK_TEST_EXPECT_SNUM_EQ(cycle, COW_TEST_CYCLES);
+	UK_TEST_EXPECT_ZERO(rc);
+	UK_TEST_EXPECT_ZERO(probe.live_objects);
+	UK_TEST_EXPECT_ZERO(probe.live_pages);
+	UK_TEST_EXPECT_SNUM_EQ(fa->free_memory, free_memory);
 }
 
 UK_TESTCASE(anon_cow, clone_allocation_rollback)
