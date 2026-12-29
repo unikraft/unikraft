@@ -116,6 +116,10 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 	uk_pr_debug("FUTEX_WAIT: Condition met (*uaddr == %"PRIu32", uaddr: %p)\n",
 			val, uaddr);
 
+	/* A zero scheduler deadline would otherwise mean an indefinite wait. */
+	if (timeout && *timeout <= ukplat_monotonic_clock())
+		return -ETIMEDOUT;
+
 	/* Enqueue thread to wait list */
 	irqf = uk_lcpu_save_irqf();
 	uk_spin_lock(&futex_list_lock);
@@ -269,6 +273,39 @@ static int futex_cmp_requeue(uint32_t *uaddr, uint32_t val, uint32_t val2,
 	return woken_uaddr1 + waiters_uaddr2;
 }
 
+/* Convert the timeout to a deadline on the scheduler's monotonic clock. */
+static int futex_deadline(const struct timespec *timeout, int op,
+			  __nsec *deadline)
+{
+	const __nsec max = (__nsec)__SNSEC_MAX;
+	const __nsec sec_ns = UKARCH_NSEC_PER_SEC;
+	int cmd = op & FUTEX_CMD_MASK;
+	__nsec ns, now;
+
+	if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+	    timeout->tv_nsec >= UKARCH_NSEC_PER_SEC)
+		return -EINVAL;
+
+	if ((__nsec)timeout->tv_sec > (max - timeout->tv_nsec) / sec_ns)
+		ns = max;
+	else
+		ns = (__nsec)timeout->tv_sec * sec_ns + timeout->tv_nsec;
+
+	if (cmd == FUTEX_WAIT_BITSET) {
+		if (!(op & FUTEX_CLOCK_REALTIME)) {
+			*deadline = ns;
+			return 0;
+		}
+
+		now = ukplat_wall_clock();
+		ns = ns > now ? ns - now : 0;
+	}
+
+	now = ukplat_monotonic_clock();
+	*deadline = ns > max - now ? max : now + ns;
+	return 0;
+}
+
 /**
  * According to man pages, there exists no libc wrapper for futex
  *
@@ -299,37 +336,19 @@ UK_LLSYSCALL_R_DEFINE(int, futex, uint32_t *, uaddr, int, futex_op,
 		cmd == FUTEX_WAIT_REQUEUE_PI))
 		return -ENOSYS;
 
-	/*
-	 * N.B. CLOCK_(MONOTONIC|REALTIME|...) are at the moment all the same in
-	 * Unikraft. Therefore, we can just use CLOCK_MONOTONIC for timeouts in
-	 * the following code.
-	 */
 	switch (cmd) {
 	case FUTEX_WAIT:
-		/*
-		 * `timeout` is relative to "now" (whenever that is). To
-		 * simplify the implementation regarding overflows, we will only
-		 * honor the nanosecond part of the timespec.
-		 */
-		if (timeout)
-			timeout_ns = ukplat_monotonic_clock() +
-				     ukarch_time_sec_to_nsec(timeout->tv_sec) +
-				     timeout->tv_nsec;
-		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL);
-
 	case FUTEX_WAIT_BITSET:
-		/*
-		 * Special case implementation for cases where the val3/mask has
-		 * all bits set. Some applications do this to use the absolute
-		 * timeout mode. We return ENOSYS for all non-supported calls.
-		 */
-		if (val3 != UINT32_MAX)
+		/* Only a mask with all bits set is supported so far. */
+		if (cmd == FUTEX_WAIT_BITSET && val3 != UINT32_MAX)
 			return -ENOSYS;
 
-		if (timeout)
-			timeout_ns = ukarch_time_sec_to_nsec(timeout->tv_sec)
-				     + timeout->tv_nsec;
+		if (timeout) {
+			int rc = futex_deadline(timeout, futex_op, &timeout_ns);
 
+			if (rc)
+				return rc;
+		}
 		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL);
 
 	case FUTEX_WAKE:

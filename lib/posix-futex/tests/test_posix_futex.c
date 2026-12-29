@@ -193,7 +193,7 @@ UK_TESTCASE(posix_futex_testsuite, test_wait_timeout)
 {
 	uint32_t futex_val = 10;
 	uint32_t val = 10;
-	struct timespec tm = {.tv_sec = 0, .tv_nsec = 1000000000};
+	struct timespec tm = {.tv_sec = 1};
 
 	int ret = futex(&futex_val, FUTEX_WAIT, val, &tm, NULL, 0);
 
@@ -319,7 +319,7 @@ UK_TESTCASE(posix_futex_testsuite, test_cmp_requeue_two_waiters_no_requeue)
 	uint32_t num_threads = 3;
 	uint32_t num_iterations = 1;
 
-	struct timespec tm = {.tv_sec = 0, .tv_nsec = 1000000000};
+	struct timespec tm = {.tv_sec = 1};
 
 	struct uk_thread *threads[num_threads];
 	struct test_args args[num_threads];
