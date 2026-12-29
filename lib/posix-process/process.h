@@ -476,6 +476,13 @@ void pprocess_exec_commit(struct posix_process *process);
  * @param pthread the calling thread
  */
 void pprocess_exec_wake_parent(struct posix_thread *pthread);
+
+/**
+ * INTERNAL. Enter the new program at the end of a successful execve().
+ *
+ * @param execenv context of the program
+ */
+void __noreturn pprocess_exec_enter(struct ukarch_execenv *execenv);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
 
 #if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS

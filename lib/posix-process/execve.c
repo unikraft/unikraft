@@ -24,6 +24,18 @@ void pprocess_exec_commit(struct posix_process *process)
 	pprocess_lock_release(flags);
 }
 
+void __noreturn pprocess_exec_enter(struct ukarch_execenv *execenv)
+{
+#if CONFIG_LIBSYSCALL_SHIM
+	/* A successful execve() does not leave through the system call exit
+	 * path. The new program starts without a system call.
+	 */
+	uk_thread_uktls_var(uk_thread_current(), uk_syscall_nested_depth) = 0;
+#endif /* CONFIG_LIBSYSCALL_SHIM */
+	ukarch_execenv_load((long)execenv);
+	UK_BUG(); /* noreturn */
+}
+
 void pprocess_exec_wake_parent(struct posix_thread *pthread)
 {
 	struct posix_thread *parent = pthread->parent;
@@ -73,7 +85,7 @@ static void __noreturn execve_ctx_switch(long arg0, long arg1)
 
 	uk_pr_debug("Switching context\n");
 switch_ctx:
-	ukarch_execenv_load((long)execenv_new);
+	pprocess_exec_enter(execenv_new);
 }
 
 /* Prepare process for executing new context. For a complete list see

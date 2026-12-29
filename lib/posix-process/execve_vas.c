@@ -254,8 +254,7 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 #if CONFIG_HAVE_SMP
 	pprocess_exec_end(process);
 #endif
-	ukarch_execenv_load((long)execenv);
-	UK_BUG(); /* noreturn */
+	pprocess_exec_enter(execenv);
 
 err_unload:
 	caller = self->vas;

@@ -68,6 +68,9 @@ static struct {
 	int rc[5];
 	__u32 word;
 	bool vas_is_kept;
+#if CONFIG_LIBSYSCALL_SHIM
+	bool depth_is_kept;
+#endif /* CONFIG_LIBSYSCALL_SHIM */
 	/* Loader */
 	unsigned int loads;
 	unsigned int unloads;
@@ -390,6 +393,9 @@ UK_TESTCASE(posix_execve, program_gets_its_own_memory)
 /* Every one of these calls has to leave the caller as it was */
 static void exec_program_fail(void)
 {
+#if CONFIG_LIBSYSCALL_SHIM
+	unsigned long depth = uk_syscall_nested_depth;
+#endif /* CONFIG_LIBSYSCALL_SHIM */
 	char *const *argv = exec_mem->argv;
 	char *const *envp = exec_mem->envp;
 	int *rc = exec_test.rc;
@@ -399,6 +405,9 @@ static void exec_program_fail(void)
 	exec_test.load_rc = 0;
 	exec_test.event_rc = -EPERM;
 	*rc++ = exec_call_program();
+#if CONFIG_LIBSYSCALL_SHIM
+	exec_test.depth_is_kept = uk_syscall_nested_depth == depth;
+#endif /* CONFIG_LIBSYSCALL_SHIM */
 	exec_test.event_rc = 0;
 	*rc++ = exec_call("/exec-unknown", argv, envp);
 
@@ -424,6 +433,9 @@ UK_TESTCASE(posix_execve, failure_returns_to_the_caller)
 	UK_TEST_EXPECT_SNUM_EQ(rc, EXEC_EXIT_STATUS);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.rc[0], -EIO);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.rc[1], -EPERM);
+#if CONFIG_LIBSYSCALL_SHIM
+	UK_TEST_EXPECT(exec_test.depth_is_kept);
+#endif /* CONFIG_LIBSYSCALL_SHIM */
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.rc[2], -ENOEXEC);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.rc[3], -E2BIG);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.word, 1);
