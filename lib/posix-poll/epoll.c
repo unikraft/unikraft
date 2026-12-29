@@ -575,11 +575,11 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	list = (struct epoll_entry **)epf->node;
 
 	if (timeout) {
-		__snsec tout = uk_time_spec_to_nsec(timeout);
-
-		if (tout < 0)
+		if (!uk_time_spec_canonical(timeout) ||
+		    !uk_time_spec_positive(timeout))
 			return -EINVAL;
-		deadline = ukplat_monotonic_clock() + tout;
+		deadline = uk_time_spec_deadline_sat(timeout,
+						     ukplat_monotonic_clock());
 	} else {
 		deadline = 0;
 	}

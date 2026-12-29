@@ -59,21 +59,22 @@ static int select_wait(const struct uk_file *ef, struct epoll_event *ev,
 		       int maxevents, struct timespec *timeout,
 		       const struct uk_ksigset *sigset)
 {
-	__nsec t0;
+	__nsec deadline;
 	int ret;
 
 	if (timeout)
-		t0 = ukplat_monotonic_clock();
+		deadline = uk_time_spec_deadline_sat(timeout,
+						     ukplat_monotonic_clock());
 	if (sigset)
 		ret = uk_sys_epoll_pwait2(ef, ev, maxevents, timeout,
 					  sigset->ss, sigset->ss_len);
 	else
 		ret = uk_sys_epoll_pwait2(ef, ev, maxevents, timeout, NULL, 0);
 	if (timeout) {
-		__snsec waited = ukplat_monotonic_clock() - t0;
-		__snsec left = uk_time_spec_to_nsec(timeout) - waited;
+		__nsec now = ukplat_monotonic_clock();
+		__nsec left = deadline > now ? deadline - now : 0;
 
-		*timeout = uk_time_spec_from_nsec(left > 0 ? left : 0);
+		*timeout = uk_time_spec_from_nsec(left);
 	}
 	return ret;
 }
@@ -94,7 +95,8 @@ int uk_sys_pselect(int nfds, fd_set *restrict readfds,
 
 	if (unlikely(nfds < 0))
 		return -EINVAL;
-	if (unlikely(timeout && uk_time_spec_to_nsec(timeout) < 0))
+	if (timeout && (!uk_time_spec_canonical(timeout) ||
+			!uk_time_spec_positive(timeout)))
 		return -EINVAL;
 	if (unlikely(nfds > FD_SETSIZE)) {
 		uk_pr_warn("STUB: select fd_set too small (req %d)\n", nfds);
@@ -220,9 +222,14 @@ UK_SYSCALL_R_DEFINE(int, select, int, nfds,
 		    struct timeval *restrict, timeout)
 {
 	if (timeout) {
-		struct timespec ts = uk_time_spec_from_val(timeout);
-		int r = uk_sys_pselect(nfds, readfds, writefds, exceptfds, &ts,
-				       NULL);
+		struct timespec ts;
+		int r;
+
+		if (timeout->tv_sec < 0 || timeout->tv_usec < 0)
+			return -EINVAL;
+		ts = uk_time_spec_from_nsec(uk_time_val_to_nsec_sat(timeout));
+		r = uk_sys_pselect(nfds, readfds, writefds, exceptfds, &ts,
+				   NULL);
 
 		*timeout = uk_time_val_from_spec(&ts);
 		return r;

@@ -55,6 +55,16 @@ typedef __s64 __snsec;
 #define __SNSEC_MAX (__S64_MAX)
 #define __SNSEC_MIN (__S64_MIN)
 
+/* Add nonnegative times without exceeding a signed wakeup time. */
+static inline __nsec ukarch_time_nsec_add_sat(__nsec base, __nsec duration)
+{
+	const __nsec limit = __SNSEC_MAX;
+
+	if (base >= limit || duration > limit - base)
+		return limit;
+	return base + duration;
+}
+
 #define UKARCH_NSEC_PER_SEC ((__snsec)1000000000LL)
 
 #define ukarch_time_nsec_to_sec(ns)      ((ns) / UKARCH_NSEC_PER_SEC)

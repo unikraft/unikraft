@@ -127,7 +127,7 @@ static inline __nsec uk_semaphore_down_to(struct uk_semaphore *s,
 
 	UK_ASSERT(s);
 
-	deadline = then + timeout;
+	deadline = ukarch_time_nsec_add_sat(then, timeout);
 
 	for (;;) {
 		uk_waitq_wait_event_deadline(&s->wait, s->count > 0, deadline);

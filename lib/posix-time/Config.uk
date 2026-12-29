@@ -3,3 +3,4 @@ config LIBPOSIX_TIME
        default n
        select HAVE_TIME
        select LIBUKLCPU
+       select LIBUKTIMECONV

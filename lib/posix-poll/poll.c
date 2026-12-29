@@ -44,7 +44,8 @@ int uk_sys_ppoll(struct pollfd *fds, nfds_t nfds,
 
 	if (unlikely(!fds))
 		return -EFAULT;
-	if (timeout && uk_time_spec_to_nsec(timeout) < 0)
+	if (timeout && (!uk_time_spec_canonical(timeout) ||
+			!uk_time_spec_positive(timeout)))
 		return -EINVAL;
 	if (unlikely(sigmask)) {
 		uk_pr_warn_once("STUB: ppoll no sigmask support\n");
