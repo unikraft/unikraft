@@ -72,6 +72,14 @@ int virtiofs_dev_negotiate(struct virtio_dev *vdev)
 	__u8 dev_status;
 	int r;
 
+	r = virtio_dev_status_update(vdev, VIRTIO_CONFIG_STATUS_ACK);
+	if (unlikely(r))
+		return r;
+	r = virtio_dev_status_update(vdev, VIRTIO_CONFIG_STATUS_ACK |
+				     VIRTIO_CONFIG_STATUS_DRIVER);
+	if (unlikely(r))
+		return r;
+
 	dev_features = virtio_feature_get(vdev);
 	uk_pr_debug("Dev %p supports features %lx\n", vdev, dev_features);
 
@@ -102,17 +110,11 @@ static int virtio_fs_add_dev(struct virtio_dev *dev)
 	struct uk_virtiofs_dev *vfsdev;
 	int r;
 
-	r = virtiofs_dev_negotiate(dev);
-	UK_ASSERT(r <= 0);
-	if (unlikely(r))
-		return r;
-
-	vfsdev = uk_malloc(virtiofs_alloc, sizeof(*vfsdev));
+	vfsdev = uk_zalloc(virtiofs_alloc, sizeof(*vfsdev));
 	if (unlikely(!vfsdev))
 		return -ENOMEM;
 
 	vfsdev->vdev = dev;
-	vfsdev->mount_timed_out = false;
 	ukarch_spin_init(&vfsdev->lock);
 	uk_waitq_init(&vfsdev->desc_waitq);
 	/* Read in filesystem tag from device config space */
@@ -190,6 +192,7 @@ int virtiofs_recv(struct virtqueue *vq, void *priv)
 static
 int virtiofs_dev_vqalloc(struct uk_virtiofs_dev *dev, unsigned int num_req)
 {
+	struct virtqueue *vq;
 	int vq_avail;
 
 	if (unlikely(num_req < 1))
@@ -206,20 +209,20 @@ int virtiofs_dev_vqalloc(struct uk_virtiofs_dev *dev, unsigned int num_req)
 		return -ENOMEM;
 
 	/* Set up normal request queue (index 1) */
-	dev->vq_req = virtio_vqueue_setup(dev->vdev, 1, dev->vq_len[1],
-					  virtiofs_recv, virtiofs_alloc);
-	if (unlikely(PTRISERR(dev->vq_req)))
-		return PTR2ERR(dev->vq_req);
-	dev->vq_req->priv = dev;
+	vq = virtio_vqueue_setup(dev->vdev, 1, dev->vq_len[1],
+				 virtiofs_recv, virtiofs_alloc);
+	if (unlikely(PTRISERR(vq)))
+		return PTR2ERR(vq);
+	vq->priv = dev;
+	dev->vq_req = vq;
 
 	/* Set up priority request queue (index 0) */
-	dev->vq_prio = virtio_vqueue_setup(dev->vdev, 0, dev->vq_len[0],
-					   virtiofs_recv, virtiofs_alloc);
-	if (unlikely(PTRISERR(dev->vq_prio))) {
-		virtio_vqueue_release(dev->vdev, dev->vq_req, virtiofs_alloc);
-		return PTR2ERR(dev->vq_prio);
-	}
-	dev->vq_prio->priv = dev;
+	vq = virtio_vqueue_setup(dev->vdev, 0, dev->vq_len[0],
+				 virtiofs_recv, virtiofs_alloc);
+	if (unlikely(PTRISERR(vq)))
+		return PTR2ERR(vq);
+	vq->priv = dev;
+	dev->vq_prio = vq;
 
 	return 0;
 }
@@ -241,6 +244,31 @@ int virtiofs_dev_vqsetup(struct uk_virtiofs_dev *dev)
 	return virtiofs_dev_vqalloc(dev, nq_req);
 }
 
+static int virtiofs_dev_reset(struct virtio_dev *vdev)
+{
+	int r = virtio_dev_reset(vdev);
+
+	if (unlikely(r))
+		return r;
+
+	return virtio_dev_status_get(vdev) == VIRTIO_CONFIG_STATUS_RESET ?
+	       0 : -EIO;
+}
+
+static void virtiofs_dev_release_queues(struct uk_virtiofs_dev *dev)
+{
+	struct virtio_dev *vdev = dev->vdev;
+
+	if (dev->vq_prio) {
+		virtio_vqueue_release(vdev, dev->vq_prio, virtiofs_alloc);
+		dev->vq_prio = NULL;
+	}
+	if (dev->vq_req) {
+		virtio_vqueue_release(vdev, dev->vq_req, virtiofs_alloc);
+		dev->vq_req = NULL;
+	}
+}
+
 int uk_virtiofs_dev_configure(struct uk_virtiofs_dev *dev)
 {
 	int r;
@@ -248,30 +276,45 @@ int uk_virtiofs_dev_configure(struct uk_virtiofs_dev *dev)
 	if (dev->mount_timed_out)
 		return -ETIMEDOUT;
 
-	r = virtiofs_dev_vqsetup(dev);
+	r = virtiofs_dev_reset(dev->vdev);
 	if (unlikely(r))
 		return r;
+
+	virtiofs_dev_release_queues(dev);
+	r = virtiofs_dev_negotiate(dev->vdev);
+	if (unlikely(r))
+		goto err_shutdown;
+	r = virtiofs_dev_vqsetup(dev);
+	if (unlikely(r))
+		goto err_shutdown;
 	/* Driver up */
 	virtio_dev_drv_up(dev->vdev);
 	/* Enable vq interrupts */
 	virtqueue_intr_enable(dev->vq_req);
 	virtqueue_intr_enable(dev->vq_prio);
 	return 0;
+
+err_shutdown:
+	uk_virtiofs_dev_shutdown(dev);
+	return r;
 }
 
 void uk_virtiofs_dev_shutdown(struct uk_virtiofs_dev *dev)
 {
+	int r;
+
 	/* A timed-out mount can still have a request in flight. */
 	if (dev->mount_timed_out)
 		return;
 
-	UK_ASSERT(dev->vq_prio);
-	UK_ASSERT(dev->vq_req);
-	/* TODO: Cleanup pending requests ? */
-	virtqueue_intr_disable(dev->vq_prio);
-	virtqueue_intr_disable(dev->vq_req);
-	virtio_vqueue_release(dev->vdev, dev->vq_prio, virtiofs_alloc);
-	virtio_vqueue_release(dev->vdev, dev->vq_req, virtiofs_alloc);
+	/* Stop the backend before freeing ring memory. */
+	r = virtiofs_dev_reset(dev->vdev);
+	if (unlikely(r)) {
+		uk_pr_err("Could not reset VirtioFS device: %d\n", r);
+		return;
+	}
+
+	virtiofs_dev_release_queues(dev);
 }
 
 /**

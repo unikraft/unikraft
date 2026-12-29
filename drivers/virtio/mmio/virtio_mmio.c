@@ -434,6 +434,10 @@ static int vm_find_vqs(struct virtio_dev *vdev, __u16 num_vqs, __u16 *qdesc_size
 		vq_cnt++;
 	}
 
+	if (vm_dev->version == 1)
+		virtio_mmio_cwrite32(vm_dev->base, VIRTIO_MMIO_GUEST_PAGE_SIZE,
+				     __PAGE_SIZE);
+
 	return vq_cnt;
 error_exit:
 	uk_pr_err("err in vm_find_vqs :%d\n", err);
@@ -570,10 +574,6 @@ int virtio_mmio_add_dev(struct pf_device *pfdev)
 	}
 	vm_dev->id.vendor = virtio_mmio_cread32(vm_dev->base,
 						VIRTIO_MMIO_VENDOR_ID);
-
-	if (vm_dev->version <= 1)
-		virtio_mmio_cwrite32(vm_dev->base, VIRTIO_MMIO_GUEST_PAGE_SIZE,
-				     __PAGE_SIZE);
 
 	rc = virtio_bus_register_device(&vm_dev->vdev);
 	if (rc != 0) {
