@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 
 #include <uk/arch/ctx.h>
@@ -97,6 +98,11 @@ static struct {
 	/* Signal handlers of the program */
 	bool caught_is_default;
 	bool ignored_is_ignored;
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+	bool exec_timer_running;
+	bool fork_timer_idle;
+	bool parent_timer_running;
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 } exec_test;
 
 /* Written by the loader */
@@ -651,6 +657,76 @@ UK_TESTCASE(posix_execve, program_keeps_ignored_signals_only)
 	UK_TEST_EXPECT(exec_test.ignored_is_ignored);
 }
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+static void exec_program_set_timer(void)
+{
+	const struct itimerval timer = {
+		.it_value.tv_sec = 30,
+		.it_interval.tv_sec = 9,
+	};
+
+	exec_test.rc[1] = uk_syscall_r_setitimer(ITIMER_REAL, (long)&timer, 0);
+	exec_test.rc[0] = exec_call_program();
+}
+
+static bool exec_timer_running(void)
+{
+	struct itimerval timer = { 0 };
+
+	return !uk_syscall_r_getitimer(ITIMER_REAL, (long)&timer) &&
+	       timer.it_value.tv_sec > 0 && timer.it_interval.tv_sec == 9;
+}
+
+static void __noreturn exec_fork_timer_finish(long arg __unused)
+{
+	struct itimerval timer = { 0 };
+
+	exec_test.rc[2] = uk_syscall_r_getitimer(ITIMER_REAL, (long)&timer);
+	exec_test.fork_timer_idle = !timer.it_value.tv_sec &&
+				    !timer.it_value.tv_usec &&
+				    !timer.it_interval.tv_sec &&
+				    !timer.it_interval.tv_usec;
+	timer.it_value.tv_sec = 10;
+	exec_test.rc[3] = uk_syscall_r_setitimer(ITIMER_REAL, (long)&timer, 0);
+	exec_exit(EXEC_CHILD_STATUS);
+}
+
+static void __noreturn exec_fork_timer_child(void)
+{
+	vas_process_enter_kernel(exec_fork_timer_finish);
+}
+
+static void exec_check_process_timers(void)
+{
+	exec_test.exec_timer_running = exec_timer_running();
+	exec_test.pid = exec_clone(EXEC_FORK_FLAGS, exec_fork_timer_child,
+				   (__uptr)exec_stack_word);
+	exec_wait();
+	exec_test.parent_timer_running = exec_timer_running();
+}
+
+UK_TESTCASE(posix_execve, timer_survives_exec_and_is_not_inherited_by_fork)
+{
+	int rc;
+
+	rc = exec_process_run(exec_program_set_timer,
+			      exec_check_process_timers);
+
+	UK_TEST_EXPECT_SNUM_EQ(rc, EXEC_EXIT_STATUS);
+	UK_TEST_EXPECT_ZERO(exec_test.rc[1]);
+	UK_TEST_EXPECT(exec_test.exec_timer_running);
+	UK_TEST_EXPECT(exec_test.pid > 0);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.waited, exec_test.pid);
+	UK_TEST_EXPECT(WIFEXITED(exec_test.status));
+	UK_TEST_EXPECT_SNUM_EQ(WEXITSTATUS(exec_test.status),
+			       EXEC_CHILD_STATUS);
+	UK_TEST_EXPECT_ZERO(exec_test.rc[2]);
+	UK_TEST_EXPECT(exec_test.fork_timer_idle);
+	UK_TEST_EXPECT_ZERO(exec_test.rc[3]);
+	UK_TEST_EXPECT(exec_test.parent_timer_running);
+}
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 
 static int exec_testsuite_init(struct uk_testsuite *suite __unused)
 {
