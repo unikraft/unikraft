@@ -56,7 +56,7 @@ static void uk_sigact_term(int __unused sig)
 
 static void uk_sigact_ign(int __unused sig)
 {
-	UK_BUG(); /* We should never reach this point */
+	/* The signal had a handler when the delivery started */
 }
 
 static void uk_sigact_core(int __unused sig)
@@ -83,7 +83,7 @@ bool pprocess_signal_is_deliverable(struct posix_thread *pthread, int signum)
 	UK_ASSERT(pthread);
 	UK_ASSERT(signum);
 
-	proc = tid2pprocess(pthread->tid);
+	proc = pthread->process;
 	UK_ASSERT(proc);
 
 	return (!IS_MASKED(pthread, signum) && !IS_IGNORED(proc, signum));
@@ -169,6 +169,7 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 		       struct ukarch_execenv *execenv)
 {
 	struct posix_process *pproc;
+	struct kern_sigaction ks;
 	uk_sigset_t saved_mask;
 	int signum;
 
@@ -180,8 +181,13 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 	signum = sig->siginfo.si_signo;
 
+	/* Another thread can change the disposition at any time */
+	pprocess_signal_action_take(pproc, signum, &ks);
+	if (ks.ks_handler == SIG_IGN)
+		return;
+
 	/* Execute the default action if a signal handler is not defined */
-	if (KERN_SIGACTION(pproc, signum)->ks_handler == SIG_DFL) {
+	if (ks.ks_handler == SIG_DFL) {
 		/* Standard signals: Invoke signal-specific default action */
 		if (signum < SIGRTMIN) {
 			if (UK_BIT(signum) & SIGACT_CORE_MASK)
@@ -205,36 +211,30 @@ static void do_deliver(struct posix_thread *pthread, struct uk_signal *sig,
 
 	/* Save original mask and apply mask from sigaction */
 	saved_mask = pthread->signal->mask;
-	uk_sigorset(&pthread->signal->mask,
-		    &KERN_SIGACTION(pproc, signum)->ks_mask);
+	uk_sigorset(&pthread->signal->mask, &ks.ks_mask);
 
 	/* Also add this signal to masked signals */
-	if (!(KERN_SIGACTION(pproc, signum)->ks_flags & SA_NODEFER))
+	if (!(ks.ks_flags & SA_NODEFER))
 		SET_MASKED(pthread, signum);
 
 	/* Execute handler */
-	handle_self(sig, KERN_SIGACTION(pproc, signum), execenv);
+	handle_self(sig, &ks, execenv);
 
 	/* Restore original mask */
 	pthread->signal->mask = saved_mask;
-
-	/* If SA_RESETHAND flag is set, restore the default handler */
-	if (KERN_SIGACTION(pproc, signum)->ks_flags & SA_RESETHAND)
-		pprocess_signal_sigaction_clear(KERN_SIGACTION(pproc, signum));
 }
 
-/* Deliver pending signals of a given process. We deliver each
- * pending signal to the first thread that doesn't mask that
- * signal.
- */
+/* Deliver unmasked signals pending for this process. */
 static int deliver_pending_proc(struct posix_process *proc,
 				struct ukarch_execenv *execenv)
 {
+#if !CONFIG_HAVE_SMP
 	struct posix_thread *thread, *threadn;
+	bool handled;
+#endif
 	struct posix_thread *this_thread;
 	struct uk_signal *sig;
 	int handled_cnt = 0;
-	bool handled;
 	int signum;
 
 	UK_ASSERT(proc);
@@ -244,6 +244,18 @@ static int deliver_pending_proc(struct posix_process *proc,
 	UK_ASSERT(this_thread);
 
 	pprocess_signal_foreach(signum) {
+#if CONFIG_HAVE_SMP
+		/* The saved return context belongs to this CPU's thread. */
+		if (!IS_PENDING(proc->signal->sigqueue, signum) ||
+		    IS_IGNORED(proc, signum) || IS_MASKED(this_thread, signum))
+			continue;
+
+		while ((sig = pprocess_signal_dequeue(proc, NULL, signum))) {
+			do_deliver(this_thread, sig, execenv);
+			uk_signal_free(sig);
+			handled_cnt++;
+		}
+#else /* !CONFIG_HAVE_SMP */
 		handled = false;
 
 		/* Skip if the process ignores this signal altogether */
@@ -268,7 +280,7 @@ static int deliver_pending_proc(struct posix_process *proc,
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
 				do_deliver(thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
+				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
 			}
@@ -283,11 +295,12 @@ static int deliver_pending_proc(struct posix_process *proc,
 			while ((sig = pprocess_signal_dequeue(proc, __NULL,
 							      signum))) {
 				do_deliver(this_thread, sig, execenv);
-				uk_signal_free(proc->_a, sig);
+				uk_signal_free(sig);
 				handled = true;
 				handled_cnt++;
 			}
 		}
+#endif /* !CONFIG_HAVE_SMP */
 	}
 
 	return handled_cnt;
@@ -301,7 +314,11 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	int handled = 0;
 	int signum;
 
-	proc = tid2pprocess(thread->tid);
+	if (!__atomic_load_n(&thread->signal->sigqueue.pending,
+			     __ATOMIC_ACQUIRE))
+		return 0;
+
+	proc = thread->process;
 	UK_ASSERT(proc);
 
 	/* Deliver this thread's signals. SUS requires that RT signals
@@ -310,12 +327,13 @@ static int deliver_pending_thread(struct posix_thread *thread,
 	 * all signals in order.
 	 */
 	pprocess_signal_foreach(signum) {
-		if (!pprocess_signal_is_deliverable(thread, signum))
+		if (!IS_PENDING(thread->signal->sigqueue, signum) ||
+		    !pprocess_signal_is_deliverable(thread, signum))
 			continue;
 
 		while ((sig = pprocess_signal_dequeue(proc, thread, signum))) {
 			do_deliver(thread, sig, execenv);
-			uk_signal_free(thread->_a, sig);
+			uk_signal_free(sig);
 			handled++;
 		}
 	}
@@ -328,19 +346,24 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	struct ukarch_execenv *execenv;
 	struct posix_thread *pthread;
 	struct posix_process *pproc;
+	uk_sigset_t saved_mask;
+	bool restore_mask;
 
 	UK_ASSERT(exit_ctx);
 
 	execenv = exit_ctx->execenv;
+	pthread = uk_pthread_current();
 
 	/* FIXME: This can go away once we eliminate the last syscall made
 	 *        by kernel context and pass execenv to syscalls in native
 	 *        mode.
 	 */
-	if (!execenv)
+	if (!execenv) {
+		if (pthread)
+			pprocess_signal_restore_mask(pthread);
 		return;
+	}
 
-	pthread = uk_pthread_current();
 	UK_ASSERT(pthread);
 
 	pproc = uk_pprocess_current();
@@ -360,11 +383,26 @@ static void uk_signal_deliver(struct uk_syscall_exit_ctx *exit_ctx)
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGSTOP));
 	UK_ASSERT(!IS_PENDING(pproc->signal->sigqueue, SIGCONT));
 
-	/* Deliver all pending signals of this process & thread */
-	deliver_pending_proc(pproc, execenv);
-	if (pthread->state == POSIX_THREAD_RUNNING ||
-	    pthread->state == POSIX_THREAD_BLOCKED_SIGNAL)
+	/* rt_sigsuspend(): The handler runs with the mask of the caller. The
+	 * system calls of the handler must not restore the original one.
+	 */
+	restore_mask = pthread->signal->restore_mask;
+	saved_mask = pthread->signal->saved_mask;
+	pthread->signal->restore_mask = false;
+
+	/* Deliver all pending signals of this process & thread. The thread
+	 * goes first: a signal it has waited for is older than the ones that
+	 * were sent to the process since then. Signals that were masked while
+	 * a handler was running are delivered as well.
+	 */
+	do {
 		deliver_pending_thread(pthread, execenv);
+		deliver_pending_proc(pproc, execenv);
+
+		if (restore_mask)
+			pthread->signal->mask = saved_mask;
+		restore_mask = false;
+	} while (pprocess_signal_is_pending(pthread));
 }
 
 uk_syscall_exittab_prio(uk_signal_deliver, UK_PRIO_BEFORE(UK_PRIO_LATEST));
