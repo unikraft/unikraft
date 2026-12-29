@@ -61,12 +61,17 @@
 #include <uk/spinlock.h>
 #include <uk/lcpu.h>
 #include <uk/plat/time.h>
+#if CONFIG_LIBPOSIX_FUTEX_TEST
+#include <uk/alloc.h>
+#include <uk/test.h>
+#endif
 
 /** @struct uk_futex
  *  @brief Futex structure.
  */
 struct uk_futex {
 	uint32_t *uaddr; /** The futex address. */
+	__u32 bitset; /** Accepted wake bits. */
 	struct uk_thread *thread; /** The thread waiting on the futex. */
 	struct uk_list_head list_node; /** The list containing all the futexes
 					 * on which the threads are waiting.
@@ -89,18 +94,25 @@ static uk_spinlock futex_list_lock = UK_SPINLOCK_INITIALIZER();
  * @param timeout	The deadline until the function will block at most.
  * 			If it is NULL, the thread will wait indefinitely.
  *
+ * @param bitset	The accepted wake bits
+ *
  * @return
  *	0: uaddr contains val and the thread finished waiting;
  *	<1: -EAGAIN (uaddr does not contain val) or -ETIMEDOUT (the futex timed
  *       out)
  */
-static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
+static int futex_wait(__u32 *uaddr, __u32 val, const __nsec *timeout,
+		      __u32 bitset)
 {
 	unsigned long irqf;
 	struct uk_list_head *itr, *tmp;
 	struct uk_futex *f_tmp;
 	struct uk_thread *current = uk_thread_current();
-	struct uk_futex f = {.uaddr = uaddr, .thread = current};
+	struct uk_futex f = {
+		.uaddr = uaddr,
+		.bitset = bitset,
+		.thread = current,
+	};
 
 	if (uk_load_n(uaddr) != val) {
 		uk_pr_debug("FUTEX_WAIT: Condition not met (*uaddr != %"PRIu32", uaddr: %p)\n",
@@ -111,6 +123,10 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 	/* Futex word _does_ contain expected val */
 	uk_pr_debug("FUTEX_WAIT: Condition met (*uaddr == %"PRIu32", uaddr: %p)\n",
 			val, uaddr);
+
+	/* A zero scheduler deadline would otherwise mean an indefinite wait. */
+	if (timeout && *timeout <= ukplat_monotonic_clock())
+		return -ETIMEDOUT;
 
 	/* Enqueue thread to wait list */
 	irqf = uk_lcpu_save_irqf();
@@ -139,7 +155,7 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
 	uk_list_for_each_safe(itr, tmp, &futex_list) {
 		f_tmp = uk_list_entry(itr, struct uk_futex, list_node);
 
-		if (f_tmp->uaddr == uaddr && f_tmp->thread == current) {
+		if (f_tmp == &f) {
 			/* Remove the thread from the futex list */
 			uk_list_del(&f_tmp->list_node);
 			uk_spin_unlock(&futex_list_lock);
@@ -163,12 +179,13 @@ static int futex_wait(uint32_t *uaddr, uint32_t val, const __nsec *timeout)
  *
  * @param uaddr	The futex userspace address
  * @param val	The number of threads waiting on the futex to be woken up
+ * @param bitset	The bits to match against the waiters' masks
  *
  * @return
  *	0: no threads were woken up;
  *	>0: the number of threads woken up
  */
-static int futex_wake(uint32_t *uaddr, uint32_t val)
+static int futex_wake_bitset(__u32 *uaddr, __u32 val, __u32 bitset)
 {
 	unsigned long irqf;
 	struct uk_list_head *itr, *tmp;
@@ -181,7 +198,7 @@ static int futex_wake(uint32_t *uaddr, uint32_t val)
 	uk_list_for_each_safe(itr, tmp, &futex_list) {
 		f = uk_list_entry(itr, struct uk_futex, list_node);
 
-		if (f->uaddr == uaddr) {
+		if (f->uaddr == uaddr && (f->bitset & bitset)) {
 			/* Remove the thread from the futex list */
 			uk_list_del(&f->list_node);
 
@@ -200,6 +217,11 @@ static int futex_wake(uint32_t *uaddr, uint32_t val)
 	uk_lcpu_restore_irqf(irqf);
 
 	return (int) count;
+}
+
+static int futex_wake(__u32 *uaddr, __u32 val)
+{
+	return futex_wake_bitset(uaddr, val, FUTEX_BITSET_MATCH_ANY);
 }
 
 /**
@@ -265,6 +287,39 @@ static int futex_cmp_requeue(uint32_t *uaddr, uint32_t val, uint32_t val2,
 	return woken_uaddr1 + waiters_uaddr2;
 }
 
+/* Convert the timeout to a deadline on the scheduler's monotonic clock. */
+static int futex_deadline(const struct timespec *timeout, int op,
+			  __nsec *deadline)
+{
+	const __nsec max = (__nsec)__SNSEC_MAX;
+	const __nsec sec_ns = UKARCH_NSEC_PER_SEC;
+	int cmd = op & FUTEX_CMD_MASK;
+	__nsec ns, now;
+
+	if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
+	    timeout->tv_nsec >= UKARCH_NSEC_PER_SEC)
+		return -EINVAL;
+
+	if ((__nsec)timeout->tv_sec > (max - timeout->tv_nsec) / sec_ns)
+		ns = max;
+	else
+		ns = (__nsec)timeout->tv_sec * sec_ns + timeout->tv_nsec;
+
+	if (cmd == FUTEX_WAIT_BITSET) {
+		if (!(op & FUTEX_CLOCK_REALTIME)) {
+			*deadline = ns;
+			return 0;
+		}
+
+		now = ukplat_wall_clock();
+		ns = ns > now ? ns - now : 0;
+	}
+
+	now = ukplat_monotonic_clock();
+	*deadline = ns > max - now ? max : now + ns;
+	return 0;
+}
+
 /**
  * According to man pages, there exists no libc wrapper for futex
  *
@@ -295,41 +350,30 @@ UK_LLSYSCALL_R_DEFINE(int, futex, uint32_t *, uaddr, int, futex_op,
 		cmd == FUTEX_WAIT_REQUEUE_PI))
 		return -ENOSYS;
 
-	/*
-	 * N.B. CLOCK_(MONOTONIC|REALTIME|...) are at the moment all the same in
-	 * Unikraft. Therefore, we can just use CLOCK_MONOTONIC for timeouts in
-	 * the following code.
-	 */
 	switch (cmd) {
 	case FUTEX_WAIT:
-		/*
-		 * `timeout` is relative to "now" (whenever that is). To
-		 * simplify the implementation regarding overflows, we will only
-		 * honor the nanosecond part of the timespec.
-		 */
-		if (timeout)
-			timeout_ns = ukplat_monotonic_clock() +
-				     ukarch_time_sec_to_nsec(timeout->tv_sec) +
-				     timeout->tv_nsec;
-		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL);
-
 	case FUTEX_WAIT_BITSET:
-		/*
-		 * Special case implementation for cases where the val3/mask has
-		 * all bits set. Some applications do this to use the absolute
-		 * timeout mode. We return ENOSYS for all non-supported calls.
-		 */
-		if (val3 != UINT32_MAX)
-			return -ENOSYS;
+		if (cmd == FUTEX_WAIT)
+			val3 = FUTEX_BITSET_MATCH_ANY;
+		else if (!val3)
+			return -EINVAL;
 
-		if (timeout)
-			timeout_ns = ukarch_time_sec_to_nsec(timeout->tv_sec)
-				     + timeout->tv_nsec;
+		if (timeout) {
+			int rc = futex_deadline(timeout, futex_op, &timeout_ns);
 
-		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL);
+			if (rc)
+				return rc;
+		}
+		return futex_wait(uaddr, val, timeout ? &timeout_ns : NULL,
+				  val3);
 
 	case FUTEX_WAKE:
 		return futex_wake(uaddr, val);
+
+	case FUTEX_WAKE_BITSET:
+		if (!val3)
+			return -EINVAL;
+		return futex_wake_bitset(uaddr, val, val3);
 
 	case FUTEX_FD:
 	case FUTEX_REQUEUE:
@@ -404,16 +448,18 @@ static int pthread_exit_handler(void *arg)
 	struct uk_list_head *itr, *tmp;
 	struct uk_thread *child;
 	struct uk_futex *f;
+	pid_t *clear_ref;
 
 	UK_ASSERT(arg);
 
 	event_data = (struct posix_process_ptexit_event_data *)arg;
 	child = event_data->thread;
+	clear_ref = uk_thread_uktls_var(child, child_tid_clear_ref);
 
 	/* Clear child TID at the stored reference */
-	if (child_tid_clear_ref != NULL) {
-		*((pid_t *)child_tid_clear_ref) = 0;
-		futex_wake((uint32_t *)child_tid_clear_ref, 0);
+	if (clear_ref) {
+		uk_store_n(clear_ref, 0);
+		futex_wake((uint32_t *)clear_ref, 1);
 	}
 
 	/* Clear this thread's entries from the list */
@@ -431,5 +477,39 @@ static int pthread_exit_handler(void *arg)
 }
 
 POSIX_PROCESS_PTEXIT_HANDLER_PRIO(pthread_exit_handler, UK_PRIO_EARLIEST);
+
+#if CONFIG_LIBPOSIX_FUTEX_TEST
+UK_TESTCASE(posix_futex_exit, clear_tid_of_exiting_thread)
+{
+	pid_t caller_tid = 1, child_tid = 2;
+	pid_t *saved = child_tid_clear_ref;
+	struct uk_alloc *a = uk_alloc_get_default();
+	const struct clone_args args = {
+		.flags = CLONE_CHILD_CLEARTID,
+		.child_tid = (__uptr)(&child_tid),
+	};
+	struct posix_process_clone_event_data clone = { .cl_args = &args };
+	struct posix_process_ptexit_event_data event;
+
+	clone.child = uk_thread_create_container(a, NULL, 0, a, 0, a, true,
+						 "clear-tid-test", NULL, NULL);
+	UK_TEST_EXPECT_NOT_NULL(clone.child);
+	if (!clone.child)
+		return;
+	event = (struct posix_process_ptexit_event_data) {
+		.thread = clone.child,
+		.tid = child_tid,
+	};
+	pfutex_child_cleartid(&clone);
+	child_tid_clear_ref = &caller_tid;
+	pthread_exit_handler(&event);
+	child_tid_clear_ref = saved;
+	uk_thread_release(clone.child);
+	UK_TEST_EXPECT_SNUM_EQ(child_tid, 0);
+	UK_TEST_EXPECT_SNUM_EQ(caller_tid, 1);
+}
+
+uk_testsuite_register(posix_futex_exit, NULL);
+#endif /* CONFIG_LIBPOSIX_FUTEX_TEST */
 
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
