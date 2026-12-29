@@ -501,7 +501,7 @@ static void _destroy_event_handler(struct uk_netdev_event_handler *h
 	UK_ASSERT(h->dispatcher_s);
 
 	if (h->dispatcher) {
-		uk_sched_thread_terminate(h->dispatcher);
+		uk_sched_thread_terminate_sync(h->dispatcher);
 		h->dispatcher = NULL;
 	}
 

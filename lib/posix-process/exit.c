@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <stddef.h>
+#include <stdbool.h>
 
 #include <uk/config.h>
 #include <uk/process.h>
@@ -44,12 +45,14 @@ static void pprocess_reparent_children(struct posix_process *pprocess)
 {
 	struct posix_process *pchild, *pchildn;
 	struct posix_process *pprocess_init;
+	unsigned long pflags;
 
 	pprocess_init = pid2pprocess(UK_PID_INIT);
 
+	pflags = pprocess_lock_acquire();
 	uk_list_for_each_entry_safe(pchild, pchildn, &pprocess->children,
 				    child_list_entry) {
-		uk_list_del(&pchild->child_list_entry);
+		uk_list_del_init(&pchild->child_list_entry);
 		if (pprocess_init && pprocess != pprocess_init) {
 			pchild->parent = pprocess_init;
 			uk_list_add(&pchild->child_list_entry,
@@ -63,27 +66,33 @@ static void pprocess_reparent_children(struct posix_process *pprocess)
 				    pchild->pid);
 		}
 	}
+	pprocess_lock_release(pflags);
 }
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
-static inline int signal_exit(struct posix_process *pprocess)
+static inline int signal_exit(struct posix_process *parent,
+			      const struct posix_process *child)
 {
 	struct kern_sigaction *ks;
 	__u64 exit_signal;
+	siginfo_t si = {
+		.si_code = SI_USER,
+		.si_pid = child->pid,
+	};
 
-	UK_ASSERT(pprocess);
-	UK_ASSERT(pprocess->signal);
+	UK_ASSERT(parent);
+	UK_ASSERT(parent->signal);
 
-	if (pprocess->exit_signal)
-		exit_signal = pprocess->exit_signal;
+	if (parent->exit_signal)
+		exit_signal = parent->exit_signal;
 	else
 		exit_signal = SIGCHLD;
 
-	ks = KERN_SIGACTION(pprocess, exit_signal);
+	ks = KERN_SIGACTION(parent, exit_signal);
 	if (ks->ks_handler == SIG_IGN || ks->ks_flags & SA_NOCLDWAIT)
 		return 1;
 
-	return pprocess_signal_send(pprocess, exit_signal, NULL);
+	return pprocess_signal_send(parent, exit_signal, &si);
 }
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
@@ -113,21 +122,24 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 	uk_pr_debug("pid %d: exit tid %d\n", pprocess->pid, pthread->tid);
 
 	/* May be NULL if init terminated early */
-	parent_pthread = pthread->parent;
+	parent_pthread = pthread->vfork ? pthread->parent : NULL;
 
-	/* Update state */
+	/* The owning scheduler may finish a requested exit in its own hook. */
+	if (pthread->exit_request)
+		state = pthread->exit_request;
 	pthread->state = state;
 
 	/* Raise event */
 	event_data.thread = pthread->thread;
 	event_data.tid = pthread->tid;
+	event_data.clone_aborted = pthread->clone_aborted;
 	pprocess_raise_ptexit_event(&event_data);
 
 	/* Wake up parent if it was blocking on vfork */
 	if (parent_pthread &&
 	    parent_pthread->state == POSIX_THREAD_BLOCKED_VFORK) {
-		uk_thread_wake(parent_pthread->thread);
 		parent_pthread->state = POSIX_THREAD_RUNNING;
+		uk_thread_wake(parent_pthread->thread);
 	}
 
 	/* Release pthread and terminate the underlying uk_thread
@@ -143,35 +155,94 @@ void pprocess_exit_pthread(struct posix_thread *pthread,
 		uk_sched_thread_terminate(thread);
 }
 
-void pprocess_exit(struct posix_process *pprocess,
-		   enum posix_process_state state,
-		   int exit_status)
+static struct posix_thread *
+pprocess_find_unclaimed(struct posix_process *process, struct uk_thread *keep)
+{
+	struct posix_thread *pt, *next;
+
+	uk_pprocess_foreach_pthread(process, pt, next) {
+		if (pt->thread != keep && !pt->exit_request)
+			return pt;
+	}
+	return NULL;
+}
+
+/* The cooperative scheduler completes remote exits at a scheduling point. */
+void pprocess_terminate_threads(struct posix_process *process,
+				struct uk_thread *keep,
+				enum posix_thread_state state)
+{
+	struct posix_thread *pt, *first;
+	unsigned long flags;
+	bool keep_only, pending;
+#if CONFIG_HAVE_SMP
+	struct uk_sched *owner;
+#endif
+
+	for (;;) {
+		flags = pprocess_lock_acquire();
+		pt = process->clones ? NULL :
+		     pprocess_find_unclaimed(process, keep);
+		if (!pt) {
+			first = uk_list_first_entry_or_null(&process->threads,
+							    struct posix_thread,
+							    thread_list_entry);
+			keep_only = first && first->thread == keep &&
+				    uk_list_is_singular(&process->threads);
+			pending = process->clones || process->thread_exits ||
+				  (first && !keep_only);
+			if (pending)
+				process->thread_waiters++;
+			pprocess_lock_release(flags);
+			if (!pending)
+				return;
+			uk_semaphore_down(&process->threads_drained);
+			continue;
+		}
+
+#if CONFIG_HAVE_SMP
+		owner = __atomic_load_n(&pt->thread->sched, __ATOMIC_ACQUIRE);
+
+		if (owner && owner != uk_sched_current()) {
+			pt->exit_request = state;
+			uk_sched_thread_terminate(pt->thread);
+			pprocess_lock_release(flags);
+			continue;
+		}
+#endif
+		pprocess_claim_pthread_locked(pt);
+		pprocess_lock_release(flags);
+		pprocess_exit_pthread(pt, state, 0);
+	}
+}
+
+void pprocess_finish_group_exit(struct posix_process *pprocess,
+				enum posix_process_state state,
+				int exit_status)
 {
 	struct posix_process_ppexit_event_data event_data;
 	struct posix_process *parent_process;
 	struct posix_thread *pt, *ptn;
 	__bool nowait = false;
+	unsigned long flags;
 	int ret __maybe_unused;
 
 	UK_ASSERT(state == POSIX_PROCESS_EXITED ||
 		  state == POSIX_PROCESS_KILLED);
 
 	UK_ASSERT(pprocess);
-	UK_ASSERT(pprocess->state == POSIX_PROCESS_RUNNING);
-
 	uk_pr_debug("pid %d: exit process\n", pprocess->pid);
 
 	/* May be NULL if init terminated early */
+	flags = pprocess_lock_acquire();
 	parent_process = pprocess->parent;
+	if (parent_process)
+		pprocess_get(parent_process);
+	pprocess_lock_release(flags);
 
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
-	/* As this will be signaling the parent on behalf of the current
-	 * pthread, we must do this before we terminate the pthreads, in
-	 * case we are called from _exit(), exit_group() (i.e. operate on
-	 * current).
-	 */
 	if (parent_process) {
-		ret = signal_exit(parent_process);
+		ret = signal_exit(parent_process, pprocess);
 		if (ret > 0) {
 			/* From exit(2): "If the parent has set SA_NOCLDWAIT, or
 			 * has set the SIGCHLD handler to SIG_IGN, the status is
@@ -185,13 +256,7 @@ void pprocess_exit(struct posix_process *pprocess,
 	}
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 
-	/* Terminate pthreads.
-	 *
-	 * This must happen before we unblock wait(), so that threads
-	 * have already been released when we reap the process.
-	 */
-	uk_pprocess_foreach_pthread(pprocess, pt, ptn)
-		pprocess_exit_pthread(pt, PP2PT_EXIT_STATE(state), exit_status);
+	pprocess_terminate_threads(pprocess, NULL, PP2PT_EXIT_STATE(state));
 
 	/* ---> No ops at the posix level on behalf of the current <---
 	 * ---> thread from this point                             <---
@@ -212,20 +277,54 @@ void pprocess_exit(struct posix_process *pprocess,
 	event_data.pid = pprocess->pid;
 	pprocess_raise_ppexit_event(&event_data);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	/* Do not keep the memory until the parent collects the exit status */
+	pprocess_set_vas(pprocess, NULL);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
 	uk_semaphore_up(&pprocess->exit_semaphore);
 
 	/* Unblock wait */
 	if (parent_process && !nowait) {
+		unsigned long pflags = pprocess_lock_acquire();
+		bool wake_wait = false;
+
 		uk_pprocess_foreach_pthread(parent_process, pt, ptn) {
-			if (PTHREAD_WAITING_FOR_PID(pt, uk_sys_getpid()) ||
+			if (PTHREAD_WAITING_FOR_PID(pt, pprocess->pid) ||
 			    PTHREAD_BLOCKING_ON_SIGNAL(pt)) {
-				uk_semaphore_up(&parent_process->wait_semaphore);
+				wake_wait = true;
 				break;
 			}
 		}
+		pprocess_lock_release(pflags);
+		if (wake_wait)
+			uk_semaphore_up(&parent_process->wait_semaphore);
 	} else if (nowait) { /* release now */
 		pprocess_release(pprocess);
 	}
+	if (parent_process)
+		pprocess_put(parent_process);
+}
+
+bool pprocess_try_exit(struct posix_process *pprocess,
+		       enum posix_process_state state,
+		       int exit_status)
+{
+#if !CONFIG_HAVE_SMP
+	UK_ASSERT(pprocess->state == POSIX_PROCESS_RUNNING);
+#endif
+	if (!pprocess_claim_process_exit(pprocess))
+		return false;
+
+	pprocess_finish_group_exit(pprocess, state, exit_status);
+	return true;
+}
+
+void pprocess_exit(struct posix_process *pprocess,
+		   enum posix_process_state state,
+		   int exit_status)
+{
+	(void)pprocess_try_exit(pprocess, state, exit_status);
 }
 
 /* NOTE: The man pages of _exit(2) say:
@@ -240,23 +339,32 @@ void pprocess_exit(struct posix_process *pprocess,
  */
 UK_LLSYSCALL_R_DEFINE(int, exit, int, status)
 {
+	struct posix_process *pprocess;
 	struct posix_thread *this_pthread;
 	struct uk_thread *this_thread;
+	bool became_empty = false;
 
 	this_thread = uk_thread_current();
+#if !CONFIG_HAVE_SMP
 	this_pthread = uk_thread_uktls_var(this_thread, pthread_self);
-
 	UK_ASSERT(this_pthread);
-	UK_ASSERT(this_pthread->process);
-
-	/* Last thread, exit the process */
 	if (uk_list_is_singular(&this_pthread->process->threads)) {
 		pprocess_exit(this_pthread->process, POSIX_PROCESS_EXITED,
 			      status);
 		uk_sched_thread_exit();
 	}
+#endif
 
-	pprocess_exit_pthread(this_pthread, POSIX_THREAD_EXITED, status);
+	this_pthread = pprocess_claim_pthread_exit(this_thread, &became_empty);
+	if (this_pthread) {
+		pprocess = this_pthread->process;
+		pprocess_exit_pthread(this_pthread, POSIX_THREAD_EXITED,
+				      status);
+		if (became_empty)
+			pprocess_finish_group_exit(pprocess,
+						   POSIX_PROCESS_EXITED,
+						   status);
+	}
 	uk_sched_thread_exit();
 }
 
