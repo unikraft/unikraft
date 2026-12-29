@@ -87,7 +87,8 @@ static int exec_copy_args(struct uk_binfmt_loader_args *args, char *mem,
 }
 
 /* Create the address space with everything but the program */
-static int exec_vas_create(struct uk_alloc *a, struct uk_vas **out, void **brk)
+static int exec_vas_create(struct uk_alloc *a, __sz stack_size,
+			   struct uk_vas **out, void **brk)
 {
 	struct uk_vas *vas;
 	__vaddr_t vaddr;
@@ -97,8 +98,8 @@ static int exec_vas_create(struct uk_alloc *a, struct uk_vas **out, void **brk)
 	if (unlikely(rc))
 		return rc;
 
-	vaddr = vas->range_end - STACK_SIZE;
-	rc = uk_vma_map(vas, &vaddr, STACK_SIZE, UK_PAGING_PAGE_ATTR_PROT_RW,
+	vaddr = vas->range_end - stack_size;
+	rc = uk_vma_map(vas, &vaddr, stack_size, UK_PAGING_PAGE_ATTR_PROT_RW,
 			0, "stack", &uk_vma_cow_anon_ops, NULL);
 	if (unlikely(rc))
 		goto err_put_vas;
@@ -204,12 +205,12 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 		goto err_free_args;
 	}
 
-	rc = exec_vas_create(a, &vas, &brk);
+	rc = exec_vas_create(a, process->stack_size, &vas, &brk);
 	if (unlikely(rc))
 		goto err_free_execenv;
 
 	args.alloc = uk_alloc_get_default();
-	args.stack_size = STACK_SIZE;
+	args.stack_size = process->stack_size;
 	args.ctx.sp = vas->range_end;
 	rc = exec_load(vas, &args);
 	if (unlikely(rc))

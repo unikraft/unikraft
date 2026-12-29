@@ -30,6 +30,7 @@
 
 #define EXEC_PATH		"/exec-test"
 #define EXEC_STACK_SIZE		(4 * UK_PAGING_PAGE_SIZE)
+#define EXEC_PROGRAM_STACK_SIZE	(3 * STACK_SIZE)
 #define EXEC_BIG_LEN		STACK_SIZE
 #define EXEC_MAX_LOADS		4
 #define EXEC_EXIT_STATUS	42
@@ -72,6 +73,7 @@ static struct {
 	unsigned int unloads;
 	struct uk_vas *load_vas[EXEC_MAX_LOADS];
 	bool args_match;
+	__sz load_stack_size;
 	/* Program */
 	unsigned int programs;
 	struct uk_vas *vas;
@@ -91,6 +93,10 @@ static struct {
 	pid_t tid;
 	bool parent_runs;
 	bool parent_is_seen;
+	/* Stack of the program */
+	__sz stack_len;
+	__sz stack_limit;
+	__u32 stack_word;
 	/* Break of the caller and of the program */
 	__u8 *brk;
 	bool brk_is_new;
@@ -182,6 +188,7 @@ static int exec_loader_load(struct uk_binfmt_loader_args *args)
 	/* The test checks later that nobody else keeps the address space */
 	exec_test.load_vas[exec_test.loads++] = uk_vas_get(vas);
 	exec_test.args_match = exec_args_match(args);
+	exec_test.load_stack_size = args->stack_size;
 	if (exec_test.load_rc)
 		return exec_test.load_rc;
 
@@ -379,6 +386,42 @@ UK_TESTCASE(posix_execve, program_gets_its_own_memory)
 	UK_TEST_EXPECT(exec_test.sp < UK_VAS_PROCESS_END &&
 		       exec_test.sp > UK_VAS_PROCESS_END - STACK_SIZE);
 	UK_TEST_EXPECT_ZERO(exec_test.tlsp);
+}
+
+static void exec_program_use_stack(void)
+{
+	__vaddr_t start = UK_VAS_PROCESS_END - EXEC_PROGRAM_STACK_SIZE;
+	const struct uk_vma *vma;
+
+	exec_test.stack_limit = vas_process_stack_limit();
+	vma = uk_vma_find(uk_vas_get_active(), UK_VAS_PROCESS_END - 1);
+	if (!vma)
+		return;
+	exec_test.stack_len = vma->end - vma->start;
+	if (vma->start > start)
+		return;
+	uk_store_n((__u32 *)start, 1);
+	exec_test.stack_word = uk_load_n((__u32 *)start);
+}
+
+static void exec_program_with_stack_size(void)
+{
+	uk_posix_process_set_stack_size(EXEC_PROGRAM_STACK_SIZE);
+	exec_test.rc[0] = exec_call_program();
+}
+
+UK_TESTCASE(posix_execve, program_keeps_stack_size)
+{
+	int rc;
+
+	rc = exec_process_run(exec_program_with_stack_size,
+			      exec_program_use_stack);
+	UK_TEST_EXPECT_SNUM_EQ(rc, EXEC_EXIT_STATUS);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.load_stack_size,
+			       EXEC_PROGRAM_STACK_SIZE);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.stack_len, EXEC_PROGRAM_STACK_SIZE);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.stack_limit, EXEC_PROGRAM_STACK_SIZE);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.stack_word, 1);
 }
 
 /* Every one of these calls has to leave the caller as it was */

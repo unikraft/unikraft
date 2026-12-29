@@ -151,13 +151,13 @@ static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 	 * corrupting it or wasting space. Use the threads's
 	 * stack allocator for the new stack.
 	 */
-	stack_new = uk_malloc(this_thread->_mem.stack_a, STACK_SIZE);
+	stack_new = uk_malloc(this_thread->_mem.stack_a, process->stack_size);
 	if (unlikely(!stack_new)) {
 		uk_pr_err("Could not allocate stack\n");
 		return -ENOMEM;
 	}
 
-	loader_args.stack_size = STACK_SIZE;
+	loader_args.stack_size = process->stack_size;
 	loader_args.ctx.sp = ukarch_gen_sp((__uptr)stack_new,
 					   loader_args.stack_size);
 
@@ -216,8 +216,7 @@ static int pprocess_exec(struct ukarch_execenv *execenv, const char *pathname,
 	 * a context-switch trampoline that we execute on the new stack.
 	 */
 	stack_old = this_thread->_mem.stack;
-	uk_pr_debug("%s: Old stack at %p - %p\n", loader_args.progname,
-		    stack_old, (void *)((uintptr_t)stack_old + STACK_SIZE));
+	uk_pr_debug("%s: Old stack at %p\n", loader_args.progname, stack_old);
 
 	this_thread->_mem.stack = stack_new;
 	this_thread->ctx = loader_args.ctx;
