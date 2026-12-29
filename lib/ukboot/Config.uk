@@ -224,9 +224,9 @@ menuconfig LIBUKBOOT_GRACEFUL_SHUTDOWN
 	depends on LIBUKBOOT_INIT
 	select LIBPOSIX_POLL
 	help
-		Signal the application on system shutdown to give it
-		a chance to terminate gracefully. If timeout is reached,
-		all processes are killed forecefully.
+		Signal all application processes on system shutdown to
+		give them a chance to terminate gracefully. If timeout is
+		reached, all processes are killed forcefully.
 
 if LIBUKBOOT_GRACEFUL_SHUTDOWN
 config LIBUKBOOT_GRACEFUL_SHUTDOWN_SIGNAL

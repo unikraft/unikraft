@@ -100,7 +100,8 @@ static void graceful_shutdown(int sigfd)
 
 	uk_pr_debug("Signalling children\n");
 
-	kill(0, GRACEFUL_SHUTDOWN_SIGNAL);
+	/* Notify all application processes, including other sessions. */
+	kill(-1, GRACEFUL_SHUTDOWN_SIGNAL);
 
 	/* Make signalfd non-blocking */
 	ret = fcntl(sigfd, F_SETFL, fcntl(sigfd, F_GETFL) | O_NONBLOCK);
