@@ -93,6 +93,7 @@ config LIBPOSIX_PROCESS_EXECVE_VAS
 	bool "Run new programs in an address space of their own"
 	depends on LIBPOSIX_PROCESS_FORK
 	default y
+	select LIBUKNOFAULT
 	imply LIBPOSIX_FDIO_VMA_FILE_COW
 	help
 		Let execve() create a new address space for the program instead

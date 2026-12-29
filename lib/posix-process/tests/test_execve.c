@@ -64,7 +64,7 @@ static struct {
 	int event_rc;
 	/* Caller */
 	struct uk_vas *caller_vas;
-	int rc[5];
+	int rc[8];
 	__u32 word;
 	bool vas_is_kept;
 	/* Loader */
@@ -428,6 +428,68 @@ UK_TESTCASE(posix_execve, failure_returns_to_the_caller)
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.unloads, 1);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.programs, 1);
 	UK_TEST_EXPECT_SNUM_EQ(exec_test.rc[4], 0);
+}
+
+static void exec_program_bad_pointers(void)
+{
+	char *const *argv = exec_mem->argv;
+	char *const *envp = exec_mem->envp;
+	char *const end = (char *)exec_mem + EXEC_MEM_LEN - UK_PAGING_PAGE_SIZE;
+	char *const last = end - sizeof("argument");
+	char **const list = (char **)end - 1;
+	int *rc = exec_test.rc;
+
+	/* Only the unused end of the big argument is in the last page */
+	if (uk_vma_unmap(uk_vas_get_active(), (__vaddr_t)end,
+			 UK_PAGING_PAGE_SIZE, 0))
+		return;
+
+	*rc++ = exec_call(NULL, argv, envp);
+	*rc++ = exec_call(end, argv, envp);
+	*rc++ = exec_call(exec_mem->path, (char *const *)end, envp);
+	*rc++ = exec_call(exec_mem->path, argv, (char *const *)end);
+
+	/* A list without an end */
+	*list = exec_mem->arg;
+	*rc++ = exec_call(exec_mem->path, list, envp);
+
+	/* A string without an end */
+	memset(last, 'a', end - last);
+	exec_mem->argv[1] = last;
+	*rc++ = exec_call_program();
+	exec_mem->argv[1] = exec_mem->arg;
+
+	exec_mem->envp[0] = end;
+	*rc++ = exec_call_program();
+	exec_mem->envp[0] = exec_mem->env;
+
+	exec_test.word = uk_load_n(&exec_mem->word);
+	exec_test.vas_is_kept =
+		uk_pprocess_current()->vas == exec_test.caller_vas &&
+		uk_thread_current()->vas == exec_test.caller_vas &&
+		uk_vas_get_active() == exec_test.caller_vas;
+
+	/* The last byte of the memory can be used */
+	memcpy(last, "argument", sizeof("argument"));
+	exec_mem->argv[1] = last;
+	*rc = exec_call_program();
+}
+
+UK_TESTCASE(posix_execve, invalid_pointers_are_refused)
+{
+	int rc;
+
+	rc = exec_process_run(exec_program_bad_pointers, NULL);
+	UK_TEST_EXPECT_SNUM_EQ(rc, EXEC_EXIT_STATUS);
+	for (__sz i = 0; i < ARRAY_SIZE(exec_test.rc) - 1; i++)
+		UK_TEST_EXPECT_SNUM_EQ(exec_test.rc[i], -EFAULT);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.word, 1);
+	UK_TEST_EXPECT(exec_test.vas_is_kept);
+
+	/* Only the last call gets to the loader */
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.loads, 1);
+	UK_TEST_EXPECT_SNUM_EQ(exec_test.programs, 1);
+	UK_TEST_EXPECT(exec_test.args_match);
 }
 
 static void exec_wait(void)

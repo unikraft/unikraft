@@ -9,10 +9,10 @@
 
 #include <uk/alloc.h>
 #include <uk/arch/ctx.h>
-#include <uk/atomic.h>
 #include <uk/binfmt.h>
 #include <uk/essentials.h>
 #include <uk/lcpu.h>
+#include <uk/nofault.h>
 #include <uk/plat/config.h>
 #include <uk/print.h>
 #include <uk/process.h>
@@ -24,6 +24,9 @@
 /* Linux also limits the arguments to a part of the stack */
 #define EXEC_ARGS_LEN	(STACK_SIZE / 2)
 
+/* Strings are copied in pieces of this size to find their end */
+#define EXEC_COPY_LEN	64UL
+
 static int exec_copy_list(char **pos, char *end, char *const *list,
 			  const char ***out)
 {
@@ -34,7 +37,9 @@ static int exec_copy_list(char **pos, char *end, char *const *list,
 	do {
 		if (unlikely((char *)&copy[n + 1] > end))
 			return -E2BIG;
-		copy[n] = list ? uk_load_n(&list[n]) : NULL;
+		copy[n] = NULL;
+		if (list && unlikely(!uk_nofault_try_read(copy[n], &list[n])))
+			return -EFAULT;
 	} while (copy[n++]);
 
 	*pos = (char *)&copy[n];
@@ -44,22 +49,32 @@ static int exec_copy_list(char **pos, char *end, char *const *list,
 
 static int exec_copy_string(char **pos, char *end, const char **str)
 {
-	const __sz left = end - *pos;
-	__sz len;
+	const char *src = *str;
+	char *dst = *pos;
+	__sz len, copied;
+	char *nul;
 
-	len = strnlen(*str, left);
-	if (unlikely(len == left))
-		return -E2BIG;
-
-	memcpy(*pos, *str, len);
-	(*pos)[len] = '\0';
-	*str = *pos;
-	*pos += len + 1;
-	return 0;
+	while (dst < end) {
+		/* The page after the end of the string may not be accessible */
+		len = UK_PAGING_PAGE_SIZE - (__uptr)src % UK_PAGING_PAGE_SIZE;
+		len = MIN(len, MIN(EXEC_COPY_LEN, (__sz)(end - dst)));
+		copied = uk_nofault_memcpy(dst, src, len, 0);
+		nul = memchr(dst, '\0', copied);
+		if (nul) {
+			*str = *pos;
+			*pos = nul + 1;
+			return 0;
+		}
+		if (unlikely(copied != len))
+			return -EFAULT;
+		src += len;
+		dst += len;
+	}
+	return -E2BIG;
 }
 
 /* The arguments are in the memory of the caller, which the loader and the new
- * program do not see.
+ * program do not see. The pointers come from the program and may be invalid.
  */
 static int exec_copy_args(struct uk_binfmt_loader_args *args, char *mem,
 			  const char *pathname, char *const *argv,
@@ -187,7 +202,6 @@ int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
 	int rc;
 
 	UK_ASSERT(execenv);
-	UK_ASSERT(pathname);
 	UK_ASSERT(pthread);
 	process = pthread->process;
 
