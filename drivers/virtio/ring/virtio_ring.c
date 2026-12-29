@@ -68,6 +68,10 @@ struct virtqueue_vring {
 	struct vring vring;
 	/* Reference to the vring */
 	void   *vring_mem;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vring_vas;
+	__paddr_t vring_paddr;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	/* Keep track of available descriptors */
 	__u16 desc_avail;
 	/* Index of the next available slot */
@@ -318,7 +322,11 @@ __paddr_t virtqueue_physaddr(struct virtqueue *vq)
 	UK_ASSERT(vq);
 
 	vrq = to_virtqueue_vring(vq);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	return vrq->vring_paddr;
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 	return uk_paging_virt_to_phys((__vaddr_t)vrq->vring_mem);
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 }
 
 __paddr_t virtqueue_get_avail_addr(struct virtqueue *vq)
@@ -445,7 +453,64 @@ static void virtqueue_vring_init(struct virtqueue_vring *vrq, __u16 nr_desc,
 	vrq->vring.desc[nr_desc - 1].next = VIRTQUEUE_MAX_SIZE;
 }
 
-#if CONFIG_LIBUKVMEM
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+static void *virtqueue_vring_alloc_kernel(struct virtqueue_vring *vrq,
+					  __sz size)
+{
+	struct uk_vas *vas = uk_vas_get_kernel();
+	__paddr_t paddr = UK_PAGING_PADDR_ANY;
+	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
+	struct uk_falloc *fa;
+	unsigned long pages;
+	int rc;
+
+	/* The creator need not be running in the IRQ handler's VAS. */
+	if (unlikely(!vas))
+		return NULL;
+	fa = vas->pt->fa;
+	size = UK_PAGING_PAGE_ALIGN_UP(size);
+	pages = size >> UK_PAGING_PAGE_SHIFT;
+	rc = fa->falloc(fa, &paddr, pages, 0);
+	if (unlikely(rc))
+		return NULL;
+	rc = uk_vma_map_dma(vas, &vaddr, size,
+			    UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
+			    "virtqueue", paddr);
+	if (unlikely(rc)) {
+		fa->ffree(fa, paddr, pages);
+		return NULL;
+	}
+	if (unlikely(vaddr >= UK_VAS_KERNEL_END ||
+		     size > UK_VAS_KERNEL_END - vaddr)) {
+		rc = uk_vma_unmap(vas, vaddr, size, 0);
+		if (!rc)
+			fa->ffree(fa, paddr, pages);
+		else
+			uk_pr_err("Failed to roll back virtio ring: %d\n", rc);
+		return NULL;
+	}
+	vrq->vring_vas = vas;
+	vrq->vring_paddr = paddr;
+	return (void *)vaddr;
+}
+
+static void virtqueue_vring_free_kernel(struct virtqueue_vring *vrq, __sz size)
+{
+	struct uk_vas *vas = vrq->vring_vas;
+	struct uk_falloc *fa = vas->pt->fa;
+	int rc;
+
+	size = UK_PAGING_PAGE_ALIGN_UP(size);
+	rc = uk_vma_unmap(vas, (__vaddr_t)vrq->vring_mem, size, 0);
+	if (unlikely(rc < 0)) {
+		uk_pr_err("Failed to unmap virtio ring %p: %d\n",
+			  vrq->vring_mem, rc);
+		return;
+	}
+	/* DMA mappings do not own their frames. */
+	fa->ffree(fa, vrq->vring_paddr, size >> UK_PAGING_PAGE_SHIFT);
+}
+#elif CONFIG_LIBUKVMEM
 /* The heap is paged in on demand, so take contiguous frames and map them */
 static void *virtqueue_vring_alloc(struct uk_alloc *a __unused, __sz size)
 {
@@ -547,7 +612,11 @@ struct virtqueue *virtqueue_create(__u16 queue_id, __u16 nr_descs, __u16 align,
 	}
 
 	ring_size = vring_size(nr_descs, align);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	vrq->vring_mem = virtqueue_vring_alloc_kernel(vrq, ring_size);
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 	vrq->vring_mem = virtqueue_vring_alloc(a, ring_size);
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 	if (unlikely(!vrq->vring_mem)) {
 		rc = -ENOMEM;
 		goto err_freevq;
@@ -581,8 +650,12 @@ void virtqueue_destroy(__u16 align, struct virtqueue *vq, struct uk_alloc *a)
 
 	vrq = to_virtqueue_vring(vq);
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	virtqueue_vring_free_kernel(vrq, vring_size(vrq->vring.num, align));
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 	virtqueue_vring_free(a, vrq->vring_mem,
 			     vring_size(vrq->vring.num, align));
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
 
 	/* Free the virtqueue metadata */
 	uk_free(a, vrq);

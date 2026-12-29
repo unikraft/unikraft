@@ -36,6 +36,7 @@ A summary of the syscalls provided by libposix-process and their behavior on eac
 | *getppid()*                | Yes (stubbed)     | Yes                              | Yes          |
 | *clone()*                  | No (`ENOSYS`)     | Yes (`ENOTSUP` on `CLONE_VFORK`) | Yes          |
 | *vfork()*                  | No (`ENOSYS`)     | No (`ENOSYS`)                    | Yes          |
+| *fork()*                   | No (`ENOSYS`)     | No (`ENOSYS`)                    | Conditional [^3] |
 | *execve()*                 | No (`ENOSYS`)     | Conditional [^2]                 | Yes          |
 | *_exit()* / *exit_group()* | Conditional [^1]  | Yes                              | Yes          |
 | *wait4()* / *waitid()*     | No (`ECHILD`)     | No (`ECHILD`)                    | Yes          |
@@ -51,6 +52,8 @@ Since these syscalls never return, and thus cannot signal failure to their calle
 Because `execve()` is passed a filesystem path, `CONFIG_LIBPOSIX_PROCESS_EXECVE` depends on VFS.
 To avoid unnecessary bloat on appliations that may not use `execve()`, `CONFIG_LIBPOSIX_PROCESS_EXECVE` is provided as an optional selection in multithreaded configurations.
 
+[^3]: See [fork()](#fork).
+
 ## Requirements of execve()
 
 As stated earlier `execve()` depends on VFS.
@@ -58,9 +61,15 @@ Loading and execution is handled by [libukbinfmt](https://github.com/unikraft/un
 The binfmt handler for ELF is provided by [app-elfloader](https://github.com/unikraft/app-elfloader).
 Additionally, since Unikraft executes on a single address space, it is required that executables passed to `execve()` must be compiled as PIE.
 
+With `CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS`, `execve()` loads the program into a new address space with its own stack and program break.
+Such a program can call [fork()](#fork), and its memory is released when it ends.
+The option is enabled by default if `CONFIG_LIBPOSIX_PROCESS_FORK` is selected.
+The binfmt handler must map the program into the active address space.
+Executables must be compiled as PIE here as well, because the usual fixed addresses belong to the kernel.
+
 ## Notes on multiprocess
 
-Being a single-address-space operating system, instead of the traditional `fork()` that creates a new address space for the child, Unikraft implements multiprocess with `vfork()` only.
+Being a single-address-space operating system, instead of the traditional `fork()` that creates a new address space for the child, Unikraft implements multiprocess with `vfork()`.
 That includes the `vfork(2)` syscall, the equivalent of calling `clone()` with flags set to `CLONE_VM | CLONE_VFORK | SIGCHLD`.
 When calling `vfork()`, the child shares the same address space as the parent, and the parent's execution is suspended until the child either calls `execve()`, or terminates by calling `_exit()` / receiving a terminating signal.
 This introduces limitations on what the child can do until it calls `execve()` (or terminates), as it must ensure that it doesn't leave the parent's memory in an incosistent state.
@@ -70,6 +79,23 @@ Fortunately it is common that appliations spawn new processes by calling `fork()
 
 > [!TIP]
 > Applications can use the `posix_spawn()` libc function that spawns a process using `vfork()` in a safe way.
+
+### fork()
+
+`CONFIG_LIBPOSIX_PROCESS_FORK` additionally provides `fork()`, and `clone()` without `CLONE_VM`.
+It requires `CONFIG_LIBUKVMEM_ANON_COW`.
+The child gets a copy of the parent's memory at the same addresses.
+Private anonymous memory is copied on the first write, and shared mappings stay shared.
+
+Kernel memory is not copied.
+Therefore the calling process must run in its own address space, and its stack, TLS and heap must be located there.
+Otherwise the calls fail with `ENOTSUP`.
+This applies in particular to an application that is linked into the kernel image.
+
+With `CONFIG_LIBVFSCORE`, all processes share one table of open files.
+`fork()` fails with `ENOTSUP` there, and `clone()` without `CLONE_VM` requires `CLONE_FILES` and `CLONE_FS`.
+
+### Init process
 
 Another important aspect of multiprocess systems is the existence of an init process.
 Unikraft implements `/sbin/init`-like logic as part of [libukboot](https://github.com/unikraft/unikraft/tree/staging/lib/ukboot), and is enabled by selecting `CONFIG_LIBUKBOOT_INIT`.

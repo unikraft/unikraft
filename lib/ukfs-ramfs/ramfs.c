@@ -598,6 +598,9 @@ ssize_t ramfs_live_write(struct ramfs_node *n, const struct iovec *iov,
 	written = ramfs_file_data_write(&n->file_data, iov, iovcnt, off, rem);
 	if (unlikely(!written))
 		return -ENOSPC;
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+	ramfs_file_data_clear(&n->file_data, n->statx.stx_size, off);
+#endif
 	/* Increase file size if needed */
 	if (off + written > n->statx.stx_size)
 		n->statx.stx_size = off + written;
@@ -620,6 +623,23 @@ ssize_t ramfs_live_mem(struct ramfs_node *n, enum uk_file_mem_op op,
 	if (unlikely(r))
 		return r;
 
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	if (op == UKFILE_MEM_PIN || op == UKFILE_MEM_UNPIN) {
+		UK_ASSERT(UK_PAGING_PAGE_ALIGNED(off));
+		UK_ASSERT(UK_PAGING_PAGE_ALIGNED(len));
+	}
+	if (op == UKFILE_MEM_PIN && len) {
+#if CONFIG_LIBUKPOD_DEFAULT_EAGER
+		if (!n->statx.stx_size ||
+		    uk_sparsebuf_pgoff(off + len - 1) >
+		    uk_sparsebuf_pgoff(n->statx.stx_size - 1))
+			return -ENXIO;
+#else
+		return -ENODEV;
+#endif
+	}
+#endif
+
 	/* Validate args */
 	switch (op) {
 	case UKFILE_MEM_RETRIEVE:
@@ -628,12 +648,20 @@ ssize_t ramfs_live_mem(struct ramfs_node *n, enum uk_file_mem_op op,
 			return 0;
 		__fallthrough;
 	case UKFILE_MEM_ACQUIRE:
-	case UKFILE_MEM_RELEASE:
 	case UKFILE_MEM_BUFCOUNT:
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_PIN:
+#endif
 		if (unlikely(off >= n->statx.stx_size))
 			return 0;
 		if (off + len > n->statx.stx_size)
 			len = n->statx.stx_size - off;
+		break;
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_UNPIN:
+#endif
+	case UKFILE_MEM_RELEASE:
+		/* The file may have shrunk since the range was acquired */
 		break;
 	case UKFILE_MEM_GIFT:
 		if (unlikely(ISROFS(mntflags)))
@@ -664,13 +692,29 @@ ssize_t ramfs_live_mem(struct ramfs_node *n, enum uk_file_mem_op op,
 		return ramfs_file_range_bufcount(&n->file_data, off, len);
 	case UKFILE_MEM_ACQUIRE:
 		return ramfs_file_range_acquire(&n->file_data, off, len);
+#if CONFIG_LIBUKFILE_PINNED_MMAP
+	case UKFILE_MEM_PIN:
+#if CONFIG_LIBUKPOD_DEFAULT_EAGER
+		return ramfs_file_range_pin(&n->file_data, off, len);
+#else
+		return -ENODEV;
+#endif
+	case UKFILE_MEM_UNPIN:
+#if CONFIG_LIBUKPOD_DEFAULT_EAGER
+		ramfs_file_range_unpin(&n->file_data, off, len,
+				       n->statx.stx_size);
+		return 0;
+#else
+		return -ENODEV;
+#endif
+#endif
+	case UKFILE_MEM_RELEASE:
+		ramfs_file_range_release(&n->file_data, off, len);
+		return 0;
 	case UKFILE_MEM_RETRIEVE:
 	case UKFILE_MEM_BORROW:
 		return ramfs_file_range_get(&n->file_data, off, len,
 					    iov, iovcnt);
-	case UKFILE_MEM_RELEASE:
-		ramfs_file_range_release(&n->file_data, off, len);
-		return 0;
 	case UKFILE_MEM_GIFT:
 		r = ramfs_file_range_gift(&n->file_data,
 					  off / UK_PAGING_PAGE_SIZE,
@@ -756,6 +800,10 @@ int ramfs_node_trunc(struct ramfs_node *n, off_t newsz, unsigned long mntflags)
 
 	if ((size_t)newsz < n->statx.stx_size)
 		r = ramfs_file_data_trunc(&n->file_data, newsz);
+#if CONFIG_LIBUKFILE_PINNED_MMAP && CONFIG_LIBUKPOD_DEFAULT_EAGER
+	else
+		ramfs_file_data_clear(&n->file_data, n->statx.stx_size, newsz);
+#endif
 	if (!r) {
 		n->statx.stx_size = newsz;
 		ramfs_node_touch(n, RAMFS_TOUCH_MODIFY, mntflags);
