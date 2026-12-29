@@ -41,17 +41,10 @@
 #define IS_VALID(_signum)						\
 	((_signum) > 0 && (_signum) <= SIGRTMAX)
 
-/* Check whether signal number is pending in sigqueue */
+/* Test a pending bit published by the signal queue lock holder. */
 #define IS_PENDING(_sigqueue, _signum)					\
-	uk_sigismember(&(_sigqueue).pending, (_signum))
-
-/* Set signal number in sigqueue */
-#define SET_PENDING(_sigqueue, _signum)					\
-	uk_sigaddset(&(_sigqueue).pending, (_signum))
-
-/* Clear a signal from a sigqueue */
-#define RESET_PENDING(_sigqueue, _signum)				\
-	uk_sigdelset(&(_sigqueue).pending, (_signum))
+	(__atomic_load_n(&(_sigqueue).pending, __ATOMIC_ACQUIRE) &	\
+	 (1UL << ((_signum) - 1)))
 
 /* Check if posix thread masks signal number */
 #define IS_MASKED(_t, _signum)						\
@@ -69,14 +62,6 @@
 	((KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_IGN) ||	\
 	 (KERN_SIGACTION(_pproc, _signum)->ks_handler == SIG_DFL &&	\
 	  UK_BIT(_signum) & SIGACT_IGN_MASK))
-
-/* Allocate and return `struct uk_signal` or NULL */
-#define uk_signal_alloc(_alloc)						\
-	uk_zalloc(_alloc, sizeof(struct uk_signal))
-
-/* Free a previously allocated `struct uk_signal` */
-#define uk_signal_free(_alloc, _sig)					\
-	uk_free(_alloc, _sig)
 
 /* Helper to get pointer to kern_sigaction from process,
  * for a given signal
@@ -126,7 +111,23 @@ struct uk_sigaction {
 struct uk_signal {
 	siginfo_t siginfo;
 	struct uk_list_head list_head;
+	struct uk_alloc *alloc;
 };
+
+static inline struct uk_signal *uk_signal_alloc(struct uk_alloc *alloc)
+{
+	struct uk_signal *sig = uk_zalloc(alloc, sizeof(*sig));
+
+	if (sig)
+		sig->alloc = alloc;
+	return sig;
+}
+
+static inline void uk_signal_free(struct uk_signal *sig)
+{
+	if (sig)
+		uk_free(sig->alloc, sig);
+}
 
 /* Descriptor of a signal queue.
  *
@@ -170,7 +171,6 @@ struct uk_signal_queue {
 struct uk_signal_pdesc {
 	__sz queued_count;
 	__sz queued_max;
-	stack_t altstack;
 	struct uk_signal_queue sigqueue;
 	/* We use dynamically allocated memory for sigaction as passing
 	 * CLONE_SIGHAND to clone() requires that the parent and the child
@@ -196,14 +196,46 @@ struct uk_signal_pdesc {
  * process, signals can target individual
  * threads. For details on signal queues see
  * the description of `struct uk_signal_queue`.
+ *
+ * rt_sigsuspend() replaces the mask until the
+ * signal is delivered. `saved_mask` is the mask
+ * to restore if `restore_mask` is set.
  */
 struct uk_signal_tdesc {
+	stack_t altstack;
 	uk_sigset_t mask;
+	uk_sigset_t saved_mask;
+	bool restore_mask;
 	uk_sigset_t sigwait_set;
 	struct uk_signal_queue sigqueue;
 	struct uk_semaphore deliver_semaphore;
-	struct uk_semaphore pending_semaphore;
 };
+
+static inline void pprocess_signal_altstack_reset(struct uk_signal_tdesc *td)
+{
+	td->altstack = (stack_t){ .ss_flags = SS_DISABLE };
+}
+
+static inline unsigned int
+pprocess_signal_altstack_flags(const stack_t *stack, __uptr sp)
+{
+	__uptr base = (__uptr)stack->ss_sp;
+
+	if (stack->ss_flags)
+		return stack->ss_flags;
+	if (sp > base && sp - base <= stack->ss_size)
+		return SS_ONSTACK;
+	return 0;
+}
+
+static inline bool
+pprocess_signal_switch_altstack(const stack_t *stack, __uptr sp,
+				unsigned long flags)
+{
+	unsigned int state = pprocess_signal_altstack_flags(stack, sp);
+
+	return (flags & SA_ONSTACK) && !(state & (SS_DISABLE | SS_ONSTACK));
+}
 
 /* System error descriptor passed to handler */
 struct sys_error_desc {
@@ -267,6 +299,44 @@ static inline void pprocess_signal_sigaction_release(struct uk_sigaction *sa)
 /* Clears the fields of an instance of struct uk_sigaction */
 void pprocess_signal_sigaction_clear(struct kern_sigaction *ks);
 
+/* Read the disposition of a signal and, if act is set, replace it */
+void pprocess_signal_action_set(struct posix_process *proc, int signum,
+				const struct kern_sigaction *act,
+				struct kern_sigaction *oldact);
+
+/* Read the disposition of a signal that is about to be delivered. With
+ * SA_RESETHAND, the default is restored at once, so that the handler can
+ * install another one.
+ */
+void pprocess_signal_action_take(struct posix_process *proc, int signum,
+				 struct kern_sigaction *act);
+
+/* Wait for a signal that is delivered to the thread, the current one, when it
+ * returns from its system call.
+ */
+void pprocess_signal_wait(struct posix_thread *thread);
+
+/* Wait for a signal of the set until the monotonic clock has reached the
+ * deadline, or without a limit with __NSEC_MAX. Returns zero and the signal,
+ * which the caller frees, -EAGAIN at the deadline, or -EINTR if a signal
+ * outside of the set is delivered to the thread, the current one, when it
+ * returns from its system call.
+ */
+int pprocess_signal_wait_set(struct posix_thread *thread,
+			     const uk_sigset_t *set, __nsec deadline,
+			     struct uk_signal **sig);
+
+/* End the wait of a thread that exits. The caller holds pprocess_lock. */
+void pprocess_signal_end_wait_locked(struct posix_thread *thread);
+
+/* Check if the thread, the current one, has to take a signal. If not, its next
+ * system call is not interrupted, unless the thread exits.
+ */
+bool pprocess_signal_is_pending(struct posix_thread *thread);
+
+/* Restore the mask that rt_sigsuspend() has replaced */
+void pprocess_signal_restore_mask(struct posix_thread *thread);
+
 /* Clear pending signal(s) from process. If the signum corresponds to
  * an std-signal, it clears that an signal from pending. Otherwise,
  * if signum corresponding an rt-signal it clears all instances from
@@ -274,18 +344,32 @@ void pprocess_signal_sigaction_clear(struct kern_sigaction *ks);
  */
 void pprocess_signal_clear_pending(struct posix_process *proc, int signum);
 
-/* Get next pending signal of a given thread */
-struct uk_signal *pprocess_signal_next_pending_t(struct posix_thread *pthread);
-
 /* Signal a process (abstraction for kill / sigqueueinfo) */
 int pprocess_signal_process_do(pid_t pid, int signum, siginfo_t *siginfo);
 
+/* Signal a process group, or the group of the caller if pgid is zero. With
+ * pgid -1, signal all processes except for init and the caller.
+ */
+int pprocess_signal_group_do(pid_t pgid, int signum, siginfo_t *siginfo);
+
 /* Signal a thread (abstraction for kill / sigqueueinfo) */
-int pprocess_signal_thread_do(int tid, int signum, siginfo_t *siginfo);
+int pprocess_signal_thread_do(pid_t tgid, pid_t tid, int signum,
+			      siginfo_t *siginfo);
 
 /* Signal a process */
 int pprocess_signal_send(struct posix_process *proc, int signum,
 			 siginfo_t *siginfo);
+
+/* Queue a prepared signal at a process or, if set, at one of its threads.
+ * The caller holds pprocess_lock and passes the result, once the lock is
+ * released, to pprocess_signal_send_finish(). Together both calls consume
+ * the signal.
+ */
+int pprocess_signal_send_locked(struct posix_process *proc,
+				struct posix_thread *thread,
+				struct uk_signal *sig);
+int pprocess_signal_send_finish(struct posix_process *proc,
+				struct uk_signal *sig, int signum, int rc);
 
 /* Jump to signal handler
  *
@@ -329,14 +413,6 @@ void pprocess_signal_file_add(struct posix_process *pproc,
 	uk_signal_files_ctx_add(&pproc->signal->sigfiles_ctx, sigf);
 }
 
-/* Remove a signal file from a process */
-static inline
-void pprocess_signal_file_del(struct posix_process *pproc,
-			      struct uk_signal_file *sigf)
-{
-	uk_signal_files_ctx_del(&pproc->signal->sigfiles_ctx, sigf);
-}
-
 /* Notify the signal files of a process */
 static inline
 void pprocess_signal_files_notify(struct posix_process *pproc, int signum)
@@ -344,19 +420,6 @@ void pprocess_signal_files_notify(struct posix_process *pproc, int signum)
 	uk_signal_files_ctx_notify(&pproc->signal->sigfiles_ctx, signum);
 }
 
-/* Notify the signal files of a thread */
-static inline
-void pthread_signal_files_notify(struct posix_process *pproc,
-				 struct posix_thread *pthread __unused,
-				 int signum)
-{
-	/*
-	 * TODO: Set file event for one specific thread only.
-	 * We do it like this for now because we don't have individual
-	 * thread notification yet
-	 */
-	uk_signal_files_ctx_notify(&pproc->signal->sigfiles_ctx, signum);
-}
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNALFD */
 
 /*

@@ -12,14 +12,21 @@
 #include <uk/config.h>
 
 #if CONFIG_LIBPOSIX_PROCESS_MULTITHREADING
+#include <stdbool.h>
 #include <linux/sched.h>
 #include <uk/arch/ctx.h>
+#include <uk/plat/spinlock.h>
 #include <uk/process.h>
+#include <uk/refcount.h>
 #include <uk/semaphore.h>
 #include <uk/thread.h>
+#include <uk/wait.h>
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 #include <uk/mutex.h>
 #endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
+#if CONFIG_LIBUKVMEM
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM */
 #endif /* CONFIG_LIBPOSIX_PROCESS_MULTITHREADING */
 
 extern struct uk_thread *pprocess_thread_main;
@@ -57,21 +64,47 @@ enum posix_process_state {
 	POSIX_PROCESS_KILLED,         /* terminated by signal */
 };
 
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+/* Protected by pprocess_lock. */
+struct posix_itimer {
+	__nsec deadline;
+	__nsec interval;
+	__nsec retry;
+	bool active;
+	bool pending;
+};
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
+
 struct posix_process {
 	pid_t pid;
+	pid_t pgid; /* process group */
+	pid_t sid;  /* session */
 	struct posix_process *parent;
 	struct uk_list_head children; /* child processes */
 	struct uk_list_head child_list_entry;
 	struct uk_list_head threads;
 	struct uk_alloc *_a;
+	__atomic refs;
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_pdesc *signal;
+	__u64 group_signal_seq; /* Protected by pprocess_lock. */
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
-	struct uk_semaphore wait_semaphore;
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+	struct posix_itimer real_timer;
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
 	struct uk_semaphore exit_semaphore;
+	struct uk_waitq threads_drained;
+	unsigned int drain_events; /* Written under pprocess_lock. */
+	unsigned int thread_exits;
+	unsigned int clones;
 	enum posix_process_state state;
+	bool exiting;
+	bool execed; /* runs another program than the one it was cloned with */
 	__u64 exit_signal;
 	int exit_status;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas; /* own reference, NULL for the kernel VAS */
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 #if CONFIG_LIBPOSIX_PROCESS_BRK
 	struct {
 		struct uk_mutex mtx;
@@ -94,20 +127,39 @@ struct posix_thread {
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 	struct uk_signal_tdesc *signal;
 #endif /* CONFIG_LIBPOSIX_PROCESS_SIGNAL */
+	/* Child to wait for or -1 for any. If zero, a child in the group */
 	pid_t wait_pid;
+	pid_t wait_pgid;
+	enum posix_thread_state exit_request; /* 0 if not asked to exit */
+	bool vfork;
+	bool clone_aborted;
 
 	/* TODO: Mutex */
 };
 
 extern struct posix_process *pid_process[TIDMAP_SIZE];
+extern __spinlock pprocess_lock;
+
+static inline unsigned long pprocess_lock_acquire(void)
+{
+	unsigned long flags;
+
+	ukplat_spin_lock_irqsave(&pprocess_lock, flags);
+	return flags;
+}
+
+static inline void pprocess_lock_release(unsigned long flags)
+{
+	ukplat_spin_unlock_irqrestore(&pprocess_lock, flags);
+}
 
 extern __uk_tls struct posix_thread *pthread_self;
 
 #define uk_pprocess_foreach(_p)						\
 	for (int _j = 1, _i = 0; _i != ARRAY_SIZE(pid_process);		\
-		_j = !_j, _i++)						\
-			for ((_p) = pid_process[_i]; _j; _j = !_j)	\
-				if ((_p))
+	     _j = !_j, _i++)						\
+		for ((_p) = pid2pprocess(_i); _j; _j = !_j)		\
+			if ((_p))
 
 #define uk_pprocess_foreach_pthread(_proc, _pthread, _pthreadn)		\
 	uk_list_for_each_entry_safe((_pthread), (_pthreadn),		\
@@ -123,12 +175,95 @@ extern __uk_tls struct posix_thread *pthread_self;
 #define uk_pprocess_current()						\
 	uk_pthread_current()->process
 
+static inline void pprocess_get(struct posix_process *process)
+{
+	uk_refcount_acquire(&process->refs);
+}
+
+/* Keep the number of a process group, a session or the owner of a file from
+ * being used for a new thread or process. The caller holds pprocess_lock.
+ */
+void pprocess_id_get_locked(pid_t id);
+void pprocess_id_put_locked(pid_t id);
+
+/* Find a member of the process group. The caller holds pprocess_lock. */
+struct posix_process *pprocess_group_member_locked(pid_t pgid);
+
+/* Let a new process join the group and session of its parent, or start both if
+ * it has no parent, and leave them again. The caller holds pprocess_lock.
+ */
+void pprocess_groups_join_locked(struct posix_process *process);
+void pprocess_groups_leave_locked(struct posix_process *process);
+
+/* Wake up the threads of the parent that wait for this child. The caller holds
+ * pprocess_lock.
+ */
+void pprocess_wake_waiters_locked(struct posix_process *child);
+
+#if CONFIG_LIBPOSIX_PROCESS_ITIMER
+/* Arms a periodic timer again after its signal left the queue. */
+void pprocess_itimer_dequeued_locked(struct posix_process *process);
+#endif /* CONFIG_LIBPOSIX_PROCESS_ITIMER */
+
+void pprocess_put(struct posix_process *process);
 struct posix_process *pid2pprocess(pid_t pid);
 struct uk_thread *tid2ukthread(pid_t tid);
 struct posix_thread *tid2pthread(pid_t tid);
 struct posix_process *tid2pprocess(pid_t tid);
 pid_t ukthread2tid(struct uk_thread *thread);
 pid_t ukthread2pid(struct uk_thread *thread);
+
+struct posix_thread *pprocess_claim_pthread_exit(struct uk_thread *thread,
+						 bool *became_empty);
+int pprocess_clone_begin(struct posix_process *process, __u64 *group_seq);
+void pprocess_clone_end(struct posix_process *process);
+
+/* Let the threads that wait for the end of others look again. The caller holds
+ * pprocess_lock.
+ */
+void pprocess_notify_threads_drained(struct posix_process *process);
+void pprocess_claim_pthread_locked(struct posix_thread *pthread);
+
+/**
+ * INTERNAL. End the threads of a process
+ *
+ * A thread that executes a system call is asked to exit. Its waits are
+ * interrupted, and it exits instead of returning to the program. This way,
+ * it releases everything that the system call holds. Other threads are
+ * terminated.
+ *
+ * Returns once the threads have released their resources.
+ *
+ * @param process The process
+ * @param keep    The current thread if it starts a program, NULL if the process
+ *                exits. Then, the current thread also loses its pthread.
+ * @param state   The state of the threads at the end
+ * @param force   Terminate threads in system calls as well. Whatever they
+ *                hold stays held.
+ * @return 0 on success, -ESRCH if the current thread cannot start a program
+ *         because another thread ends the process or starts a program itself.
+ *         An exit does not fail.
+ */
+int pprocess_terminate_threads(struct posix_process *process,
+			       struct uk_thread *keep,
+			       enum posix_thread_state state, bool force);
+
+/* Check if the thread was asked to exit */
+static inline bool pprocess_thread_exits(struct posix_thread *pthread)
+{
+	return uk_load_n(&pthread->exit_request);
+}
+
+void pprocess_finish_group_exit(struct posix_process *process,
+				enum posix_process_state state,
+				int exit_status);
+bool pprocess_claim_process_exit(struct posix_process *pprocess);
+bool pprocess_try_exit(struct posix_process *process,
+		       enum posix_process_state state,
+		       int exit_status);
+
+/* Kill a process without waiting for the system calls of its threads */
+void pprocess_force_kill(struct posix_process *pprocess);
 
 /**
  * INTERNAL. Exit and release a pthread
@@ -210,6 +345,103 @@ struct posix_process *pprocess_create(struct uk_alloc *a,
 				      struct uk_thread *thread,
 				      struct uk_thread *parent);
 
+#if CONFIG_LIBUKVMEM
+/**
+ * INTERNAL. Get the address space of a process
+ *
+ * @param process process to look at
+ * @return address space, valid as long as the process keeps it
+ */
+static inline struct uk_vas *pprocess_get_vas(struct posix_process *process
+					      __maybe_unused)
+{
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	return process->vas ? process->vas : uk_vas_get_kernel();
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+	return uk_vas_get_active();
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+}
+#endif /* CONFIG_LIBUKVMEM */
+
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+/**
+ * INTERNAL. Set the address space of a process
+ *
+ * Takes a reference to the new address space and drops the one to the old
+ * address space. This does not change the address space of existing threads.
+ * The caller excludes concurrent clones. Requires a schedulable context.
+ *
+ * @param process process to change
+ * @param vas     owned address space or NULL for the kernel address space
+ */
+void pprocess_set_vas(struct posix_process *process, struct uk_vas *vas);
+
+/**
+ * INTERNAL. Let a new thread run in the address space of its process
+ *
+ * @param thread thread with an initialized context that did not start yet
+ * @return zero on success or negative value on failure
+ */
+int pprocess_bind_thread_vas(struct uk_thread *thread);
+#else /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+static inline int pprocess_bind_thread_vas(struct uk_thread *thread
+					   __unused)
+{
+	return 0;
+}
+#endif /* !CONFIG_LIBUKVMEM_THREAD_VAS */
+
+#if CONFIG_LIBPOSIX_PROCESS_FORK
+/**
+ * INTERNAL. Check if the current process can be cloned without CLONE_VM
+ *
+ * @param flags clone flags
+ * @param stack stack pointer of the child
+ * @param tls   TLS pointer of the child
+ * @return zero if it can, negative value otherwise
+ */
+int pprocess_fork_check(__u64 flags, __uptr stack, __uptr tls);
+
+/**
+ * INTERNAL. Give a new process a copy of its parent's address space
+ *
+ * @param child  process that has no running thread yet
+ * @param parent process to copy the address space and the break from
+ * @return zero on success or negative value on failure
+ */
+int pprocess_fork_vas(struct posix_process *child,
+		      struct posix_process *parent);
+
+/**
+ * INTERNAL. Store the TID of a new thread in the memory of its own process
+ *
+ * @param child thread that did not start yet
+ * @param tid   address in the address space of the child
+ * @return zero on success or negative value on failure
+ */
+int pprocess_fork_set_tid(struct uk_thread *child, pid_t *tid);
+#else /* !CONFIG_LIBPOSIX_PROCESS_FORK */
+static inline int pprocess_fork_check(__u64 flags __unused,
+				      __uptr stack __unused,
+				      __uptr tls __unused)
+{
+	uk_pr_err("CLONE_VM not set: Multiple address spaces are not supported\n");
+	return -ENOTSUP;
+}
+
+static inline int pprocess_fork_vas(struct posix_process *child __unused,
+				    struct posix_process *parent __unused)
+{
+	return -ENOTSUP;
+}
+
+static inline int pprocess_fork_set_tid(struct uk_thread *child __unused,
+					pid_t *tid __unused)
+{
+	return -ENOTSUP;
+}
+#endif /* !CONFIG_LIBPOSIX_PROCESS_FORK */
+
 int uk_clone(struct clone_args *cl_args, size_t cl_args_len,
 	     struct ukarch_execenv *execenv);
 
@@ -238,7 +470,104 @@ int pprocess_raise_clone_event(struct posix_process_clone_event_data *data);
  *         or negative value on error.
  */
 int pprocess_raise_execve_event(struct posix_process_execve_event_data *data);
+
+/**
+ * INTERNAL. Set up the context that a new program starts with
+ *
+ * @param execenv_new receives the context
+ * @param execenv     saved context of the caller of execve()
+ * @param ip          entry point of the program
+ * @param sp          stack pointer of the program
+ */
+void execve_arch_execenv_init(struct ukarch_execenv *execenv_new,
+			      struct ukarch_execenv *execenv,
+			      __uptr ip, __uptr sp);
+
+/**
+ * INTERNAL. Remember that a process runs a new program
+ *
+ * Call it as soon as execve() can no longer fail.
+ *
+ * @param process caller of execve()
+ */
+void pprocess_exec_commit(struct posix_process *process);
+
+/**
+ * INTERNAL. Continue the parent of a vfork() child that runs a new program
+ *
+ * @param pthread the calling thread
+ */
+void pprocess_exec_wake_parent(struct posix_thread *pthread);
+
+struct uk_binfmt_loader_args;
+
+/**
+ * INTERNAL. Release a loaded program that does not start.
+ *
+ * @param args arguments that the program was loaded with
+ */
+void pprocess_exec_unload(struct uk_binfmt_loader_args *args);
+
+/**
+ * INTERNAL. Enter the new program at the end of a successful execve().
+ *
+ * @param execenv context of the program
+ */
+void __noreturn pprocess_exec_enter(struct ukarch_execenv *execenv);
 #endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE */
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+/**
+ * INTERNAL. Run a new program in an address space of its own
+ *
+ * On success the calling thread continues with the new program. On failure the
+ * caller keeps its memory.
+ *
+ * @param execenv  saved context of the caller, outside of its private memory
+ * @param pathname program to run
+ * @param argv     arguments, NULL is an empty list
+ * @param envp     environment, NULL is an empty list
+ * @return negative value on failure
+ */
+int pprocess_exec_vas(struct ukarch_execenv *execenv, const char *pathname,
+		      char *const *argv, char *const *envp);
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
+
+#if CONFIG_LIBPOSIX_PROCESS_BRK
+/**
+ * Set up the brk zone of a process
+ *
+ * With CONFIG_LIBUKVMEM the zone is mapped in the address space of the process.
+ *
+ * @param pprocess process to set up the zone for
+ * @return zero on success, negative value on error
+ */
+int pprocess_brk_init_zone(struct posix_process *pprocess);
+
+#if CONFIG_LIBUKVMEM
+/**
+ * Map a brk zone that no process uses yet
+ *
+ * @param vas  address space to map the zone in
+ * @param base receives the start of the zone
+ * @return zero on success, negative value on error
+ */
+int pprocess_brk_map_zone(struct uk_vas *vas, void **base);
+#endif /* CONFIG_LIBUKVMEM */
+
+#if CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS
+/**
+ * Free the brk zone of a process and continue with an empty one
+ *
+ * Call it while the process still has the address space of its current zone
+ * and no other thread.
+ *
+ * @param pprocess process to replace the zone of
+ * @param base     start of the new zone
+ */
+void pprocess_brk_replace_zone(struct posix_process *pprocess, void *base);
+#endif /* CONFIG_LIBPOSIX_PROCESS_EXECVE_VAS */
+#endif /* CONFIG_LIBPOSIX_PROCESS_BRK */
 
 /**
  * INTERNAL. Raises pthread exit event

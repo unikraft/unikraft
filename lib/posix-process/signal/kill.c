@@ -4,6 +4,8 @@
  * You may not use this file except in compliance with the License.
  */
 
+#include <errno.h>
+#include <limits.h>
 #include <stddef.h>
 #include <sys/types.h>
 #include <uk/syscall.h>
@@ -13,7 +15,11 @@
 #if CONFIG_LIBPOSIX_PROCESS_SIGNAL
 UK_SYSCALL_R_DEFINE(int, kill, pid_t, pid, int, signum)
 {
-	return pprocess_signal_process_do(pid, signum, NULL);
+	if (pid > 0)
+		return pprocess_signal_process_do(pid, signum, NULL);
+	if (pid == INT_MIN) /* there is no such group */
+		return -ESRCH;
+	return pprocess_signal_group_do(pid == -1 ? pid : -pid, signum, NULL);
 }
 #else /* !CONFIG_LIBPOSIX_PROCESS_SIGNAL */
 UK_SYSCALL_R_DEFINE(int, kill, pid_t, pid, int, signum)

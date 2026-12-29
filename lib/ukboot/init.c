@@ -100,7 +100,8 @@ static void graceful_shutdown(int sigfd)
 
 	uk_pr_debug("Signalling children\n");
 
-	kill(0, GRACEFUL_SHUTDOWN_SIGNAL);
+	/* Notify all application processes, including other sessions. */
+	kill(-1, GRACEFUL_SHUTDOWN_SIGNAL);
 
 	/* Make signalfd non-blocking */
 	ret = fcntl(sigfd, F_SETFL, fcntl(sigfd, F_GETFL) | O_NONBLOCK);
@@ -177,7 +178,12 @@ static __noreturn void init_mainlike(void *argc_arg, void *argv_arg)
 {
 	const int argc = (int)(intptr_t)argc_arg;
 	char **const argv = (char **)argv_arg;
+	sigset_t mask;
 	int r;
+
+	/* do_init() blocks all signals only for itself */
+	sigemptyset(&mask);
+	sigprocmask(SIG_SETMASK, &mask, NULL);
 
 	r = do_main(argc, argv);
 	/* INIT main should never return; it should call exit() when done */

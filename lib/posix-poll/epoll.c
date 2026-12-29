@@ -20,6 +20,7 @@
 #include <uk/posix-poll.h>
 #include <uk/timeutil.h>
 #include <uk/syscall.h>
+#include <uk/thread.h>
 
 #if CONFIG_LIBVFSCORE
 #include <vfscore/file.h>
@@ -588,7 +589,7 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 	uk_sched_yield();
 #endif /* CONFIG_LIBPOSIX_POLL_YIELD */
 
-	while (uk_file_poll_until(epf, UKFD_POLLIN, deadline)) {
+	while (uk_file_poll_interruptible_until(epf, UKFD_POLLIN, deadline)) {
 		int lvlev = 0;
 		int nout = 0;
 
@@ -646,6 +647,12 @@ int uk_sys_epoll_pwait2(const struct uk_file *epf, struct epoll_event *events,
 		if (nout)
 			return nout;
 		/* If nout == 0 loop back around */
+	}
+	/* An expired timeout goes first, also for calls that do not wait */
+	if (uk_thread_is_interrupted(uk_thread_current()) &&
+	    (!deadline || ukplat_monotonic_clock() < deadline)) {
+		uk_thread_clear_interrupted(uk_thread_current());
+		return -EINTR;
 	}
 	/* Timeout */
 	return 0;

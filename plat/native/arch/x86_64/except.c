@@ -135,7 +135,7 @@ void uk_plat_native_except_push_nested(void)
 	disable_nesting = &idt_ist_disable_nesting[idx];
 	UK_ASSERT(*disable_nesting < __U8_MAX);
 
-	if (*disable_nesting++)
+	if ((*disable_nesting)++)
 		return;
 
 	idt = cpu_idt[idx];
@@ -161,7 +161,7 @@ void uk_plat_native_except_pop_nested(void)
 	idx = uk_lcpu_get_current_idx_in_except();
 
 	disable_nesting = &idt_ist_disable_nesting[idx];
-	UK_ASSERT(*disable_nesting > 1);
+	UK_ASSERT(*disable_nesting > 0);
 
 	if (--*disable_nesting != 0)
 		return;
@@ -311,6 +311,9 @@ UK_EVENT(UK_PLAT_NATIVE_EXCEPT_EVENT_IRQ);
 void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs,
 				       __u32 irq)
 {
+#if CONFIG_HAVE_SMP
+	__u64 orig_gsbase = uk_arch_x86_64_enter_kernel_gsbase();
+#endif
 	struct uk_plat_native_except_irq_ctx ctx;
 #if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
 	__sz ectx_align = UK_PLAT_NATIVE_ECTX_ALIGN;
@@ -331,9 +334,10 @@ void uk_plat_native_except_irq_handler(struct uk_plat_native_regs *regs,
 #if CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS
 	uk_plat_native_ectx_assert_equal(ectx);
 #endif /* CONFIG_LIBUKPLAT_NATIVE_ECTX_ISR_ASSERTIONS */
+#if CONFIG_HAVE_SMP
+	uk_arch_x86_64_exit_kernel_gsbase(orig_gsbase);
+#endif
 }
-
-static struct uk_arch_x86_64_desc_table_ptr64 idtptr;
 
 static inline void idt_fillgate(unsigned int num, void *fun, unsigned int ist,
 				__u32 idx)
@@ -354,10 +358,12 @@ static inline void idt_fillgate(unsigned int num, void *fun, unsigned int ist,
 	desc->p		= 1;
 }
 
-static void idt_init(void)
+static void idt_init(__u32 idx)
 {
-	/* Ensure that traps_table_init has been called */
-	UK_ASSERT(idtptr.limit != 0);
+	struct uk_arch_x86_64_desc_table_ptr64 idtptr = {
+		.limit = sizeof(cpu_idt[idx]) - 1,
+		.base = (__u64)&cpu_idt[idx],
+	};
 
 	uk_arch_x86_64_lidt(&idtptr);
 }
@@ -633,9 +639,6 @@ static void traps_table_init(__u32 idx)
 	FILL_IRQ_GATE(221, 1);
 	FILL_IRQ_GATE(222, 1);
 	FILL_IRQ_GATE(223, 1);
-
-	idtptr.limit = sizeof(cpu_idt) - 1;
-	idtptr.base = (__u64)&cpu_idt;
 }
 
 static void uk_plat_native_traps_init(void)
@@ -645,7 +648,7 @@ static void uk_plat_native_traps_init(void)
 	traps_table_init(idx);
 	gdt_init(idx);
 	tss_init(idx);
-	idt_init();
+	idt_init(idx);
 }
 
 __isr __uptr uk_plat_native_except_get_except_stack_base(void)
@@ -730,3 +733,66 @@ __isr int uk_plat_native_except_init(void)
 
 	return 0;
 }
+
+#if CONFIG_LIBUKPLAT_NATIVE_EXCEPT_TEST
+#include <uk/test.h>
+
+static int nested_test_result;
+static __bool nested_test_armed;
+
+static int test_nested_depth(void *arg)
+{
+	const struct uk_plat_native_except_err_ctx *ctx = arg;
+	struct uk_arch_x86_64_seg_gate_desc64 *idt;
+	__u8 saved[IDT_IST_SAVE_LEN];
+	unsigned int idx, i;
+
+	if (!nested_test_armed || ctx->trapnr != UK_ARCH_X86_64_TRAPNUM_INT3)
+		return UK_EVENT_NOT_HANDLED;
+
+	idx = uk_lcpu_get_current_idx_in_except();
+	idt = cpu_idt[idx];
+	for (i = 0; i < IDT_IST_SAVE_LEN; i++)
+		saved[i] = idt[i].ist;
+
+	do {
+		uk_plat_native_except_push_nested();
+		if (idt_ist_disable_nesting[idx] != 1)
+			break;
+		uk_plat_native_except_push_nested();
+		if (idt_ist_disable_nesting[idx] != 2)
+			break;
+		uk_plat_native_except_pop_nested();
+		if (idt_ist_disable_nesting[idx] != 1 ||
+		    idt[UK_ARCH_X86_64_TRAPNUM_INT3].ist != 0)
+			break;
+		uk_plat_native_except_pop_nested();
+		if (idt_ist_disable_nesting[idx] != 0)
+			break;
+		for (i = 0; i < IDT_IST_SAVE_LEN; i++)
+			if (idt[i].ist != saved[i])
+				break;
+		if (i == IDT_IST_SAVE_LEN)
+			nested_test_result = 0;
+	} while (0);
+
+	idt_ist_disable_nesting[idx] = 0;
+	for (i = 0; i < IDT_IST_SAVE_LEN; i++)
+		idt[i].ist = saved[i];
+	return UK_EVENT_HANDLED;
+}
+
+UK_EVENT_HANDLER_PRIO(UK_PLAT_NATIVE_EXCEPT_EVENT_DEBUG, test_nested_depth,
+		      UK_PRIO_EARLIEST);
+
+UK_TESTCASE(x86_nested_except, restores_ist_on_outer_pop)
+{
+	nested_test_result = -EIO;
+	nested_test_armed = 1;
+	__asm__ volatile ("int3" : : : "memory");
+	nested_test_armed = 0;
+	UK_TEST_EXPECT_ZERO(nested_test_result);
+}
+
+uk_testsuite_late_prio(x86_nested_except, NULL, 8);
+#endif /* CONFIG_LIBUKPLAT_NATIVE_EXCEPT_TEST */

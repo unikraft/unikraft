@@ -585,7 +585,7 @@ int uk_vsock_conn_reset(struct uk_vsock *sock)
 		/* The peer rejected the connection attempt */
 		uk_pr_debug("peer rejected connection on sock=%p, setting ECONNREFUSED\n",
 			    sock);
-		sock->so_error = -ECONNREFUSED;
+		sock->so_error = ECONNREFUSED;
 		dev = uk_vsockdev_get();
 		rc = dev->ops->reset(dev, sock);
 		if (unlikely(rc)) {
