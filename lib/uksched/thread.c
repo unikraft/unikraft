@@ -44,6 +44,11 @@
 #include <uk/assert.h>
 #include <uk/arch/tls.h>
 #include <uk/plat/memory.h>
+#include "thread_state.h"
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+#include <uk/arch.h>
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 
 #if CONFIG_LIBUKSCHED_TCB_INIT && !CONFIG_UKARCH_TLS_HAVE_TCB
 #error CONFIG_LIBUKSCHED_TCB_INIT requires that a TLS contains reserved space for a TCB
@@ -220,11 +225,28 @@ static int _uk_thread_call_termtab(struct uk_thread *child)
 /* Handles to exit state transition and calls termtab */
 void uk_thread_set_exited(struct uk_thread *t)
 {
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s;
+	unsigned long flags;
+#endif
+
 	if (uk_thread_is_exited(t))
 		return;
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	t->vas_releasing = true;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	_uk_thread_call_termtab(t);
+#if CONFIG_HAVE_SMP
+	flags = uk_lcpu_save_irqf();
+	s = _uk_thread_lock_sched(t);
+#endif
 	t->flags |= UK_THREADF_EXITED;
+#if CONFIG_HAVE_SMP
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+	uk_lcpu_restore_irqf(flags);
+#endif
 }
 
 static void _uk_thread_struct_init(struct uk_thread *t,
@@ -990,6 +1012,80 @@ err_out:
 	return NULL;
 }
 
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+int uk_thread_set_vas(struct uk_thread *t, struct uk_vas *vas)
+{
+	struct uk_vas *kernel = uk_vas_get_kernel();
+	struct uk_vas *target = vas ? vas : kernel;
+	struct uk_vas *old, *held;
+	bool current, switch_vas;
+	unsigned long irqf;
+	__uptr sp;
+	int rc = 0;
+
+	UK_ASSERT(t);
+	if (t->vas_releasing || uk_thread_is_exited(t))
+		return -ESRCH;
+	if (!kernel)
+		return -EINVAL;
+	current = t == uk_thread_current();
+	old = t->vas_ref;
+	held = uk_vas_is_owned(vas) ? vas : NULL;
+	switch_vas = current && target != uk_vas_get_active();
+	if ((t->vas ? t->vas : kernel) == target && old == held && !switch_vas)
+		return 0;
+	if (t->sched && !current)
+		return -EBUSY;
+	if ((old || switch_vas) && uk_lcpu_irqs_disabled())
+		return -EWOULDBLOCK;
+	if (target != kernel) {
+		sp = current ? uk_arch_read_sp() : t->ctx.sp;
+		if (uk_vas_get_owner(target, 0) != kernel || !sp ||
+		    sp >= UK_VAS_KERNEL_END || t->auxsp >= UK_VAS_KERNEL_END ||
+		    t->uktlsp >= UK_VAS_KERNEL_END ||
+		    (__uptr)t > UK_VAS_KERNEL_END - sizeof(*t))
+			return -EINVAL;
+	}
+	uk_vas_get(held);
+	irqf = uk_lcpu_save_irqf();
+	if (switch_vas)
+		rc = uk_vas_set_active(target);
+	if (!rc) {
+		t->vas = vas;
+		t->vas_ref = held;
+	}
+	uk_lcpu_restore_irqf(irqf);
+	uk_vas_put(rc ? held : old);
+	return rc;
+}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+
+#if UK_THREAD_HAS_LEAVE_FN
+struct uk_vas;
+
+/* The thread may be gone already, but its address space still exists. */
+static void thread_call_leave_fn(uk_thread_leave_t fn, void *arg,
+				 struct uk_vas *vas __maybe_unused)
+{
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *prev = uk_vas_get_active();
+
+	if (!vas)
+		vas = uk_vas_get_kernel();
+	if (vas && vas != prev) {
+		if (unlikely(uk_vas_set_active(vas)))
+			UK_CRASH("Failed to activate address space %p\n", vas);
+		fn(arg);
+		if (unlikely(uk_vas_set_active(prev)))
+			UK_CRASH("Failed to activate address space %p\n",
+				 prev);
+		return;
+	}
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+	fn(arg);
+}
+#endif /* UK_THREAD_HAS_LEAVE_FN */
+
 void uk_thread_release(struct uk_thread *t)
 {
 	struct uk_alloc *a;
@@ -999,11 +1095,27 @@ void uk_thread_release(struct uk_thread *t)
 	void *stack;
 	void *auxstack;
 	void *tls;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	struct uk_vas *vas_ref;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+#if UK_THREAD_HAS_LEAVE_FN
+	struct uk_vas *leave_vas = NULL;
+	uk_thread_leave_t leave_fn;
+	void *leave_arg;
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 	UK_ASSERT(t);
 	UK_ASSERT(t != uk_thread_current());
 	UK_ASSERT(!t->sched); /* Thread must be disconnected from scheduler */
 
+#if CONFIG_HAVE_SMP
+	_uk_sched_cancel_exit_wait(t);
+#endif
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	vas_ref = t->vas_ref;
+	t->vas_ref = NULL;
+	t->vas_releasing = true;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 	uk_thread_set_exited(t);
 
 	/* Take copies of associated allocation information.
@@ -1017,6 +1129,13 @@ void uk_thread_release(struct uk_thread *t)
 	auxstack = t->_mem.auxstack;
 	tls_a = t->_mem.uktls_a;
 	tls = t->_mem.uktls;
+#if UK_THREAD_HAS_LEAVE_FN
+	leave_fn = t->_leave_fn;
+	leave_arg = t->_leave_arg;
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	leave_vas = t->vas;
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 #if CONFIG_LIBUKSCHED_TCB_INIT
 	if (tls_a && tls)
@@ -1024,6 +1143,10 @@ void uk_thread_release(struct uk_thread *t)
 #endif /* CONFIG_LIBUKSCHED_TCB_INIT */
 	if (t->dtor)
 		t->dtor(t);
+#if UK_THREAD_HAS_LEAVE_FN
+	if (leave_fn)
+		thread_call_leave_fn(leave_fn, leave_arg, leave_vas);
+#endif /* UK_THREAD_HAS_LEAVE_FN */
 
 	/* Free memory that was allocated by us */
 	if (tls_a   && tls)
@@ -1034,21 +1157,39 @@ void uk_thread_release(struct uk_thread *t)
 		uk_free(auxstack_a, auxstack);
 	if (a)
 		uk_free(a, t);
+#if CONFIG_LIBUKVMEM_THREAD_VAS
+	uk_vas_put(vas_ref);
+#endif /* CONFIG_LIBUKVMEM_THREAD_VAS */
 }
 
 void uk_thread_block_until(struct uk_thread *thread, __snsec until)
 {
 	unsigned long flags;
+#if CONFIG_HAVE_SMP
+	struct uk_sched *s;
+#endif
 
 	UK_ASSERT(thread);
 
 	flags = uk_lcpu_save_irqf();
+#if CONFIG_HAVE_SMP
+	s = _uk_thread_lock_sched(thread);
+	if (!(thread->flags & (UK_THREADF_EXITED | UK_THREADF_KILL_PENDING))) {
+		thread->wakeup_time = until;
+		uk_thread_set_blocked(thread);
+		if (s)
+			uk_sched_thread_blocked(thread);
+	}
+	if (s)
+		ukarch_spin_unlock(&s->lock);
+#else /* !CONFIG_HAVE_SMP */
 	thread->wakeup_time = until;
 	if (uk_thread_is_runnable(thread)) {
 		uk_thread_set_blocked(thread);
 		if (thread->sched)
 			uk_sched_thread_blocked(thread);
 	}
+#endif /* !CONFIG_HAVE_SMP */
 	uk_lcpu_restore_irqf(flags);
 }
 
@@ -1073,11 +1214,6 @@ void uk_thread_wake(struct uk_thread *thread)
 	unsigned long flags;
 
 	flags = uk_lcpu_save_irqf();
-	if (!uk_thread_is_runnable(thread)) {
-		uk_thread_set_runnable(thread);
-		if (thread->sched)
-			uk_sched_thread_woken(thread);
-	}
-	thread->wakeup_time = 0LL;
+	_uk_thread_wake_transition(thread, uk_sched_thread_woken);
 	uk_lcpu_restore_irqf(flags);
 }

@@ -38,6 +38,9 @@
 #include <uk/9preq.h>
 #include <uk/9pfid.h>
 #include <uk/trace.h>
+#if CONFIG_LIBUKVMEM_ANON_COW
+#include <uk/vmem.h>
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /*
  * Protocol overhead for Rread:
@@ -59,9 +62,9 @@ UK_TRACEPOINT(uk_9p_trace_ready, "tag %u", uint16_t);
 UK_TRACEPOINT(uk_9p_trace_sent, "tag %u", uint16_t);
 UK_TRACEPOINT(uk_9p_trace_received, "tag %u", uint16_t);
 
-static inline int send_and_wait_zc(struct uk_9pdev *dev, struct uk_9preq *req,
-		enum uk_9preq_zcdir zc_dir, void *zc_buf, uint32_t zc_size,
-		uint32_t zc_offset)
+static inline int do_send_and_wait_zc(struct uk_9pdev *dev,
+		struct uk_9preq *req, enum uk_9preq_zcdir zc_dir, void *zc_buf,
+		uint32_t zc_size, uint32_t zc_offset)
 {
 	int rc;
 
@@ -78,6 +81,22 @@ static inline int send_and_wait_zc(struct uk_9pdev *dev, struct uk_9preq *req,
 	uk_9p_trace_received(req->tag);
 
 	return 0;
+}
+
+static inline int send_and_wait_zc(struct uk_9pdev *dev, struct uk_9preq *req,
+		enum uk_9preq_zcdir zc_dir, void *zc_buf, uint32_t zc_size,
+		uint32_t zc_offset)
+{
+#if CONFIG_LIBUKVMEM_ANON_COW
+	struct uk_vas *vas = uk_vas_transfer_begin(zc_buf, zc_size);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	int rc;
+
+	rc = do_send_and_wait_zc(dev, req, zc_dir, zc_buf, zc_size, zc_offset);
+#if CONFIG_LIBUKVMEM_ANON_COW
+	uk_vas_transfer_end(vas);
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
+	return rc;
 }
 
 static inline int send_and_wait_no_zc(struct uk_9pdev *dev,
