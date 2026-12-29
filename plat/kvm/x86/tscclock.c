@@ -124,6 +124,8 @@ static unsigned int timer_irq = PIT_IRQ;
 
 #if CONFIG_HAVE_SMP && CONFIG_LIBUKINTCTLR_APIC
 static __uk_pcpuvar bool lapic_timer_initialized;
+/* Deadline for which the timer of this CPU is armed, or 0 */
+static __uk_pcpuvar __u64 lapic_armed_deadline;
 
 static bool lapic_deadline_supported(void)
 {
@@ -175,9 +177,16 @@ static void lapic_deadline_block(__u64 until)
 		uk_pcpuvar_current_set(lapic_timer_initialized, true);
 	}
 
-	uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE, deadline);
+	/* The timer stays armed if another interrupt ends the wait. The next
+	 * wait often has the same deadline, and a write of the register
+	 * usually leaves the guest.
+	 */
+	if (uk_pcpuvar_current_get(lapic_armed_deadline) != deadline) {
+		uk_pcpuvar_current_set(lapic_armed_deadline, deadline);
+		uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE,
+				      deadline);
+	}
 	uk_lcpu_halt_irq();
-	uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_TSC_DEADLINE, 0);
 }
 #endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKINTCTLR_APIC */
 
@@ -427,8 +436,15 @@ __isr void tscclock_timer_irq(void)
 {
 	__u64 idx;
 
-	if (timer_irq != PIT_IRQ)
+	if (timer_irq != PIT_IRQ) {
+#if CONFIG_LIBUKINTCTLR_APIC
+		/* The timer is disarmed now, unless this interrupt belongs to
+		 * an older deadline. Arming it twice does no harm.
+		 */
+		uk_pcpuvar_current_set(lapic_armed_deadline, 0);
+#endif /* CONFIG_LIBUKINTCTLR_APIC */
 		return;
+	}
 
 	/* The PIT interrupt arrives on the bootstrap CPU. */
 	for (idx = 1; idx < CONFIG_UKPLAT_CPU_MAXCOUNT; idx++) {
