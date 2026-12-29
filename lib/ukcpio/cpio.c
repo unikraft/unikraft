@@ -365,6 +365,13 @@ extract_section(struct cpio_ilist *ilist,
 			uk_pr_info("Inode %u has already been linked by %s, creating new hardlink at %s\n",
 				   ino, elm->path, fullpath);
 			rc = uk_syscall_do_link(elm->path, fullpath);
+			if (rc == -EEXIST) {
+				uk_pr_info("Path exists, trying removal\n");
+				rc = try_remove(fullpath);
+				if (!rc)
+					rc = uk_syscall_do_link(elm->path,
+								fullpath);
+			}
 			if (unlikely(rc)) {
 				uk_pr_err("Failed to create new hard link %s (from %s).\n",
 					  fullpath, elm->path);
