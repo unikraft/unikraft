@@ -106,3 +106,9 @@ void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 
 	/* TODO Populate the rest of the context */
 }
+
+bool pprocess_signal_arch_valid_ectx(const __u8 *saved __unused)
+{
+	/* AArch64 has a fixed FP/SIMD layout with no format header. */
+	return true;
+}

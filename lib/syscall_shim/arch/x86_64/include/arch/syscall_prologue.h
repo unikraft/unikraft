@@ -102,6 +102,10 @@
 		"movq	%rsp, %rdi\n\t"					\
 		"addq	$(" STRINGIFY(UK_LCPU_REGS_SIZE +		\
 				     UK_LCPU_SYSCTX_SIZE) "), %rdi\n\t"\
+		"call\t" STRINGIFY(UK_LCPU_ECTX_SANITIZE_FNSYM) "\n\t"	\
+		"movq\t%rsp, %rdi\n\t"					\
+		"addq\t$(" STRINGIFY(UK_LCPU_REGS_SIZE +	\
+				     UK_LCPU_SYSCTX_SIZE) "), %rdi\n\t"	\
 		"call	" STRINGIFY(UK_LCPU_ECTX_STORE_FNSYM) "\n\t"	\
 		"/* SYSCTX at slot w.r.t. `struct UKARCH_EXECENV` */\n\t"\
 		"movq	%rsp, %rdi\n\t"					\

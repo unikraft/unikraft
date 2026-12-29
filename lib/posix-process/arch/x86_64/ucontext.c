@@ -6,6 +6,7 @@
 
 #define _GNU_SOURCE
 #include <signal.h>
+#include <string.h>
 
 #include <uk/arch/ctx.h>
 #include <uk/arch/x86_64.h>
@@ -118,3 +119,37 @@ void pprocess_signal_arch_get_ucontext(ucontext_t *ucontext,
 	/* TODO Populate the rest of the context */
 }
 
+/* The frame carries a standard (non-compacted) FXSAVE or XSAVE image. */
+bool pprocess_signal_arch_valid_ectx(const __u8 *saved)
+{
+	__u8 fxsave[512] __align(16);
+	const __u8 *header = saved + sizeof(fxsave);
+	__u32 a, b, c, d, mxcsr, mxcsr_mask;
+	__u64 bv;
+
+	uk_arch_x86_64_cpuid(1, 0, &a, &b, &c, &d);
+	if (!(d & UK_ARCH_X86_64_CPUID1_EDX_FXSR))
+		return true;
+
+	memcpy(&mxcsr, saved + 24, sizeof(mxcsr));
+	/* Get the CPU's writable bits from a fresh, trusted FXSAVE image. */
+	__asm__ volatile ("fxsave %0" : "=m"(fxsave));
+	memcpy(&mxcsr_mask, fxsave + 28, sizeof(mxcsr_mask));
+	if (!mxcsr_mask)
+		mxcsr_mask = 0xffbf;
+	if (mxcsr & ~mxcsr_mask)
+		return false;
+	if (!(c & UK_ARCH_X86_64_CPUID1_ECX_OSXSAVE))
+		return true;
+
+	__asm__ volatile ("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+	memcpy(&bv, header, sizeof(bv));
+	if (bv & ~(((__u64)d << 32) | a))
+		return false;
+
+	/* XCOMP_BV and the reserved XSAVE header bytes must be zero. */
+	for (__sz i = sizeof(bv); i < 64; i++)
+		if (header[i])
+			return false;
+	return true;
+}

@@ -77,6 +77,17 @@ struct uk_syscall_binary_exit {
 /* Installed only while running the binary syscall body. */
 static __thread struct uk_syscall_exit_ctx *binary_exit_ctx;
 
+int uk_syscall_mark_regs_restored(struct ukarch_execenv *execenv)
+{
+	struct uk_syscall_exit_ctx *ctx = binary_exit_ctx;
+
+	if (!ctx || ctx->execenv != execenv || ctx->nested_depth != 1)
+		return -EINVAL;
+	ctx->flags |= UK_SYSCALL_EXIT_CTX_REGS_RESTORED |
+		      UK_SYSCALL_EXIT_CTX_FULL_RETURN;
+	return 0;
+}
+
 int uk_syscall_request_restart(bool always)
 {
 	struct uk_syscall_exit_ctx *ctx = binary_exit_ctx;
@@ -175,7 +186,8 @@ void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 	binary_exit_ctx = outer_exit;
 	if (ret != -EINTR)
 		binary_exit.ctx.flags &= ~UK_SYSCALL_EXIT_RESTART_MASK;
-	_UK_EXECENV_REGS_SET(execenv, __syscall_rret0, ret);
+	if (!(binary_exit.ctx.flags & UK_SYSCALL_EXIT_CTX_REGS_RESTORED))
+		_UK_EXECENV_REGS_SET(execenv, __syscall_rret0, ret);
 
 	uk_syscall_exittab_run(&binary_exit.ctx);
 	/* A signal taken by another thread did not execute a handler here. */
@@ -185,6 +197,8 @@ void ukplat_syscall_handler(struct uk_syscall_ctx *usc)
 #if CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS
 	t->tlsp = uk_lcpu_sysctx_get(execenv->sysctx, TLSP);
 #endif /* CONFIG_LIBSYSCALL_SHIM_HANDLER_ULTLS */
+	if (binary_exit.ctx.flags & UK_SYSCALL_EXIT_CTX_FULL_RETURN)
+		ukarch_execenv_load((long)execenv);
 }
 
 #if CONFIG_LIBSYSCALL_SHIM_DEBUG_HANDLER

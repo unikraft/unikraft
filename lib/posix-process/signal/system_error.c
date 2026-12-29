@@ -41,9 +41,7 @@ int sys_error_handler_except(int signum,
 	if (!auxsp || SP_IN_AUXSP(curr_sp, auxsp))
 		return UK_EVENT_NOT_HANDLED;
 
-	/* Prepare execution stack. Use the aux stack, as it's
-	 * the stack handle_self() expects to be opreating on.
-	 */
+	/* Prepare the trampoline on the auxiliary stack. */
 	auxspcb = ukarch_auxsp_get_cb(auxsp);
 	handler_sp = ukarch_auxspcb_get_curr_fp(auxspcb);
 	handler_sp = ALIGN_DOWN(handler_sp - sizeof(*handler_desc),

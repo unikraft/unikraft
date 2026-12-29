@@ -29,13 +29,6 @@
 
 #define SIG_ARRAY_COUNT		_NSIG /* SIGRTMAX + 1 */
 
-/* struct pprocess_signal_handler_ctx */
-#define	PPROCESS_SIGHNDL_CTX_FN_OFFS	 0/* handler_fn */
-#define	PPROCESS_SIGHNDL_CTX_SP_OFFS	 8/* handler_sp */
-#define	PPROCESS_SIGHNDL_CTX_SI_OFFS	16/* siginfo_t */
-#define	PPROCESS_SIGHNDL_CTX_UC_OFFS	24/* ucontext_t */
-#define	PPROCESS_SIGHNDL_CTX_SN_OFFS	32/* signum */
-
 #if !__ASSEMBLY__
 /* Check if signal number is valid */
 #define IS_VALID(_signum)						\
@@ -383,10 +376,15 @@ int pprocess_signal_send_finish(struct posix_process *proc,
  * @param sp     the user stack pointer address to switch to
  *               before calling the handler
  */
-void pprocess_signal_arch_jmp_handler(struct ukarch_execenv *execenv,
-				      int signum, siginfo_t *si,
-				      ucontext_t *ctx,
-				      void *handler, void *sp);
+void pprocess_signal_restorer(void);
+
+int pprocess_signal_setup_frame(struct uk_signal_tdesc *td,
+				struct ukarch_execenv *execenv,
+				const struct kern_sigaction *action,
+				const siginfo_t *info, uk_sigset_t mask);
+int pprocess_signal_restore_frame(struct uk_signal_tdesc *td,
+				  struct ukarch_execenv *execenv, __uptr addr);
+bool pprocess_signal_arch_valid_ectx(const __u8 *saved);
 
 /* Populate POSIX u_context from ukarch_execenv */
 void pprocess_signal_arch_set_ucontext(struct ukarch_execenv *execenv,
