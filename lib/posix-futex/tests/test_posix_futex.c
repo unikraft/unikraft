@@ -201,6 +201,27 @@ UK_TESTCASE(posix_futex_testsuite, test_wait_timeout)
 	UK_TEST_EXPECT_SNUM_EQ(errno, ETIMEDOUT);
 }
 
+UK_TESTCASE(posix_futex_testsuite, test_interrupted_wait)
+{
+	const struct timespec timeout = { .tv_sec = 1 };
+	struct uk_thread *current = uk_thread_current();
+	uint32_t futex = 0;
+
+	for (int i = 0; i < 2; i++) {
+		uk_thread_interrupt(current);
+		UK_TEST_EXPECT_SNUM_EQ(
+			uk_syscall_r_futex((long)&futex, FUTEX_WAIT, 0,
+					   i ? (long)&timeout : 0, 0, 0),
+			-EINTR);
+		UK_TEST_EXPECT(!uk_thread_is_interrupted(current));
+
+		/* The interrupted waiter must not take a wakeup */
+		UK_TEST_EXPECT_ZERO(uk_syscall_r_futex((long)&futex,
+						       FUTEX_WAKE, 1, 0, 0,
+						       0));
+	}
+}
+
 UK_TESTCASE(posix_futex_testsuite, test_wake_no_waiters)
 {
 	uint32_t futex_val = 10;

@@ -158,8 +158,8 @@ static bool futex_key_equal(const struct futex_key *a,
  *
  * @return
  *	0: uaddr contains val and the thread finished waiting;
- *	<1: -EAGAIN (uaddr does not contain val) or -ETIMEDOUT (the futex timed
- *       out)
+ *	<0: -EAGAIN if the value changed, -ETIMEDOUT if the deadline elapsed,
+ *	    or -EINTR if interrupted
  */
 static int futex_wait(uint32_t *uaddr, int futex_op, uint32_t val,
 		      const __nsec *timeout)
@@ -167,6 +167,7 @@ static int futex_wait(uint32_t *uaddr, int futex_op, uint32_t val,
 	unsigned long irqf;
 	struct uk_thread *current = uk_thread_current();
 	struct uk_futex f = { .thread = current };
+	__snsec deadline = timeout ? (__snsec) (*timeout) : 0;
 	int ret = 0;
 
 	/* Fault in the futex word before masking interrupts. */
@@ -183,20 +184,29 @@ static int futex_wait(uint32_t *uaddr, int futex_op, uint32_t val,
 	}
 
 	uk_list_add_tail(&f.list_node, &futex_list);
-	if (timeout)
-		uk_thread_block_until(current, (__snsec) (*timeout));
-	else
-		uk_thread_block(current);
-	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+	for (;;) {
+		if (timeout && *timeout <= ukplat_monotonic_clock()) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		if (uk_thread_is_interrupted(current)) {
+			uk_thread_clear_interrupted(current);
+			ret = timeout ? -EINTR :
+			      uk_syscall_request_restart(false);
+			break;
+		}
 
-	uk_sched_yield();
+		uk_thread_block_interruptible_until(current, deadline);
+		ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
+		uk_sched_yield();
+		ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
 
-	ukplat_spin_lock_irqsave(&futex_list_lock, irqf);
-	/* Requeue can change the key, but the waiter owns the node. */
-	if (!uk_list_empty(&f.list_node)) {
-		uk_list_del_init(&f.list_node);
-		ret = -ETIMEDOUT;
+		/* A wakeup that has removed the waiter must not get lost */
+		if (uk_list_empty(&f.list_node))
+			break;
 	}
+	/* Requeue can change the key, but the waiter owns the node. */
+	uk_list_del_init(&f.list_node);
 	ukplat_spin_unlock_irqrestore(&futex_list_lock, irqf);
 	return ret;
 }
