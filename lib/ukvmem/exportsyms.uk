@@ -1,15 +1,39 @@
 uk_vas_get_active
+uk_vas_create_process
+uk_vas_clone_process
+uk_vas_prepare_dma
+uk_vas_transfer_begin
+uk_vas_transfer_end
+uk_vas_get
+uk_vas_get_kernel
+uk_vas_get_owner
+uk_vas_set_bounds
+uk_vas_set_kernel
 uk_vas_set_active
 uk_vas_init
+uk_vas_init_owned
+uk_vas_put
 uk_vas_destroy
+uk_vas_paging_savef
+uk_vas_paging_restoref
+uk_vas_paging_enabled
 
 uk_vma_find
+uk_vma_shared_id
 uk_vma_map
 uk_vma_unmap
+uk_vma_unmap_at
+uk_vma_unmap_at_exact
 uk_vma_set_attr
+uk_vma_sync
 uk_vma_advise
 
 uk_vma_anon_ops
+uk_vma_cow_anon_ops
+uk_vma_shared_anon_ops
+uk_vma_shared_anon_attachment_ops
+uk_vma_shared_anon_create
+uk_vma_shared_anon_release
 uk_vma_dma_ops
 uk_vma_rsvd_ops
 uk_vma_stack_ops
@@ -18,6 +42,9 @@ uk_vma_op_deny
 uk_vma_op_unmap
 uk_vma_op_set_attr
 uk_vma_op_advise
+uk_vma_op_cow_fault
+uk_vma_op_cow_unmap
+uk_vma_op_cow_set_attr
 
 uk_vmem_test_vas_init
 uk_vmem_test_vas_clean

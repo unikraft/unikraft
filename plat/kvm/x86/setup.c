@@ -4,7 +4,9 @@
  * You may not use this file except in compliance with the License.
  */
 
+#include <errno.h>
 #include <string.h>
+#include <kvm-x86/syscall.h>
 #include <x86/traps.h>
 #if CONFIG_LIBUKACPI
 #include <uk/acpi.h>
@@ -24,6 +26,27 @@
 #include <uk/lcpu.h>
 #include <uk/plat/common/sections.h>
 #include <uk/plat/common/bootinfo.h>
+
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+#include <uk/plat/pal/pt.h>
+
+static __paddr_t boot_pt_pbase = UK_PAL_PADDR_INV;
+
+int ukplat_x86_64_activate_boot_pt(void)
+{
+	__paddr_t pbase = __atomic_load_n(&boot_pt_pbase, __ATOMIC_ACQUIRE);
+
+	if (unlikely(pbase == UK_PAL_PADDR_INV)) {
+		__u64 apic_base;
+
+		/* The BSP reaches the shared entry before memory setup. */
+		apic_base = uk_arch_x86_64_rdmsrl(UK_ARCH_X86_64_APIC_MSR_BASE);
+		return (apic_base & UK_ARCH_X86_64_APIC_BASE_BSP) ? 0 : -EAGAIN;
+	}
+
+	return uk_pal_pt_write_base(pbase);
+}
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
 
 #if CONFIG_HAVE_SYSCALL
 /* syscall entrance provided by platform library */
@@ -57,7 +80,7 @@ void _ukplat_syscall(void);
  * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-static inline void _init_syscall(void)
+int ukplat_x86_64_syscall_init_cpu(void)
 {
 	__u32 eax, ebx, ecx, edx;
 	int have_syscall = 0;
@@ -70,7 +93,7 @@ static inline void _init_syscall(void)
 	}
 
 	if (!have_syscall)
-		UK_CRASH("CPU does not support SYSCALL/SYSRET!\n");
+		return -ENOTSUP;
 
 	/* Enable and program syscall/sysret */
 	uk_arch_x86_64_wrmsrl(UK_ARCH_X86_64_MSR_EFER,
@@ -90,6 +113,14 @@ static inline void _init_syscall(void)
 			      UK_ARCH_X86_64_RFLAGS_IF |
 			      UK_ARCH_X86_64_RFLAGS_AC |
 			      UK_ARCH_X86_64_RFLAGS_NT);
+
+	return 0;
+}
+
+static inline void _init_syscall(void)
+{
+	if (unlikely(ukplat_x86_64_syscall_init_cpu()))
+		UK_CRASH("CPU does not support SYSCALL/SYSRET!\n");
 
 	uk_pr_info("SYSCALL entrance @ %p\n", _ukplat_syscall);
 }
@@ -131,6 +162,9 @@ static void __noreturn ukplat_entry2(void *arg __unused)
 void _ukplat_entry(struct ukplat_bootinfo *bi)
 {
 	void *bstack;
+#if CONFIG_HAVE_SMP
+	unsigned int ipi_irqs[2];
+#endif
 	int rc;
 
 	/* Initialize LCPU of bootstrap processor */
@@ -147,10 +181,13 @@ void _ukplat_entry(struct ukplat_bootinfo *bi)
 		UK_CRASH("Interrupt controller init failed: %d\n", rc);
 
 #if CONFIG_HAVE_SMP
-	rc = uk_lcpu_mp_init(CONFIG_LIBUKLCPU_RUN_IRQ,
-			     CONFIG_LIBUKLCPU_WAKEUP_IRQ);
+	rc = uk_intctlr_irq_alloc(ipi_irqs, ARRAY_SIZE(ipi_irqs));
 	if (unlikely(rc))
-		uk_pr_err("SMP init failed: %d\n", rc);
+		UK_CRASH("Could not allocate SMP interrupt vectors: %d\n", rc);
+
+	rc = uk_lcpu_mp_init(ipi_irqs[0], ipi_irqs[1]);
+	if (unlikely(rc))
+		UK_CRASH("SMP init failed: %d\n", rc);
 #endif /* CONFIG_HAVE_SMP */
 
 	/* Allocate boot stack */
@@ -166,6 +203,11 @@ void _ukplat_entry(struct ukplat_bootinfo *bi)
 	rc = ukplat_mem_init();
 	if (unlikely(rc))
 		UK_CRASH("Mem init failed: %d\n", rc);
+
+#if CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING
+	__atomic_store_n(&boot_pt_pbase, uk_pal_pt_read_base(),
+			 __ATOMIC_RELEASE);
+#endif /* CONFIG_HAVE_SMP && CONFIG_LIBUKPLAT_NATIVE_PAGING */
 
 #ifdef CONFIG_HAVE_SYSCALL
 	_init_syscall();

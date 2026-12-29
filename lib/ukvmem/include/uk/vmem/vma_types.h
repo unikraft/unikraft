@@ -72,6 +72,32 @@ static inline int uk_vma_reserve_ex(struct uk_vas *vas, __vaddr_t *vaddr,
  * contents is lost when the memory is unmapped. Demand paging is supported.
  */
 extern const struct uk_vma_ops uk_vma_anon_ops;
+#if CONFIG_LIBUKVMEM_ANON_COW
+extern const struct uk_vma_ops uk_vma_cow_anon_ops;
+extern const struct uk_vma_ops uk_vma_shared_anon_ops;
+
+struct uk_vma_shared_anon;
+
+/** Hold zero-initialized shared backing independently of any mapping. */
+int uk_vma_shared_anon_create(struct uk_vas *vas, __sz len,
+			      struct uk_vma_shared_anon **out);
+void uk_vma_shared_anon_release(struct uk_vma_shared_anon *backing);
+
+/**
+ * Map the whole backing as one attachment. The callbacks run once for each
+ * new or inherited VMA and its subsequent destruction, including rollback.
+ * They must not block or reenter the VAS, since clone holds the source lock.
+ */
+struct uk_vma_shared_anon_attachment {
+	struct uk_vma_shared_anon *backing;
+	void (*attach)(void *arg);
+	void (*detach)(void *arg);
+	void *arg;
+	bool readonly;
+};
+
+extern const struct uk_vma_ops uk_vma_shared_anon_attachment_ops;
+#endif /* CONFIG_LIBUKVMEM_ANON_COW */
 
 /**
  * Creates a new anonymous memory mapping. See uk_vma_map() for a description

@@ -14,4 +14,16 @@ if LIBUKALLOCBBUDDY
 		Run sanity checks on the free page lists on every malloc and free.
 		Adds significant overhead.
 
+	config LIBUKALLOCBBUDDY_TEST
+	bool "Test memory allocators"
+	default n
+	depends on ARCH_X86_64 && PLAT_KVM && HAVE_SMP
+	select LIBUKTEST
+	select LIBUKALLOCREGION
+	select LIBUKALLOCPOOL
+	select LIBUKFALLOCBUDDY
+	help
+		Start the secondary CPUs and exercise shared allocator instances.
+		Use a test kernel that leaves the secondary CPUs offline at boot.
+
 endif

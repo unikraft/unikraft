@@ -1,4 +1,4 @@
-config LIBUKALLOCREGION
+menuconfig LIBUKALLOCREGION
 	bool "ukallocregion: Region-based allocator"
 	default n
 	select LIBNOLIBC if !HAVE_LIBC
@@ -10,3 +10,12 @@ config LIBUKALLOCREGION
 	  the allocator runs out-of-memory. This allocator is useful for
 	  experimentation, as baseline, or as first-level allocator in a nested
 	  context.
+
+if LIBUKALLOCREGION
+
+config LIBUKALLOCREGION_TEST
+	bool "Enable unit tests"
+	default n
+	select LIBUKTEST
+
+endif

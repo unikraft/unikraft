@@ -8,9 +8,59 @@ menuconfig LIBPOSIX_MMAP
 
 if LIBPOSIX_MMAP
 
+config LIBPOSIX_MMAP_SYSV_SHM
+	bool "System V shared memory"
+	depends on LIBUKVMEM_ANON_COW && LIBPOSIX_PROCESS && LIBPOSIX_USER
+	depends on ARCH_X86_64 || ARCH_ARM_64
+	depends on LIBUKLOCK
+	select LIBUKNOFAULT
+	help
+	  Provide shmget(), shmat() and shmdt(), and the commands IPC_STAT
+	  and IPC_RMID of shmctl(). Processes share the memory of a segment
+	  with each other, and a child inherits the attachments of its parent.
+
 config LIBPOSIX_MMAP_TEST
 	bool "Enable unit tests"
 	default n
+	select LIBUKTEST
+
+config LIBPOSIX_MMAP_FILE_TEST_AVAILABLE
+	def_bool y
+	depends on LIBPOSIX_FDIO_VMA_SHARED && LIBPOSIX_VFS_SYSCALLS
+	depends on LIBUKPOD_DEFAULT_EAGER
+	depends on LIBUKFS_RAMFS || LIBUKFS_VIRTIOFS_IOMEM
+
+config LIBPOSIX_MMAP_FILE_TEST
+	bool "Test shared file mappings"
+	depends on LIBPOSIX_MMAP_FILE_TEST_AVAILABLE
+	select LIBUKTEST
+
+config LIBPOSIX_MMAP_FILE_COW_TEST_AVAILABLE
+	def_bool y
+	depends on LIBPOSIX_FDIO_VMA_FILE_COW && LIBPOSIX_VFS_SYSCALLS
+	depends on LIBUKFS_RAMFS || LIBUKFS_VIRTIOFS
+
+config LIBPOSIX_MMAP_FILE_COW_TEST
+	bool "Test cloned file mappings"
+	depends on LIBPOSIX_MMAP_FILE_COW_TEST_AVAILABLE
+	select LIBUKTEST
+
+config LIBPOSIX_MMAP_FILE_TEST_DIR
+	string "Directory for shared file mapping tests"
+	depends on LIBPOSIX_MMAP_FILE_TEST_AVAILABLE || LIBPOSIX_MMAP_FILE_COW_TEST_AVAILABLE
+	depends on LIBPOSIX_MMAP_FILE_TEST || LIBPOSIX_MMAP_FILE_COW_TEST || LIBUKTEST_ALL
+	default "/"
+	help
+	  Select a writable directory on the RAMFS or VirtioFS mount to test.
+
+config LIBPOSIX_MMAP_COPY_TEST_AVAILABLE
+	def_bool y
+	depends on LIBPOSIX_FDIO_VMA_COPY && LIBPOSIX_FDTAB
+	depends on LIBPOSIX_FD_HEAPOFD
+
+config LIBPOSIX_MMAP_COPY_TEST
+	bool "Test reloading copied file mappings"
+	depends on LIBPOSIX_MMAP_COPY_TEST_AVAILABLE
 	select LIBUKTEST
 
 endif

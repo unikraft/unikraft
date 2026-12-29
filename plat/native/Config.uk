@@ -82,6 +82,12 @@ config LIBUKPLAT_NATIVE_EXCEPT
 	bool
 	select LIBUKPLAT_NATIVE_REGS
 
+config LIBUKPLAT_NATIVE_EXCEPT_TEST
+	bool "Test x86 nested exception accounting"
+	depends on ARCH_X86_64 && LIBUKPLAT_NATIVE_EXCEPT
+	select LIBUKTEST
+	default n
+
 config LIBUKPLAT_NATIVE_SYSCTX
 	bool
 
