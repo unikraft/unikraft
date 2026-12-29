@@ -29,6 +29,7 @@
  * The scheduler is non-preemptive (cooperative), and schedules according
  * to Round Robin algorithm.
  */
+#include <uk/arch/time.h>
 #include <uk/plat/config.h>
 #include <uk/lcpu.h>
 #include <uk/plat/memory.h>
@@ -37,6 +38,10 @@
 #include <uk/schedcoop.h>
 #include <uk/essentials.h>
 #include "schedcoop.h"
+
+#if CONFIG_LIBUKSCHEDCOOP_TEST
+#include <uk/test.h>
+#endif
 
 static void schedcoop_schedule(struct uk_sched *s)
 {
@@ -50,7 +55,10 @@ static void schedcoop_schedule(struct uk_sched *s)
 
 	now = ukplat_monotonic_clock();
 	prev = uk_thread_current();
-	flags = uk_lcpu_save_irqf();
+	uk_sched_lock_irqsave(s, flags);
+#if CONFIG_HAVE_SMP
+	UK_ASSERT(c->curr_thread == prev);
+#endif
 
 #if 0 //TODO
 	if (in_callback)
@@ -72,11 +80,18 @@ static void schedcoop_schedule(struct uk_sched *s)
 	UK_TAILQ_FOREACH_SAFE(thread, &c->sleep_queue,
 			      queue, tmp) {
 		if (likely(thread->wakeup_time)) {
-			if (thread->wakeup_time <= now)
+			if (thread->wakeup_time <= now) {
+#if CONFIG_HAVE_SMP
+				uk_thread_set_runnable(thread);
+				schedcoop_wake(c, thread);
+				thread->wakeup_time = 0LL;
+#else
 				uk_thread_wake(thread);
-			else if (!min_wakeup_time
-				 || thread->wakeup_time < min_wakeup_time)
+#endif
+			} else if (!min_wakeup_time ||
+				   thread->wakeup_time < min_wakeup_time) {
 				min_wakeup_time = thread->wakeup_time;
+			}
 		}
 	}
 
@@ -85,17 +100,18 @@ static void schedcoop_schedule(struct uk_sched *s)
 		UK_ASSERT(next != prev);
 		UK_ASSERT(uk_thread_is_runnable(next));
 		UK_ASSERT(!uk_thread_is_exited(next));
-		UK_TAILQ_REMOVE(&c->run_queue, next,
-				queue);
+		schedcoop_runq_remove(c, next);
 
 		/* Put previous thread on the end of the list */
 		if ((prev != &c->idle)
 		    && uk_thread_is_runnable(prev)
 		    && !uk_thread_is_exited(prev))
-			UK_TAILQ_INSERT_TAIL(&c->run_queue, prev,
-					     queue);
-	} else if (uk_thread_is_runnable(prev)
-		   && !uk_thread_is_exited(prev)) {
+			schedcoop_runq_add(c, prev);
+	} else if (uk_thread_is_runnable(prev) &&
+#if CONFIG_HAVE_SMP
+		   prev != &c->idle &&
+#endif
+		   !uk_thread_is_exited(prev)) {
 		next = prev;
 	} else {
 		/*
@@ -108,6 +124,9 @@ static void schedcoop_schedule(struct uk_sched *s)
 		uk_sched_stats_idle_count_incr(s);
 	}
 
+#if CONFIG_HAVE_SMP
+	c->curr_thread = next;
+#else /* !CONFIG_HAVE_SMP */
 	if (next != prev) {
 		/*
 		 * Queueable is used to cover the case when during a
@@ -117,10 +136,11 @@ static void schedcoop_schedule(struct uk_sched *s)
 		uk_thread_set_queueable(prev);
 		uk_thread_clear_queueable(next);
 	}
+#endif /* !CONFIG_HAVE_SMP */
 
 	uk_sched_stats_sched_count_incr(s);
 
-	uk_lcpu_restore_irqf(flags);
+	uk_sched_unlock_irqrestore(s, flags);
 
 	/* Interrupting the switch is equivalent to having the next thread
 	 * interrupted at the return instruction. And therefore at safe point.
@@ -147,7 +167,7 @@ static int schedcoop_thread_add(struct uk_sched *s, struct uk_thread *t)
 
 	/* Add to run queue if runnable */
 	if (uk_thread_is_runnable(t))
-		UK_TAILQ_INSERT_TAIL(&c->run_queue, t, queue);
+		schedcoop_runq_add(c, t);
 
 	return 0;
 }
@@ -156,10 +176,26 @@ static void schedcoop_thread_remove(struct uk_sched *s, struct uk_thread *t)
 {
 	struct schedcoop *c = uksched2schedcoop(s);
 
-	/* Remove from run_queue */
-	if (t != uk_thread_current()
-	    && uk_thread_is_runnable(t))
-		UK_TAILQ_REMOVE(&c->run_queue, t, queue);
+#if CONFIG_HAVE_SMP
+	schedcoop_runq_remove(c, t);
+	schedcoop_sleepq_remove(c, t);
+#else /* !CONFIG_HAVE_SMP */
+	struct uk_thread *sleeper;
+
+	if (uk_thread_is_runnable(t)) {
+		if (t != uk_thread_current())
+			schedcoop_runq_remove(c, t);
+		return;
+	}
+
+	/* A deadline can change while the thread stays blocked. */
+	UK_TAILQ_FOREACH(sleeper, &c->sleep_queue, queue) {
+		if (sleeper == t) {
+			UK_TAILQ_REMOVE(&c->sleep_queue, t, queue);
+			return;
+		}
+	}
+#endif /* !CONFIG_HAVE_SMP */
 }
 
 static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
@@ -168,36 +204,130 @@ static void schedcoop_thread_blocked(struct uk_sched *s, struct uk_thread *t)
 
 	UK_ASSERT(uk_lcpu_irqs_disabled());
 
-	if (t != uk_thread_current())
-		UK_TAILQ_REMOVE(&c->run_queue, t, queue);
+#if CONFIG_HAVE_SMP
+	schedcoop_runq_remove(c, t);
 	if (t->wakeup_time > 0)
-		UK_TAILQ_INSERT_TAIL(&c->sleep_queue, t, queue);
+		schedcoop_sleepq_add(c, t);
+	else
+		schedcoop_sleepq_remove(c, t);
+#else /* !CONFIG_HAVE_SMP */
+	if (t != uk_thread_current())
+		schedcoop_runq_remove(c, t);
+	if (t->wakeup_time > 0)
+		schedcoop_sleepq_add(c, t);
+#endif /* !CONFIG_HAVE_SMP */
 }
+
+#if CONFIG_HAVE_SMP
+static bool schedcoop_has_exited_threads(struct uk_sched *s)
+{
+	unsigned long flags;
+	bool pending;
+
+	uk_sched_lock_irqsave(s, flags);
+	pending = !UK_TAILQ_EMPTY(&s->exited_threads);
+	uk_sched_unlock_irqrestore(s, flags);
+	return pending;
+}
+
+static __noreturn void schedcoop_reaper_fn(void *arg)
+{
+	struct uk_sched *s = arg;
+
+	for (;;) {
+		uk_waitq_wait_event(&s->exit_waitq,
+				    schedcoop_has_exited_threads(s));
+		uk_sched_thread_gc(s);
+	}
+}
+#endif /* CONFIG_HAVE_SMP */
+
+#if CONFIG_LIBUKSCHEDCOOP_HALT_POLL
+#define HALT_POLL_START	ukarch_time_usec_to_nsec((__nsec)50)
+#define HALT_POLL_MAX	ukarch_time_usec_to_nsec((__nsec)200)
+
+static unsigned int schedcoop_idle_state(struct schedcoop *c)
+{
+	return c->poll_time ? UK_SCHED_IDLE_POLLING : UK_SCHED_IDLE_HALTED;
+}
+
+/* Wait for a new thread before the CPU halts. Return false if the CPU has to
+ * halt. This must be called with interrupts disabled.
+ */
+static bool schedcoop_poll(struct schedcoop *c, __nsec now, __nsec wake_up_time)
+{
+	unsigned int *idle_state = &c->sched.idle_state;
+	unsigned int state = UK_SCHED_IDLE_POLLING;
+	__nsec until = now + c->poll_time;
+
+	if (!c->poll_time)
+		return false;
+	if (wake_up_time)
+		until = MIN(until, wake_up_time);
+
+	/* Interrupt handlers can wake up threads, too */
+	uk_lcpu_enable_irq();
+	while (__atomic_load_n(idle_state, __ATOMIC_ACQUIRE) == state &&
+	       ukplat_monotonic_clock() < until)
+		uk_arch_spinwait();
+	uk_lcpu_disable_irq();
+
+	/* The next wakeup sends an interrupt, which ends the halt */
+	return !__atomic_compare_exchange_n(idle_state, &state,
+					    UK_SCHED_IDLE_HALTED, false,
+					    __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE);
+}
+
+/* Adapt the time for polling to how long the CPU was idle. It grows while the
+ * CPU gets a new thread within the maximum time and shrinks otherwise.
+ */
+static void schedcoop_poll_adapt(struct schedcoop *c, __nsec idle_since)
+{
+	__nsec idle = ukplat_monotonic_clock() - idle_since;
+
+	if (idle > HALT_POLL_MAX)
+		c->poll_time = c->poll_time > HALT_POLL_START ?
+			       c->poll_time / 2 : 0;
+	else if (idle > c->poll_time)
+		c->poll_time = MIN(MAX(c->poll_time * 2, HALT_POLL_START),
+				   HALT_POLL_MAX);
+}
+#else /* !CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
+#define schedcoop_idle_state(c)			UK_SCHED_IDLE_HALTED
+#define schedcoop_poll(c, now, wake_up_time)	false
+#define schedcoop_poll_adapt(c, idle_since)	do {} while (0)
+#endif /* !CONFIG_LIBUKSCHEDCOOP_HALT_POLL */
 
 static __noreturn void idle_thread_fn(void *argp)
 {
 	struct schedcoop *c = (struct schedcoop *) argp;
 	__nsec now, wake_up_time;
 	unsigned long flags;
+#if CONFIG_HAVE_SMP
+	bool runnable;
+#endif
 
 	UK_ASSERT(c);
 
 	for (;;) {
 		flags = uk_lcpu_save_irqf();
 
-		/*
-		 * FIXME: We assume that `uk_sched_thread_gc()` is non-blocking
-		 *        because we implement a cooperative scheduler. However,
-		 *        this assumption may not be true depending on the
-		 *        destructor functions that are assigned to the threads
-		 *        and are called by `uk_sched_thred_gc()`.
-		 *	  Also check if in the meantime we got a runnable
-		 *	  thread.
-		 * NOTE:  This idle thread must be non-blocking so that the
-		 *        scheduler has always something to schedule.
-		 */
+#if CONFIG_HAVE_SMP
+		ukarch_spin_lock(&c->sched.lock);
+		runnable = !UK_TAILQ_EMPTY(&c->run_queue);
+		wake_up_time = c->idle_return_time;
+		/* A thread that is added from now on has to wake up this CPU */
+		if (!runnable)
+			__atomic_store_n(&c->sched.idle_state,
+					 schedcoop_idle_state(c),
+					 __ATOMIC_RELAXED);
+		ukarch_spin_unlock(&c->sched.lock);
+		if (runnable) {
+#else
+		/* The UP idle thread must only run nonblocking GC callbacks. */
 		if (uk_sched_thread_gc(&c->sched) > 0 ||
 		    UK_TAILQ_FIRST(&c->run_queue)) {
+#endif
 			/* We collected successfully some garbage or there is
 			 * a runnable thread in the queue.
 			 * Check if something else can be scheduled now.
@@ -214,20 +344,29 @@ static __noreturn void idle_thread_fn(void *argp)
 			continue;
 		}
 
+#if !CONFIG_HAVE_SMP
 		/* Read return time set by last schedule operation */
 		wake_up_time = (volatile __nsec) c->idle_return_time;
+#endif
 		now = ukplat_monotonic_clock();
 
 		if (!wake_up_time || wake_up_time > now) {
-			if (wake_up_time)
-				uk_lcpu_halt_irq_until(wake_up_time);
-			else
-				uk_lcpu_halt_irq();
+			if (!schedcoop_poll(c, now, wake_up_time)) {
+				if (wake_up_time)
+					uk_lcpu_halt_irq_until(wake_up_time);
+				else
+					uk_lcpu_halt_irq();
+			}
 
 			/* handle pending events if any */
 			uk_lcpu_irqs_handle_pending();
+			schedcoop_poll_adapt(c, now);
 		}
 
+#if CONFIG_HAVE_SMP
+		__atomic_store_n(&c->sched.idle_state, UK_SCHED_IDLE_RUNNING,
+				 __ATOMIC_RELAXED);
+#endif /* CONFIG_HAVE_SMP */
 		uk_lcpu_restore_irqf(flags);
 
 		/* Try to schedule a thread that might now be available.
@@ -250,6 +389,12 @@ static int schedcoop_start(struct uk_sched *s,
 	UK_ASSERT(uk_thread_is_runnable(main_thread));
 	UK_ASSERT(!uk_thread_is_exited(main_thread));
 	UK_ASSERT(uk_thread_current() == main_thread);
+
+#if CONFIG_HAVE_SMP
+	c->curr_thread = main_thread;
+	__atomic_store_n(&s->idle_state, UK_SCHED_IDLE_RUNNING,
+			 __ATOMIC_RELAXED);
+#endif
 
 	/* Since we are now starting to schedule, we save the current timestamp
 	 * as the start time for the first time slice.
@@ -284,6 +429,9 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 				     struct uk_alloc *tls_a)
 {
 	struct schedcoop *c = NULL;
+#if CONFIG_HAVE_SMP
+	struct uk_thread *reaper;
+#endif
 	int rc;
 
 	uk_pr_info("Initializing cooperative scheduler\n");
@@ -307,6 +455,14 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 	if (rc < 0)
 		goto err_free_c;
 
+#if CONFIG_HAVE_SMP
+	reaper = uk_thread_create_fn1(a, schedcoop_reaper_fn, &c->sched,
+				      sa, STACK_SIZE, auxsa, AUXSTACK_SIZE,
+				      a, false, "reaper", NULL, NULL);
+	if (!reaper)
+		goto err_release_idle;
+#endif
+
 	c->idle.sched = &c->sched;
 
 	uk_sched_init(&c->sched,
@@ -320,13 +476,97 @@ struct uk_sched *uk_schedcoop_create(struct uk_alloc *a,
 			schedcoop_idle_thread,
 			a, sa, auxsa, tls_a);
 
+#if CONFIG_HAVE_SMP
+	reaper->sched = &c->sched;
+	schedcoop_runq_add(c, reaper);
+	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, reaper, thread_list);
+	c->sched.reaper = reaper;
+#endif
+
 	/* Add idle thread to the scheduler's thread list */
 	UK_TAILQ_INSERT_TAIL(&c->sched.thread_list, &c->idle, thread_list);
 
 	return &c->sched;
+
+#if CONFIG_HAVE_SMP
+err_release_idle:
+	uk_thread_release(&c->idle);
+#endif
 
 err_free_c:
 	uk_free(a, c);
 err_out:
 	return NULL;
 }
+
+#if CONFIG_LIBUKSCHEDCOOP_TEST
+static void schedcoop_test_init(struct schedcoop *c)
+{
+	/* Drive the normal queue callbacks in a detached scheduler. */
+	uk_sched_init_smp(&c->sched);
+	c->sched.thread_add = schedcoop_thread_add;
+	c->sched.thread_blocked = schedcoop_thread_blocked;
+	c->sched.thread_remove = schedcoop_thread_remove;
+	UK_TAILQ_INIT(&c->sched.thread_list);
+	UK_TAILQ_INIT(&c->run_queue);
+	UK_TAILQ_INIT(&c->sleep_queue);
+}
+
+static int schedcoop_test_add(struct schedcoop *c, struct uk_thread *t)
+{
+	uk_thread_set_runnable(t);
+	return uk_sched_thread_add(&c->sched, t);
+}
+
+UK_TESTCASE(schedcoop_remove, sleeping_thread)
+{
+	struct schedcoop c = { 0 };
+	struct uk_thread thread = { 0 };
+	struct uk_thread survivor = { 0 };
+
+	schedcoop_test_init(&c);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &thread), 0);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &survivor), 0);
+	uk_thread_block_until(&thread, 1);
+	uk_thread_block_until(&survivor, 1);
+	UK_TEST_EXPECT(UK_TAILQ_FIRST(&c.sleep_queue) == &thread);
+
+	uk_sched_thread_remove(&thread);
+	UK_TEST_EXPECT(UK_TAILQ_FIRST(&c.sleep_queue) == &survivor);
+	UK_TEST_EXPECT(!UK_TAILQ_NEXT(&survivor, queue));
+}
+
+UK_TESTCASE(schedcoop_remove, sleeping_thread_without_deadline)
+{
+	struct schedcoop c = { 0 };
+	struct uk_thread thread = { 0 };
+
+	schedcoop_test_init(&c);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &thread), 0);
+	uk_thread_block_until(&thread, 1);
+	UK_TEST_EXPECT(UK_TAILQ_FIRST(&c.sleep_queue) == &thread);
+	uk_thread_block(&thread);
+
+	uk_sched_thread_remove(&thread);
+	UK_TEST_EXPECT(UK_TAILQ_EMPTY(&c.sleep_queue));
+}
+
+UK_TESTCASE(schedcoop_remove, runnable_and_untimed_blocked_threads)
+{
+	struct schedcoop c = { 0 };
+	struct uk_thread runnable = { 0 };
+	struct uk_thread untimed = { 0 };
+
+	schedcoop_test_init(&c);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &runnable), 0);
+	UK_TEST_EXPECT_SNUM_EQ(schedcoop_test_add(&c, &untimed), 0);
+	uk_thread_block(&untimed);
+
+	uk_sched_thread_remove(&runnable);
+	uk_sched_thread_remove(&untimed);
+	UK_TEST_EXPECT(UK_TAILQ_EMPTY(&c.run_queue));
+	UK_TEST_EXPECT(UK_TAILQ_EMPTY(&c.sleep_queue));
+}
+
+uk_testsuite_register(schedcoop_remove, NULL);
+#endif /* CONFIG_LIBUKSCHEDCOOP_TEST */
