@@ -37,6 +37,10 @@
 #include <uk/lcpu.h>
 #include <uk/bitops.h>
 #include <arm/time.h>
+#if CONFIG_LIBUKRTC_PL031
+#include <uk/pl031.h>
+#include <uk/timeconv.h>
+#endif /* CONFIG_LIBUKRTC_PL031 */
 
 static __u64 boot_ticks;
 static __u32 counter_freq;
@@ -200,12 +204,42 @@ static inline __nsec generic_timer_monotonic(void)
 	return (__nsec)ticks_to_ns(generic_timer_get_ticks() - boot_ticks);
 }
 
+#if CONFIG_LIBUKRTC_PL031
+static __u64 rtc_epochoffset;
+static __u8 rtc_epochoffset_set;
+#endif /* CONFIG_LIBUKRTC_PL031 */
+
 /*
  * Return epoch offset (wall time offset to monotonic clock start).
  */
 static inline __u64 generic_timer_epochoffset(void)
 {
+#if CONFIG_LIBUKRTC_PL031
+	struct rtc_time rt;
+	struct uktimeconv_bmkclock dt;
+	__u64 rtc_nsec;
+
+	if (rtc_epochoffset_set)
+		return rtc_epochoffset;
+
+	if (!pl031_is_ready())
+		return 0;
+
+	pl031_read_time(&rt);
+	dt.dt_year = rt.year;
+	dt.dt_mon = rt.mon;
+	dt.dt_day = rt.day;
+	dt.dt_hour = rt.hour;
+	dt.dt_min = rt.min;
+	dt.dt_sec = rt.sec;
+	rtc_nsec = uktimeconv_bmkclock_to_nsec(&dt);
+	rtc_epochoffset = rtc_nsec - generic_timer_monotonic();
+	rtc_epochoffset_set = 1;
+
+	return rtc_epochoffset;
+#else
 	return 0;
+#endif /* CONFIG_LIBUKRTC_PL031 */
 }
 
 static inline __nsec generic_timer_monotonic_ticks(__u64 *ticks)

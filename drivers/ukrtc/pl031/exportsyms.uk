@@ -10,5 +10,6 @@ pl031_disable_intr
 pl031_clear_intr
 pl031_register_alarm_handler
 pl031_init_rtc
+pl031_is_ready
 rtc_raw_to_tm
 rtc_tm_to_raw

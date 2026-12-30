@@ -32,6 +32,7 @@
  *
  */
 #include <string.h>
+#include <stdbool.h>
 #include <uk/arch/util.h>
 #include <uk/essentials.h>
 #include <libfdt.h>
@@ -50,6 +51,7 @@
 static __u64 pl031_base_addr;
 static int pl031_irq;
 static struct uk_alloc *a;
+static bool pl031_ready;
 
 /* FDT compatible property for PL031 device */
 #define PL031_COMPATIBLE	"arm,pl031"
@@ -210,7 +212,14 @@ int pl031_init_rtc(void *dtb)
 	/* Enable RTC alarm IRQ at its reset. */
 	pl031_enable_intr();
 
+	pl031_ready = true;
+
 	return 0;
+}
+
+bool pl031_is_ready(void)
+{
+	return pl031_ready;
 }
 
 static int pl031_probe(struct pf_device *pfdev __unused)

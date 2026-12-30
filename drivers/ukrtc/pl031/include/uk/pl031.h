@@ -37,6 +37,7 @@
 #define PL031_STATUS_ENABLED	1
 #define PL031_STATUS_DISABLED	0
 
+#include <stdbool.h>
 #include <uk/rtc.h>
 
 /**
@@ -117,5 +118,12 @@ int pl031_register_alarm_handler(int (*handler)(void *));
  * @return <0 for error, 0 for success
  */
 int pl031_init_rtc(void *dtb);
+
+/**
+ * Return whether the PL031 device was initialized successfully.
+ *
+ * @return true if the RTC is ready, false otherwise
+ */
+bool pl031_is_ready(void);
 
 #endif /* __UK_RTC_PL031_H__ */
