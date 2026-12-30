@@ -174,6 +174,26 @@ ldmxcsr_rval_addr:
 .endm
 
 /**
+ * Enable supervisor mode execution prevention if supported.
+ *
+ * @clobbers: RAX, RBX, RCX, RDX
+ */
+.macro LCPU_ENABLE_SMEP fail_label
+	xorl	%eax, %eax
+	cpuid
+	cmpl	$7, %eax
+	jb	\fail_label
+	movl	$7, %eax
+	xorl	%ecx, %ecx
+	cpuid
+	testl	$UK_ARCH_X86_64_CPUID7_EBX_SMEP, %ebx
+	jz	\fail_label
+	movq	%cr4, %rax
+	orq	$UK_ARCH_X86_64_CR4_SMEP, %rax
+	movq	%rax, %cr4
+.endm
+
+/**
  * Super basic enable macro for the widely available COM1 UART port. Can be run
  * in any mode.
  *
